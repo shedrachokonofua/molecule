@@ -23,8 +23,9 @@ same Daimyo contract, not a replacement.
 - **Shell**: bash semantics via brush (Rust, in-process), with external
   commands spawned as separate wasm components.
 - **Commands** (each a precompiled `wasi:cli/command` component): coreutils
-  (uutils), `rg`, `jq` (jaq), `git` (Dulwich, pre-initialised; 24–73 ms per
-  command measured), `python3` (CPython, pre-initialised), `sqlite3`.
+  (uutils), `rg`, `jq` (jaq), `git` (a thin Rust CLI over git2-rs, linked
+  against libgit2 built for WASI; `lg2` measured 8–21 ms and ~5 MB per
+  command), `python3` (CPython, pre-initialised), `sqlite3`.
 - **Files**: a per-task workspace directory, the task's only filesystem.
 - **Network**: none directly. Models, MCP tools and git remotes go through the
   Daimyo gateway under the agent's grants (§5).
@@ -114,8 +115,9 @@ component built in this repo (`commands/`), pinned by digest.
 The Kata sidecar's grant logic as a shared service, keyed by task token:
 model proxy (LiteLLM, per-task budget accounting), MCP proxy (allow/ask/deny,
 approvals, audit), and a git smart-HTTP proxy for `git` grants (allowed
-remotes, credentials from the grant, `push` optionally `ask`). Dulwich's HTTP
-client speaks to it over `wasi:http`; credentials never enter wasm memory. The
+remotes, credentials from the grant, `push` optionally `ask`). The git
+command's custom libgit2 transport speaks smart HTTP to it over `wasi:http`;
+credentials never enter wasm memory. The
 harness workload's `allowedHosts` is the gateway alone.
 
 ### 3.5 Workspace and sessions
@@ -151,7 +153,7 @@ Daimyo spec), so a session can resume on any host.
 |---|---|---|
 | Task start (request → first event, excluding model) | p50 < 100 ms | brush probe 6–30 ms end to end |
 | Command spawn (precompiled) | p50 < 10 ms | gogit 12–16 ms incl. work |
-| git status/diff/log | p50 < 50 ms | Dulwich component 24–28 ms |
+| git status/diff/log | p50 < 50 ms | libgit2 `lg2` 8–21 ms |
 | Host memory, idle | < 100Mi | 2.10.3 host idles at 7–32Mi |
 
 Each is a Grafana panel from the host's and harness's own metrics.
@@ -162,7 +164,7 @@ Each is a Grafana panel from the host's and harness's own metrics.
 harness/     molecule-harness (Rust component)
 host/        molecule-host (Rust, wash-runtime + plugins), container image
 commands/    build recipes for command components (uutils, ripgrep, jaq,
-             git = Dulwich via componentize-py, python3, sqlite3)
+             git = Rust CLI over git2-rs + patched libgit2, python3, sqlite3)
 wit/         molecule:process and any other molecule WIT packages
 spikes/      throwaway feasibility work (not built by CI)
 docs/specs/  this document
@@ -184,7 +186,9 @@ docs/specs/  this document
 - brush is a fork today; upstream wasm support is in progress.
 - wash-runtime's embedding API moves quickly (2.x minor releases add plugin
   APIs); pin the version and upgrade deliberately.
-- Python-based commands (git, python3) are 24–35 MB components; their memory
-  per instance is the main host sizing input.
-- CPython-on-WASI builds differ (one lacks zlib); the build recipe pins the
-  componentize-py runtime, which has it.
+- libgit2 needs three small WASI patches and a compat file (spikes/lg2-wasi);
+  carry them until libgit2 takes WASI support upstream. Dulwich (complete,
+  ~37 MB per command) is the fallback git.
+- python3 is a ~25 MB pre-initialised component; its memory per instance is
+  the main host sizing input. CPython-on-WASI builds differ (one lacks zlib);
+  the build recipe pins the componentize-py runtime, which has it.
