@@ -17,6 +17,7 @@ brush-builtins = { git = "https://github.com/sd2k/brush", rev = "94f4a936badaa16
   "builtin.read", "builtin.declare", "builtin.shift", "builtin.return", "builtin.exit",
   "builtin.break", "builtin.continue", "builtin.colon", "builtin.dot", "builtin.eval",
   "builtin.type", "builtin.command", "builtin.let", "builtin.getopts", "builtin.shopt",
+  "builtin.exec",
 ] }
 brush-core = { git = "https://github.com/sd2k/brush", rev = "94f4a936badaa16223cf736418f7b87c153ea960", default-features = false }
 jaq-core = "=3.0.0-beta"

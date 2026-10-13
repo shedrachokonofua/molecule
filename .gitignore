@@ -1,2 +1,5 @@
 target/
 *.wasm
+*.cwasm
+spikes/gogit-wasi/src/
+spikes/gogit-wasi/ws/
