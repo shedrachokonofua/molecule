@@ -89,3 +89,30 @@ wasm32-wasip2 unmodified:
 
 Decision: Dulwich now; upstream gitoxide's WASI fixes and revisit if the
 milestone-1 memory numbers justify a Rust git.
+
+## lg2-wasi — libgit2 (C) as a WASI component: the light git
+
+libgit2 v1.9.1 and its `lg2` example CLI built for wasm32-wasip2 with wasi-sdk
+27 (`./build.sh`). Network, threads and SSH off. WASI portability is three
+small patches (`apply.sh`) plus one compat file (`patches/wasi-process.c`):
+no passwd database (falls back to $HOME), `POLLPRI` absent, no processes
+(process API reports unsupported; only SSH-exec and credential helpers use
+it), and fixed uid/gid/pid values (libgit2 only seeds its PRNG with them and
+compares file ownership). Link: wasi-emulated mman/getpid/signal/clocks and
+an 8MB stack (the default overflowed into the heap in `status`/`diff`).
+
+1.77MB component. Precompiled under wasmtime: `log` 8ms, `diff` 12ms,
+`commit` 15ms, `status` 21ms; peak RSS ~24MB, i.e. ~5MB above wasmtime's
+19.5MB floor (Dulwich: ~37MB above it). Output matches native git (`status`,
+`diff` incl. deleted files, `log`; `add`+`commit` produce a commit native git
+reads; `git fsck` clean).
+
+lg2 is libgit2's example CLI, so its porcelain is partial: add, blame,
+checkout, clone, commit, config, describe, diff, fetch, log, ls-files, merge,
+push, remote, stash, status, tag (+ plumbing); no branch, rm, mv, reset,
+`checkout -b`. libgit2 itself implements all of them.
+
+Decision: molecule's git is libgit2 with its own thin Rust CLI over git2-rs
+(linked against this patched libgit2), covering the porcelain agents use;
+the patches are generic WASI support worth offering upstream. Dulwich is the
+fallback.
