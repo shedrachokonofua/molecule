@@ -51,6 +51,19 @@ Limits: CPython on WASI preview 1 has no usable sockets, so `clone`/`fetch`/
 CPython with wasi:sockets. Brett Cannon's CPython 3.15 WASI build lacks zlib,
 so it cannot run dulwich; the runtime choice matters.
 
+## dulwich-component — git as one pre-initialised component
+
+The same Dulwich, packaged by componentize-py (0.25.1) as a
+`wasi:cli/command` component (`app.py`): every dulwich/urllib3 module is
+imported at build time, because componentize-py's snapshot only carries
+modules imported then (a lazily imported `dulwich.worktree` was missing until
+they all were). Its CPython has zlib. 35MB component.
+
+Precompiled under wasmtime: `status` 26ms, `log` 24ms, `diff` 28ms, `commit`
+50ms, `merge` 73ms (vs ~600ms per command for CPython starting cold); native
+git agrees with the results and `git fsck` is clean. Dulwich reports a
+fast-forward as "Created merge commit <head>"; the history is correct.
+
 ## gogit-wasi — the Go alternative, for comparison
 
 `go-git/cli` (`gogit`) builds for wasip1 with the stock Go toolchain
