@@ -27,26 +27,37 @@ Limits found:
 - External commands (`rg`, `git`, `python3`) exit 126 without a host that
   implements process spawning.
 
-## gogit-wasi — git without porting anything
+## dulwich-wasi — git in wasm, unmodified
 
-`go-git/cli` (`gogit`) built with the stock Go toolchain for wasip1
-(`./build.sh`; build tags `osusergo,netgo`), run under wasmtime with the
-workspace preopened at `/`.
+Dulwich (mature pure-Python git, full porcelain CLI) on CPython for WASI
+(VMware Wasm Labs 3.12 build, which includes zlib), under wasmtime with the
+repo preopened at `/` (`./fetch.sh` gets the runtime and wheels).
 
-Works: `init`, `add`, `commit` (native git reads the commits; `git fsck` is
-clean), `rev-list`, `cat-file`, `tag`, `checkout`. 69.7MB module; 12–16ms per
-command precompiled (~500ms when wasmtime recompiles it each run).
+Verified against native git on the same repo: `status` (modified, deleted,
+untracked), `log`, `diff` (git format, deleted files included), `add`, `rm`,
+`commit`, `branch`, `checkout` (refuses over local changes), `merge` (merge
+commit); native `git log --graph` shows the expected history, `git fsck` is
+clean. ~0.6s per command, mostly interpreter start (a pre-initialised runtime
+like eryx's or componentize-py's removes most of it).
 
-molgit (`molgit/`, 9.9MB) fills gogit's gaps over the go-git library: `status`
-(identical to `git status --short`), `log`, `diff A B` (same hunks as `git diff`)
-and a worktree `diff` against HEAD (go-git has no worktree-diff API, so it
-compares the HEAD blob with the file on disk; unlike `git diff` it includes
-untracked files). Built and run like gogit.
+No changes to dulwich; two shims on PYTHONPATH (`shim/`):
+- `mmap.py`: WASI has no mmap; its constructor raises OSError, which dulwich
+  already handles by reading files instead.
+- `sitecustomize.py`: WASI cannot spawn processes; process creation reports
+  FileNotFoundError, which dulwich treats as "no hook". Hooks never run.
 
-Go's wasip1 has no sockets, so `clone`/`fetch`/`push` need either the gateway
-(network git with the grant's credentials, outside the sandbox) or a wasip3 Go
-toolchain like conch's. The workspace must be preopened at `/`: go-git walks
-up to `/` looking for `.git`.
+Limits: CPython on WASI preview 1 has no usable sockets, so `clone`/`fetch`/
+`push` need the gateway (network git with the grant's credentials) or a
+CPython with wasi:sockets. Brett Cannon's CPython 3.15 WASI build lacks zlib,
+so it cannot run dulwich; the runtime choice matters.
+
+## gogit-wasi — the Go alternative, for comparison
+
+`go-git/cli` (`gogit`) builds for wasip1 with the stock Go toolchain
+(`./build.sh`; tags `osusergo,netgo`): `init`, `add`, `commit`, `checkout`,
+`tag`, `rev-list` work (native git reads the commits), 12–16ms per command
+precompiled, 69.7MB module. But it is a conformance-test tool: no `status`,
+no `log`, `diff` is `--no-index` only. Dulwich covers git; gogit does not.
 
 gitoxide (gix 0.80) does not build for wasm32-wasip2 without patching several
 crates (io-close, gix-fs, gix-index, gix-worktree-state, …); not pursued.

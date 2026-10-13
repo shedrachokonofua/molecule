@@ -3,3 +3,6 @@ target/
 *.cwasm
 spikes/gogit-wasi/src/
 spikes/gogit-wasi/ws/
+spikes/dulwich-wasi/vmw/
+spikes/dulwich-wasi/site/
+spikes/dulwich-wasi/ws/
