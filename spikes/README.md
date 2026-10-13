@@ -37,13 +37,13 @@ Works: `init`, `add`, `commit` (native git reads the commits; `git fsck` is
 clean), `rev-list`, `cat-file`, `tag`, `checkout`. 69.7MB module; 12–16ms per
 command precompiled (~500ms when wasmtime recompiles it each run).
 
-molgit (`molgit/`, 9.9MB) fills gogit.s gaps over the go-git library: `status`
+molgit (`molgit/`, 9.9MB) fills gogit's gaps over the go-git library: `status`
 (identical to `git status --short`), `log`, `diff A B` (same hunks as `git diff`)
 and a worktree `diff` against HEAD (go-git has no worktree-diff API, so it
 compares the HEAD blob with the file on disk; unlike `git diff` it includes
 untracked files). Built and run like gogit.
 
-Go.s wasip1 has no sockets, so `clone`/`fetch`/`push` need either the gateway
+Go's wasip1 has no sockets, so `clone`/`fetch`/`push` need either the gateway
 (network git with the grant's credentials, outside the sandbox) or a wasip3 Go
 toolchain like conch's. The workspace must be preopened at `/`: go-git walks
 up to `/` looking for `.git`.
