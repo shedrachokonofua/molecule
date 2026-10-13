@@ -74,3 +74,18 @@ no `log`, `diff` is `--no-index` only. Dulwich covers git; gogit does not.
 
 gitoxide (gix 0.80) does not build for wasm32-wasip2 without patching several
 crates (io-close, gix-fs, gix-index, gix-worktree-state, …); not pursued.
+
+## Rust git engines on WASI (checked 2026-10-13)
+
+The two Rust engines are gitoxide and libgit2 (via git2-rs); other Rust git
+tools (jj, GitButler, gitui, Radicle) build on one of them. Neither builds for
+wasm32-wasip2 unmodified:
+- gitoxide 0.80: io-close, gix-fs, gix-index, gix-worktree-state need small
+  cfg fixes (see above); no full porcelain CLI.
+- libgit2 1.9.7 (libgit2-sys 0.18.8, default features off, wasi-sdk 27): treats
+  WASI as Unix and fails on pwd.h (sysdir.c), sys/wait.h (unix/process.c),
+  getuid/getppid/getpgid/getsid/getgid (rand.c seeding), geteuid (fs_path.c),
+  POLLPRI (streams/socket.c).
+
+Decision: Dulwich now; upstream gitoxide's WASI fixes and revisit if the
+milestone-1 memory numbers justify a Rust git.
