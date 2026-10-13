@@ -81,16 +81,34 @@ For agents written in Rust and compiled to `wasm32-wasip2`:
   They are excluded from the history the loop keeps and from context
   management.
 - **Action spaces** (after arXiv 2609.20804, "An Empirical Study of Harness
-  Design for Coding Agents"): `bash` only (capable models do best and
-  cheapest), or `bash` plus `read_file`, `write_file`, `edit_file`, `glob`,
-  `grep` for bash-weak models; plus embedder tools from `molecule:tools`.
+  Design for Coding Agents"): `tools` (default) = `bash` plus `read_file`,
+  `write_file`, `edit_file`, `glob`, `grep`; or `bash` only, opt-in per agent.
+  Bash-only is cheaper and more accurate for strong models on shell-centric
+  work (fewer, larger actions), but even strong models skip file edits far
+  more often without edit tools on repository tasks, and weak models fail
+  outright. Plus embedder tools from `molecule:tools`.
+- **Tool calls never end a run.** A call to a tool that does not exist (a
+  common habit from training, and the paper's main bash-only failure) returns
+  an error observation listing the available tools; in bash-only mode the
+  usual file tools (`read_file`, `grep`, …) run as their shell equivalents.
+  Tool errors are observations, never exceptions. Results are capped (24k
+  characters, with a note saying so); up to 8 read-only calls in one turn run
+  in parallel.
+- **Edit safety**: `write_file`/`edit_file` refuse a file not read in this run
+  or changed on disk since it was read (content hash). After an edit, a fast
+  read-only check (syntax/lint, when a checker command exists for the file
+  type) is appended to the result.
 - **Context management, staged**: at 60% of the model window, replace stale
   bulky tool outputs in the middle of the history with stubs; at 85%, fold the
-  oldest middle turns into a running summary (a tool-free model call). System
-  prompt, task and recent turns stay verbatim. No recall store (the paper finds
-  it unused and accuracy-neutral).
-- **Planning**: optional `update_plan` tool; the current plan is injected each
-  turn, not kept in history.
+  oldest middle turns into a running summary (a tool-free model call). The
+  system prompt, the task and a recent window (30% of the window, at least the
+  last two turns) stay verbatim. No recall store: models almost never use it
+  and it adds no accuracy.
+- **Planning**: an `update_plan` tool, on by default; the current plan is
+  injected each turn, not kept in history. It keeps weak models going long
+  enough to edit (+11.6 points on SWE-Bench for the weakest model studied) and
+  cuts strong models' cost (~30%) mostly by stopping redundant re-verification,
+  at a 0.4–2 point accuracy cost; off is a per-agent option.
 - **Stuck detection**: after 5 identical consecutive calls inject a one-time
   nudge; after 8 identical failing calls stop.
 - **Structured answers**: an optional JSON Schema the final answer must match.
