@@ -7,3 +7,6 @@ spikes/dulwich-wasi/vmw/
 spikes/dulwich-wasi/site/
 spikes/dulwich-wasi/ws/
 __pycache__/
+spikes/dulwich-component/deps/
+spikes/dulwich-component/wit/
+spikes/dulwich-component/ws/
