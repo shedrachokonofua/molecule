@@ -37,8 +37,8 @@ molecule's contract is a small set of WIT packages, versioned in `wit/`:
 | Package | Direction | Purpose |
 |---|---|---|
 | `molecule:agent/run` | agent exports | `run(request) -> outcome`, with `request` = input, config (system prompt, action space, limits), and an event sink |
-| `molecule:agent/events` | agent imports | `emit(event)`: text, reasoning, tool call, tool result, plan, usage — the agent's progress, streamed to the embedder |
-| `molecule:model/chat` | agent imports | one chat-completion call (messages, tools, streaming deltas); the embedder decides which provider, credentials and budget |
+| `molecule:agent/events` | agent imports | `emit(event)`: final events (text, reasoning, tool call, tool result, plan, usage) and live deltas (§2.1) — the agent's progress, streamed to the embedder |
+| `molecule:model/chat` | agent imports | one chat-completion call (messages, tools) returning a stream of deltas and a final message; the embedder decides which provider, credentials and budget |
 | `molecule:process/spawn` | agent imports | run a named command with args, env, cwd, stdin; stream stdout/stderr; exit code |
 | `molecule:tools/call` | agent imports (optional) | extra tools the embedder offers (e.g. MCP), listed and invoked by name |
 | `wasi:filesystem` | agent imports | the workspace, preopened as `/work` |
@@ -49,12 +49,37 @@ through `model`, `tools` and the commands the host chooses to provide. That
 keeps credentials out of the component and makes network policy the
 embedder's decision.
 
+### 2.1 Live deltas
+
+An agent streams its output while it is produced, not only when a message
+ends. A delta is `{msg, block, kind, offset, text}`:
+
+- `msg`: the model message id, unique within a run; `block`: the content
+  block's index within that message.
+- `kind`: `text`, `reasoning`, `tool-args` (a tool call's arguments as the
+  model writes them) or `tool-output` (a running command's stdout/stderr).
+- `offset`: Unicode scalar values of this block already sent before `text`; a
+  block's first delta has offset 0.
+
+The final `text` and `reasoning` events carry the same `msg` and `block`, so
+an embedder knows which deltas they replace. Deltas are lossy by design: an
+embedder may drop, coalesce or not forward them, and a consumer that missed
+some (or joined mid-block, seeing a first offset above 0) waits for the final
+event, which is always authoritative. Deltas are never part of the agent's
+history or any persisted transcript.
+
 ## 3. SDK (`molecule` crate)
 
 For agents written in Rust and compiled to `wasm32-wasip2`:
 
 - **Loop**: a ReAct loop — model call → tool calls → observations — emitting
   events as it goes. Bounded by max turns, a deadline, and stuck detection.
+- **Streaming**: model deltas (`text`, `reasoning`, `tool-args`) and spawned
+  commands' output (`tool-output`) are forwarded as live deltas (§2.1),
+  coalesced per block every ~50 ms or ~1 KB with each block's first delta sent
+  at once (time to first token), and flushed before the block's final event.
+  They are excluded from the history the loop keeps and from context
+  management.
 - **Action spaces** (after arXiv 2609.20804, "An Empirical Study of Harness
   Design for Coding Agents"): `bash` only (capable models do best and
   cheapest), or `bash` plus `read_file`, `write_file`, `edit_file`, `glob`,
