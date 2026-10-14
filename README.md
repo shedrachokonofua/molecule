@@ -28,8 +28,10 @@ Node, a browser or native tools are a poor fit.
 ## What's in the box *(planned)*
 
 - **SDK** — the `molecule` crate: a ReAct agent loop, bash-first or file-tool
-  action spaces, staged context management, plan tracking, stuck detection,
-  structured answers, and a bash shell (brush) over the workspace. Compile your
+  action spaces, staged context management (compaction), plan tracking, stuck
+  detection, structured answers, multi-turn sessions as a serialized state,
+  steering and cancel mid-run, subagents through a `task` tool, per-tool-call
+  approvals, skills, and a bash shell (brush) over the workspace. Compile your
   agent to `wasm32-wasip2`.
 - **Stock agent** — `molecule-agent`, a general agent built with the SDK,
   configured by system prompt, model and action space. No code needed.
@@ -69,10 +71,11 @@ interfaces; it knows nothing about who implements them.
 
 | WIT package | Purpose |
 |---|---|
-| `molecule:agent` | the agent's entry point (`run`) and its event stream |
+| `molecule:agent` | the agent's entry point (`run`, with session state in and out), control (steer, approve, cancel), events, and subagent `spawn` |
 | `molecule:model` | chat completions, provided by the embedder |
 | `molecule:process` | spawn a command component |
 | `molecule:tools` | optional embedder-provided tools (e.g. MCP) |
+| `molecule:policy` | allow, deny or ask before each tool call |
 | `molecule:git` | git remote access with embedder-held credentials |
 
 ## What the spikes proved

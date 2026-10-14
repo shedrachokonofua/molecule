@@ -36,12 +36,15 @@ molecule's contract is a small set of WIT packages, versioned in `wit/`:
 
 | Package | Direction | Purpose |
 |---|---|---|
-| `molecule:agent/run` | agent exports | `run(request) -> outcome`, with `request` = input, config (system prompt, action space, limits), and an event sink |
+| `molecule:agent/run` | agent exports | `run(request) -> outcome`, with `request` = input, config (system prompt, action space, limits), and an optional session state (§2.2); `outcome` carries the answer and the new session state |
+| `molecule:agent/control` | agent imports | `poll() -> list<control>`: steering messages, approval decisions and cancel, delivered between steps (§2.3) |
 | `molecule:agent/events` | agent imports | `emit(event)`: final events (text, reasoning, tool call, tool result, plan, usage) and live deltas (§2.1) — the agent's progress, streamed to the embedder |
+| `molecule:agent/spawn` | agent imports (optional) | start subagents and wait for their outcomes (§2.4) |
 | `molecule:model/chat` | agent imports | one chat-completion call (messages, tools) returning a stream of deltas and a final message; the embedder decides which provider, credentials and budget |
 | `molecule:process/spawn` | agent imports | run a named command with args, env, cwd, stdin; stream stdout/stderr; exit code |
 | `molecule:tools/call` | agent imports (optional) | extra tools the embedder offers (e.g. MCP), listed and invoked by name |
-| `wasi:filesystem` | agent imports | the workspace, preopened as `/work` |
+| `molecule:policy/check` | agent imports | allow, deny or ask for each tool call before it runs (§2.5) |
+| `wasi:filesystem` | agent imports | the workspace, preopened as `/work`; skills, read-only, as `/skills` (§2.6) |
 | `wasi:clocks`, `wasi:random` | agent imports | as usual |
 
 No `wasi:sockets` and no `wasi:http`: an agent reaches the outside only
@@ -67,6 +70,77 @@ embedder may drop, coalesce or not forward them, and a consumer that missed
 some (or joined mid-block, seeing a first offset above 0) waits for the final
 event, which is always authoritative. Deltas are never part of the agent's
 history or any persisted transcript.
+
+### 2.2 Sessions
+
+A run is one turn; a conversation is many runs over one session state. The
+SDK serializes its state at the end of each run — the transcript as compaction
+left it, the running summary, the plan, compaction counters and pending
+tool-call ids — as a versioned opaque blob in `outcome.session`. The embedder
+stores it and passes it back in the next `request.session`; the agent resumes
+exactly where the conversation stood, with compaction already applied. The
+workspace persists separately (the embedder's directory), so a session is
+state blob plus workspace and needs no long-lived instance: a resumed turn
+costs one instance start (tens of milliseconds). Unknown or newer state
+versions are refused with an error, never guessed. The state never contains
+credentials (the agent never holds any).
+
+### 2.3 Steering and cancel
+
+The SDK calls `control.poll()` between steps (before each model call and after
+each tool result) and applies what it gets:
+
+- `steer(message)`: appended as a user message before the next model call, so a
+  person can redirect a running turn without restarting it;
+- `approval(id, decision)`: resolves a pending `ask` (§2.5);
+- `cancel(reason)`: the loop stops at the next step, emits a final `canceled`
+  outcome with its session state (the turn's work so far is kept), and returns.
+
+Cancel is cooperative first. If the agent has not returned within the
+embedder's grace period, the host stops it with wasmtime epoch interruption;
+the session then resumes from the previous state.
+
+### 2.4 Subagents
+
+`spawn(request) -> subagent` starts a child run in a new instance — the same
+agent component or a named agent from the host's registry — with its own
+context window, and `subagent.wait() -> outcome` returns only its final answer
+(and usage) to the parent. This keeps exploration and parallel work out of the
+parent's context; at tens of milliseconds per instance, spawning is cheap.
+
+- Workspace: `shared` (same `/work`), `read-only` (same files, writes refused)
+  or `scratch` (an empty directory of its own); `shared` is the default only for
+  sequential use, parallel children default to `read-only`.
+- Limits: the host enforces a maximum depth and a maximum number of concurrent
+  children per run; model spend is charged to the parent run's budget, so the
+  embedder sees one bill per turn.
+- Events: a child's events reach the embedder tagged with its path
+  (`parent/child-2`), so a UI can fold them under the tool call that spawned it.
+- Cancel propagates: canceling the parent cancels its children.
+
+The SDK exposes this to the model as a `task` tool
+(`{description, prompt, agent?, workspace?}`, several in one turn run in
+parallel up to the limit). Children cannot spawn beyond the depth limit; the
+tool is absent at the deepest level.
+
+### 2.5 Approvals
+
+Before every tool call the SDK asks `policy.check(call)`: `allow` runs it,
+`deny(reason)` returns the reason to the model as the tool result (the run
+continues), and `ask(id)` waits for `approval(id, decision)` through
+`control.poll()`, up to the run's deadline. The embedder owns the policy
+(rules, prompts to a person, audit); molecule only guarantees no tool runs
+without a decision. The CLI's default policy allows everything inside the
+workspace and asks on the terminal for nothing else.
+
+### 2.6 Skills
+
+Skills are directories with a `SKILL.md` (front matter `name`, `description`)
+plus any scripts or references. The embedder mounts them read-only at
+`/skills`. The SDK lists each skill's name and description in the system
+prompt and nothing else; the agent reads a skill's files with its normal tools
+when the task calls for it, and runs its scripts as commands. Large skill
+libraries cost a line each until used.
 
 ## 3. SDK (`molecule` crate)
 
@@ -143,16 +217,21 @@ the embedder. Dulwich (complete, heavier) is the fallback git.
 
 A wasmtime embedder that implements the imports in §2:
 
-- **Instances**: one agent instance per request; one instance per spawned
-  command, each in a fresh store with an epoch deadline and a memory cap.
+- **Instances**: one agent instance per run; one instance per spawned
+  command and per subagent, each in a fresh store with an epoch deadline and
+  a memory cap.
 - **Workspace**: each request's store preopens only that run's directory as
   `/work`; commands get the same preopen. A run cannot see another's files.
 - **Commands**: a registry of command components (name → component), loaded
   and precompiled at start.
-- **Embedder hooks**: `model`, `tools`, `git/remote` and event delivery are
-  traits the embedding program implements. The CLI implements them with an
-  OpenAI- or Anthropic-compatible endpoint from its config and prints events;
-  other embedders supply their own.
+- **Embedder hooks**: `model`, `tools`, `policy`, `control`, `git/remote`,
+  session-state storage and event delivery are traits the embedding program
+  implements. The CLI implements them with an OpenAI- or Anthropic-compatible
+  endpoint from its config, keeps session state in a local file per
+  conversation, reads steering and cancel from the terminal, and prints
+  events; other embedders supply their own.
+- **Subagents**: the host runs `agent/spawn` with the depth, concurrency and
+  workspace rules of §2.4, and charges a child's model calls to its parent.
 - **Packaging**: a library for programs that embed wasmtime, and the same
   pieces as a wasmCloud host plugin (`wash-runtime` `HostPlugin`) so agents run
   on wasmCloud host groups.
@@ -162,11 +241,16 @@ runs the stock agent locally, end to end.
 
 ## 6. Security model
 
-- Isolation: a wasm instance per run and per command.
-- Filesystem: only the run's workspace, by preopen.
+- Isolation: a wasm instance per run, per command and per subagent.
+- Filesystem: only the run's workspace, by preopen; skills read-only.
 - Network: none in agents or commands; models, tools and git remotes are host
   imports, so the embedder holds credentials and enforces policy.
 - No processes, no hooks: git hooks never run.
+- Every tool call passes `policy.check` first (§2.5).
+- Subagents are bounded by depth and concurrency, cannot widen their
+  workspace, and spend from their parent's budget (§2.4).
+- Session state holds no credentials and is versioned; the agent refuses a
+  state it does not understand (§2.2).
 
 ## 7. Performance targets
 
@@ -189,8 +273,9 @@ its usual agent contract. Nothing in this repository depends on Daimyo.
 ## 9. Repository layout
 
 ```
-wit/          molecule:agent, molecule:model, molecule:process, molecule:tools,
-              molecule:git WIT packages
+wit/          molecule:agent (run, control, events, spawn), molecule:model,
+              molecule:process, molecule:tools, molecule:policy, molecule:git
+              WIT packages
 crates/
   molecule/        the SDK (loop, tools, context management, shell)
   molecule-host/   wasmtime embedder: imports, workspace scoping, commands
@@ -210,11 +295,14 @@ docs/specs/   this document
    the command registry and `process/spawn`; `git` and coreutils as commands;
    measured against §7.
 2. **SDK and agent**: loop, action spaces, staged context management, stuck
-   detection, structured answers; `molecule-agent`; `molecule run` against a
-   real model endpoint.
-3. **More commands and remotes**: `rg`, `jq`, `python3`, `sqlite3`;
+   detection, structured answers, sessions (§2.2), steering and cancel (§2.3),
+   approvals (§2.5) and skills (§2.6); `molecule-agent`; `molecule run`
+   against a real model endpoint, including a multi-turn session.
+3. **Subagents**: `agent/spawn` in the host and the `task` tool in the SDK
+   (§2.4); measured child start and a parallel fan-out.
+4. **More commands and remotes**: `rg`, `jq`, `python3`, `sqlite3`;
    `git/remote` transport.
-4. **wasmCloud plugin**: `molecule-wasmcloud`; runs on a host group.
+5. **wasmCloud plugin**: `molecule-wasmcloud`; runs on a host group.
 
 ## 11. Risks
 
