@@ -8,14 +8,19 @@ wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }
 wasmtime-wasi-io = { workspace = true }
 wit-parser = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "io-util", "fs"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
+tempfile = "3"
 
 [dev-dependencies]
 wit-parser = { workspace = true }
 serde_yaml = "0.9"
 toml = "0.8"
+tokio = { workspace = true, features = ["full"] }
+wat = "1"
+wasmtime = { workspace = true, features = ["component-model"] }
+criterion = "0.5"

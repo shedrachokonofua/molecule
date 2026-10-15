@@ -1,3 +1,8 @@
+pub mod hooks;
+pub mod limits;
+pub mod registry;
+pub mod workspace;
+
 pub mod bindings {
     wasmtime::component::bindgen!({
         path: "../../wit",
