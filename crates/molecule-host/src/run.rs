@@ -354,8 +354,10 @@ pub fn run_agent_with_control(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hooks::ToolProvider;
+    use crate::hooks::{ApprovalPayload, Control, ControlSource, HostConfig, ToolProvider};
+    use crate::registry::Registry;
     use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Mutex;
 
     struct DropSentinel(Arc<AtomicUsize>);
 
@@ -391,6 +393,97 @@ mod tests {
             dropped: dropped.clone(),
         });
         (provider, entered, dropped)
+    }
+
+    fn assert_control_sequence(actual: &[Control], expected: &[Control]) {
+        assert_eq!(actual.len(), expected.len(), "control count: {actual:?}");
+        for (got, want) in actual.iter().zip(expected) {
+            match (got, want) {
+                (Control::Steer(a), Control::Steer(b)) => assert_eq!(a, b),
+                (Control::Cancel(a), Control::Cancel(b)) => assert_eq!(a, b),
+                (Control::Approval(a), Control::Approval(b)) => {
+                    assert_eq!((&a.id, a.approved), (&b.id, b.approved));
+                }
+                _ => panic!("unexpected control: got {got:?}, want {want:?}"),
+            }
+        }
+    }
+
+    struct FixedControlSource(Vec<Control>);
+
+    #[async_trait::async_trait]
+    impl ControlSource for FixedControlSource {
+        async fn poll(&self) -> Vec<Control> {
+            self.0.clone()
+        }
+    }
+
+    fn empty_registry() -> Registry {
+        let dir = tempfile::tempdir().expect("tempdir");
+        Registry::load(dir.path()).expect("load empty registry")
+    }
+
+    fn combined_for(
+        host: &Host,
+        control: Option<Arc<dyn ControlSource>>,
+        rx: Arc<Mutex<mpsc::UnboundedReceiver<Control>>>,
+    ) -> CombinedControlSource {
+        CombinedControlSource {
+            rx,
+            external: Some(host.effective_control(control)),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_configured_control_source_is_polled_without_override() {
+        let configured: Vec<Control> = vec![
+            Control::Steer("configured steer".to_string()),
+            Control::Approval(ApprovalPayload {
+                id: "tool-1".to_string(),
+                approved: true,
+            }),
+            Control::Cancel("configured cancel".to_string()),
+        ];
+        let host = Host::new(
+            HostConfig::new(empty_registry())
+                .control_source(Arc::new(FixedControlSource(configured.clone()))),
+        );
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+        internal_tx
+            .send(Control::Steer("internal steer".to_string()))
+            .expect("queue internal control");
+        let combined = combined_for(&host, None, Arc::new(Mutex::new(internal_rx)));
+
+        let polled = combined.poll().await;
+
+        let mut expected = configured;
+        expected.push(Control::Steer("internal steer".to_string()));
+        assert_control_sequence(&polled, &expected);
+    }
+
+    #[tokio::test]
+    async fn test_explicit_control_source_overrides_configured_source() {
+        let explicit = vec![Control::Steer("explicit steer".to_string())];
+        let host = Host::new(
+            HostConfig::new(empty_registry()).control_source(Arc::new(FixedControlSource(
+                vec![Control::Cancel("configured cancel".to_string())],
+            ))),
+        );
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+        internal_tx
+            .send(Control::Steer("internal steer".to_string()))
+            .expect("queue internal control");
+        let combined = combined_for(
+            &host,
+            Some(Arc::new(FixedControlSource(explicit.clone()))),
+            Arc::new(Mutex::new(internal_rx)),
+        );
+
+        let polled = combined.poll().await;
+
+        let mut expected = explicit;
+        expected.push(Control::Steer("internal steer".to_string()));
+        assert_control_sequence(&polled, &expected);
     }
 
     #[tokio::test]
