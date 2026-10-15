@@ -62,7 +62,12 @@ fn set_command_deadline(store: &mut Store<CommandStoreState>, limits: &Limits) {
         if std::time::Instant::now() >= deadline_at {
             return Err(wasmtime::Error::msg("epoch deadline exceeded"));
         }
-        Ok(wasmtime::UpdateDeadline::Yield(1))
+        // `yield_now` defers the waker until the runtime has polled its timer
+        // driver; a plain `Yield` re-queues the command immediately, starving timers.
+        Ok(wasmtime::UpdateDeadline::YieldCustom(
+            1,
+            Box::pin(tokio::task::yield_now()),
+        ))
     });
 }
 
@@ -489,6 +494,19 @@ mod tests {
         (temp, registry)
     }
 
+    /// Schedules a 30 ms tokio timer and reports how long it actually took to fire.
+    /// Starvation shows up as a late fire, so the elapsed time is measured with std
+    /// `Instant` rather than by a Tokio timeout that shares the starved executor.
+    fn spawn_fire_timer() -> tokio::sync::oneshot::Receiver<Duration> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let start = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx.send(start.elapsed());
+        });
+        rx
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn test_looping_commands_yield() {
         let (_temp, registry) = looping_registry();
@@ -502,78 +520,33 @@ mod tests {
         };
         let spec = CommandSpec::new("looper", Vec::<String>::new());
 
-        // Subcase 1: Direct path
+        // Direct path
         {
-            let reg = registry.clone();
-            let ws = workspace.clone();
-            let sp = spec.clone();
-            let direct_handle = tokio::spawn(async move {
-                run_command_with_limits(&reg, &ws, &sp, &limits).await
-            });
+            let (reg, ws, sp) = (registry.clone(), workspace.clone(), spec.clone());
+            let direct =
+                tokio::spawn(async move { run_command_with_limits(&reg, &ws, &sp, &limits).await });
 
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let timer_handle = tokio::spawn(async move {
-                let timer_start = std::time::Instant::now();
-                while timer_start.elapsed() < Duration::from_millis(30) {
-                    let mut yielded = false;
-                    std::future::poll_fn(|cx| {
-                        if yielded {
-                            std::task::Poll::Ready(())
-                        } else {
-                            yielded = true;
-                            cx.waker().wake_by_ref();
-                            std::task::Poll::Pending
-                        }
-                    })
-                    .await;
-                }
-                let _ = tx.send((true, timer_start.elapsed()));
-            });
+            let fired_after = spawn_fire_timer().await.expect("timer result");
+            direct.abort();
+            let _ = direct.await;
 
-            let (progress, timer_elapsed) = rx.await.expect("receive timer result");
-            direct_handle.abort();
-            let _ = direct_handle.await;
-            timer_handle.await.expect("join timer task");
-
-            assert!(progress, "timer must record progress");
             assert!(
-                timer_elapsed < Duration::from_millis(300),
-                "direct path: timer fired after {timer_elapsed:?}"
+                fired_after < Duration::from_millis(300),
+                "direct path: timer fired after {fired_after:?}"
             );
         }
 
-        // Subcase 2: Streaming path
+        // Streaming path
         {
             let mut child = spawn_command(&registry, &workspace, &spec, &limits, None);
 
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let timer_handle = tokio::spawn(async move {
-                let timer_start = std::time::Instant::now();
-                while timer_start.elapsed() < Duration::from_millis(30) {
-                    let mut yielded = false;
-                    std::future::poll_fn(|cx| {
-                        if yielded {
-                            std::task::Poll::Ready(())
-                        } else {
-                            yielded = true;
-                            cx.waker().wake_by_ref();
-                            std::task::Poll::Pending
-                        }
-                    })
-                    .await;
-                }
-                let _ = tx.send((true, timer_start.elapsed()));
-            });
-
-            let (progress, timer_elapsed) = rx.await.expect("receive timer result");
+            let fired_after = spawn_fire_timer().await.expect("timer result");
             child.join_handle.as_ref().unwrap().abort();
             let _ = child.wait().await;
-            timer_handle.await.expect("join timer task");
 
-            assert!(progress, "timer must record progress");
             assert!(
-                timer_elapsed < Duration::from_millis(300),
-                "streaming path: timer fired after {timer_elapsed:?}"
+                fired_after < Duration::from_millis(300),
+                "streaming path: timer fired after {fired_after:?}"
             );
         }
     }
