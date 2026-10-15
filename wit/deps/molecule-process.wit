@@ -1,0 +1,24 @@
+package molecule:process@0.1.0;
+
+interface spawn {
+    record spawn-request {
+        name: string,
+        args: list<string>,
+        env: list<tuple<string, string>>,
+        cwd: string,
+        stdin: list<u8>,
+    }
+
+    variant output-chunk {
+        stdout(list<u8>),
+        stderr(list<u8>),
+    }
+
+    resource child {
+        read: func() -> option<output-chunk>;
+        wait: func() -> s32;
+    }
+
+    spawn: func(req: spawn-request) -> result<child, string>;
+    commands: func() -> list<string>;
+}

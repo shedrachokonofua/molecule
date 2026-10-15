@@ -1,0 +1,136 @@
+package molecule:agent@0.1.0;
+
+interface types {
+    use molecule:model/types@0.1.0.{tool-call, usage};
+
+    record limits {
+        max-turns: u32,
+        deadline-ms: u64,
+        context-window: u32,
+        spawn-depth-remaining: u32,
+        spawn-max-concurrency: u32,
+    }
+
+    enum action-space {
+        tools,
+        bash,
+    }
+
+    record config {
+        system-prompt: string,
+        action-space: action-space,
+        limits: limits,
+        answer-schema: option<string>,
+        plan: bool,
+    }
+
+    record request {
+        input: string,
+        config: config,
+        session: option<list<u8>>,
+    }
+
+    enum status {
+        completed,
+        canceled,
+        failed,
+        stuck,
+    }
+
+    record outcome {
+        status: status,
+        answer: string,
+        session: list<u8>,
+        usage: usage,
+    }
+
+    enum delta-kind {
+        text,
+        reasoning,
+        tool-args,
+        tool-output,
+    }
+
+    record delta {
+        msg: string,
+        block: u32,
+        kind: delta-kind,
+        offset: u64,
+        text: string,
+    }
+
+    record text-event {
+        msg: string,
+        block: u32,
+        text: string,
+    }
+
+    record tool-result {
+        id: string,
+        output: string,
+        is-error: bool,
+    }
+
+    variant event {
+        text(text-event),
+        reasoning(text-event),
+        tool-call(tool-call),
+        tool-result(tool-result),
+        plan(string),
+        usage(usage),
+        delta(delta),
+    }
+
+    record approval-payload {
+        id: string,
+        approved: bool,
+    }
+
+    variant control {
+        steer(string),
+        approval(approval-payload),
+        cancel(string),
+    }
+
+    enum workspace-mode {
+        shared,
+        read-only,
+        scratch,
+    }
+
+    record spawn-request {
+        description: string,
+        prompt: string,
+        agent: option<string>,
+        workspace: option<workspace-mode>,
+        subpath: option<string>,
+    }
+}
+
+interface run {
+    use types.{request, outcome};
+
+    run: func(req: request) -> result<outcome, string>;
+}
+
+interface control {
+    use types.{control as control-msg};
+
+    poll: func() -> list<control-msg>;
+}
+
+interface events {
+    use types.{event};
+
+    emit: func(e: event);
+}
+
+interface spawn {
+    use types.{spawn-request, outcome};
+
+    resource subagent {
+        wait: func() -> result<outcome, string>;
+    }
+
+    spawn: func(req: spawn-request) -> result<subagent, string>;
+}

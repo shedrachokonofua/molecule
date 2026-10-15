@@ -1,0 +1,8 @@
+package molecule:tools@0.1.0;
+
+interface call {
+    use molecule:model/types@0.1.0.{tool-spec};
+
+    %list: func() -> list<tool-spec>;
+    invoke: func(name: string, args-json: string) -> result<string, string>;
+}

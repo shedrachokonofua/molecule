@@ -1,0 +1,16 @@
+package molecule:git@0.1.0;
+
+interface remote {
+    enum service {
+        upload-pack,
+        receive-pack,
+    }
+
+    resource connection {
+        write: func(data: list<u8>) -> result<_, string>;
+        read: func() -> result<option<list<u8>>, string>;
+        finish: func() -> result<_, string>;
+    }
+
+    connect: func(url: string, service: service) -> result<connection, string>;
+}
