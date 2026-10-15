@@ -3,9 +3,7 @@ use std::time::Duration;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine};
 
-use molecule_host::hooks::{
-    ActionSpace, AgentConfig, AgentLimits, HostConfig, RunRequest,
-};
+use molecule_host::hooks::{ActionSpace, AgentConfig, AgentLimits, HostConfig, RunRequest};
 use molecule_host::limits::Limits;
 use molecule_host::linker::{RunState, add_to_linker, add_wasi_to_linker};
 use molecule_host::process::{CommandSpec, run_command_with_limits};
@@ -266,53 +264,144 @@ fn test_add_to_linker_compiles_with_test_local_store_type() -> anyhow::Result<()
 
 #[tokio::test]
 async fn test_command_and_process_skills_preopen() -> anyhow::Result<()> {
+    use molecule_host::bindings::molecule::process::spawn::{
+        Host as ProcessHost, HostChild as ProcessHostChild, SpawnRequest,
+    };
+    use molecule_host::process::{OutputChunk, run_command_with_options};
+
+    // 1. Prepare skills directory with /skills/x/SKILL.md
     let temp_skills = tempfile::tempdir()?;
-    let skill_file = temp_skills.path().join("SKILL.md");
-    std::fs::write(&skill_file, "name: test-skill\ndescription: demo")?;
+    let skill_sub = temp_skills.path().join("x");
+    std::fs::create_dir_all(&skill_sub)?;
+    let skill_content = b"name: test-skill\ndescription: demo skill for preopen verification\n";
+    std::fs::write(skill_sub.join("SKILL.md"), skill_content)?;
+
+    // 2. Compile a genuine wasm32-wasip2 component that reads /skills/x/SKILL.md and prints to stdout
+    let temp_build = tempfile::tempdir()?;
+    let src_path = temp_build.path().join("main.rs");
+    let wasm_path = temp_build.path().join("cat_skill.wasm");
+    std::fs::write(
+        &src_path,
+        r#"
+use std::fs;
+
+fn main() {
+    match fs::read_to_string("/skills/x/SKILL.md") {
+        Ok(content) => {
+            use std::io::Write;
+            std::io::stdout().write_all(content.as_bytes()).expect("failed to write stdout");
+        }
+        Err(_) => {
+            std::process::exit(1);
+        }
+    }
+}
+"#,
+    )?;
+
+    let status = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "--target", "wasm32-wasip2", "-o"])
+        .arg(&wasm_path)
+        .arg(&src_path)
+        .status()?;
+    assert!(
+        status.success(),
+        "failed to compile wasm32-wasip2 test component"
+    );
+
+    let wasm_bytes = std::fs::read(&wasm_path)?;
+    let temp_reg = tempfile::tempdir()?;
+    std::fs::write(temp_reg.path().join("cat_skill.wasm"), wasm_bytes)?;
+    let registry = Registry::load(temp_reg.path())?;
 
     let temp_work = tempfile::tempdir()?;
     let ws = Workspace::new(temp_work.path().to_path_buf(), WorkspaceMode::ReadWrite)
         .with_skills_dir(Some(temp_skills.path().to_path_buf()));
-
     assert_eq!(ws.skills_dir(), Some(temp_skills.path()));
 
-    let wat = r#"
-        (component
-            (type $run-sig (func (result (result))))
-            (core module $m
-                (func (export "run") (result i32)
-                    i32.const 0
-                )
-            )
-            (core instance $i (instantiate $m))
-            (func $r (type $run-sig)
-                (canon lift (core func $i "run"))
-            )
-            (instance $run_inst (export "run" (func $r)))
-            (export "wasi:cli/run@0.2.12" (instance $run_inst))
-        )
-    "#;
-    let bytes = wat::parse_str(wat)?;
-    let temp_reg = tempfile::tempdir()?;
-    std::fs::write(temp_reg.path().join("skillcmd.wasm"), bytes)?;
+    let spec = CommandSpec::new("cat_skill", Vec::<String>::new());
 
-    let registry = Registry::load(temp_reg.path())?;
-    let spec = CommandSpec::new("skillcmd", Vec::<String>::new());
-
-    // 1. run_command_with_limits inherits workspace.skills_dir()
+    // 3. run_command_with_limits inherits workspace.skills_dir(), verifies stdout matches exact bytes
     let out = run_command_with_limits(&registry, &ws, &spec, &Limits::default()).await?;
     assert_eq!(out.code, 0);
+    assert_eq!(out.stdout, skill_content);
 
-    // 2. run_command_with_options allows explicit skills_dir override
-    let out2 = molecule_host::process::run_command_with_options(
+    // 4. Without skills_dir preopen, reading /skills/x/SKILL.md fails and exits non-zero
+    let ws_no_skills = Workspace::new(temp_work.path().to_path_buf(), WorkspaceMode::ReadWrite);
+    let out_no_skills =
+        run_command_with_options(&registry, &ws_no_skills, &spec, &Limits::default(), None).await?;
+    assert_ne!(out_no_skills.code, 0);
+
+    // 5. run_command_with_options with explicit skills_dir override succeeds and outputs exact bytes
+    let out_override = run_command_with_options(
         &registry,
-        &ws,
+        &ws_no_skills,
         &spec,
         &Limits::default(),
         Some(temp_skills.path()),
     )
     .await?;
-    assert_eq!(out2.code, 0);
+    assert_eq!(out_override.code, 0);
+    assert_eq!(out_override.stdout, skill_content);
+
+    // 6. Direct host-side process::spawn_command execution with skills preopen
+    let mut child = molecule_host::process::spawn_command(
+        &registry,
+        &ws,
+        &spec,
+        &Limits::default(),
+        ws.skills_dir(),
+    );
+    let mut stdout_accum = Vec::new();
+    while let Some(chunk) = child.read().await {
+        if let OutputChunk::Stdout(chunk_bytes) = chunk {
+            stdout_accum.extend_from_slice(&chunk_bytes);
+        }
+    }
+    let exit_code = child.wait().await;
+    assert_eq!(exit_code, 0);
+    assert_eq!(stdout_accum, skill_content);
+
+    // 7. Direct host-side molecule:process/spawn via RunState with skills preopen
+    let mut run_state = Arc::new(RunState::new(
+        ws.clone(),
+        registry.clone(),
+        Limits::default(),
+        "events",
+    ));
+    let child_handle = ProcessHost::spawn(
+        &mut run_state,
+        SpawnRequest {
+            name: "cat_skill".to_string(),
+            args: vec![],
+            env: vec![],
+            cwd: "/work".to_string(),
+            stdin: vec![],
+        },
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    let child_rep = child_handle.rep();
+    let mut state_stdout = Vec::new();
+    while let Some(chunk) = ProcessHostChild::read(
+        &mut run_state,
+        wasmtime::component::Resource::new_borrow(child_rep),
+    )
+    .await
+    {
+        if let OutputChunk::Stdout(chunk_bytes) = chunk {
+            state_stdout.extend_from_slice(&chunk_bytes);
+        }
+    }
+    let state_exit_code = ProcessHostChild::wait(
+        &mut run_state,
+        wasmtime::component::Resource::new_borrow(child_rep),
+    )
+    .await;
+    ProcessHostChild::drop(&mut run_state, child_handle).await?;
+    assert_eq!(state_exit_code, 0);
+    assert_eq!(state_stdout, skill_content);
 
     Ok(())
 }
@@ -427,7 +516,10 @@ async fn test_cancel_isolation_two_runs() -> anyhow::Result<()> {
 
     // Run A must fail with cancel error
     let res_a = handle_a.join().await;
-    assert!(res_a.is_err(), "Run A should have failed due to cancellation");
+    assert!(
+        res_a.is_err(),
+        "Run A should have failed due to cancellation"
+    );
     let err_a = res_a.unwrap_err();
     assert!(
         format!("{err_a:#}").contains("run canceled"),
