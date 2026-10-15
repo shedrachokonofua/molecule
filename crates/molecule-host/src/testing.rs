@@ -1,5 +1,5 @@
-use std::path::PathBuf;
 use crate::workspace::{Workspace, WorkspaceMode};
+use std::path::PathBuf;
 
 /// Return the directory containing precompiled or stock components.
 ///

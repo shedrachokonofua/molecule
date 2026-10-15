@@ -2,8 +2,8 @@ use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::AsyncWrite;
-use wasmtime::component::{Linker, ResourceTable};
 use wasmtime::Store;
+use wasmtime::component::{Linker, ResourceTable};
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{I32Exit, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -122,7 +122,9 @@ pub async fn run_command_with_options(
 
     // Configure workspace preopens
     let effective_skills = skills_dir.or_else(|| workspace.skills_dir());
-    let effective_ws = workspace.clone().with_skills_dir(effective_skills.map(Path::to_path_buf));
+    let effective_ws = workspace
+        .clone()
+        .with_skills_dir(effective_skills.map(Path::to_path_buf));
     effective_ws.apply_to_wasi(&mut builder)?;
 
     let wasi_ctx = builder.build();
@@ -298,7 +300,9 @@ pub fn spawn_command(
         let effective_skills = skills_dir.or_else(|| workspace.skills_dir().map(Path::to_path_buf));
         let effective_ws = workspace.with_skills_dir(effective_skills);
         if let Err(e) = effective_ws.apply_to_wasi(&mut builder) {
-            let _ = sender.send(OutputChunk::Stderr(format!("wasi preopen error: {e}\n").into_bytes()));
+            let _ = sender.send(OutputChunk::Stderr(
+                format!("wasi preopen error: {e}\n").into_bytes(),
+            ));
             return 1;
         }
 
@@ -316,20 +320,22 @@ pub fn spawn_command(
 
         let mut linker = Linker::<CommandStoreState>::new(&engine);
         if let Err(e) = crate::linker::add_wasi_to_linker(&mut linker) {
-            let _ = sender.send(OutputChunk::Stderr(format!("linker error: {e}\n").into_bytes()));
+            let _ = sender.send(OutputChunk::Stderr(
+                format!("linker error: {e}\n").into_bytes(),
+            ));
             return 1;
         }
 
         let command = match wasmtime_wasi::p2::bindings::Command::instantiate_async(
-            &mut store,
-            &component,
-            &linker,
+            &mut store, &component, &linker,
         )
         .await
         {
             Ok(cmd) => cmd,
             Err(e) => {
-                let _ = sender.send(OutputChunk::Stderr(format!("instantiate error: {e}\n").into_bytes()));
+                let _ = sender.send(OutputChunk::Stderr(
+                    format!("instantiate error: {e}\n").into_bytes(),
+                ));
                 return 1;
             }
         };

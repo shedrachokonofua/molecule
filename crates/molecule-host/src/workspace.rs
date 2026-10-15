@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use wasmtime_wasi::filesystem::FsPerms;
 use wasmtime_wasi::WasiCtxBuilder;
+use wasmtime_wasi::filesystem::FsPerms;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceMode {
@@ -59,14 +59,20 @@ impl Workspace {
                     anyhow::bail!("workspace subdir path cannot contain '..': {}", rel);
                 }
                 Component::RootDir | Component::Prefix(_) => {
-                    anyhow::bail!("workspace subdir path cannot contain root or prefix: {}", rel);
+                    anyhow::bail!(
+                        "workspace subdir path cannot contain root or prefix: {}",
+                        rel
+                    );
                 }
                 _ => {}
             }
         }
 
         // Canonicalise canonical root
-        let canonical_root = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
+        let canonical_root = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
         let candidate = canonical_root.join(rel_path);
 
         // Ensure candidate exists or parent exists, canonicalise if possible

@@ -1,8 +1,8 @@
-use std::path::PathBuf;
-use std::sync::Arc;
-use async_trait::async_trait;
 use crate::limits::Limits;
 use crate::registry::Registry;
+use async_trait::async_trait;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 // Re-export WIT types used by hooks
 pub use crate::bindings::molecule::agent::types::{
@@ -10,9 +10,7 @@ pub use crate::bindings::molecule::agent::types::{
     Limits as AgentLimits, Outcome, Request as RunRequest, SpawnRequest, Status, TextEvent,
     ToolResult, WorkspaceMode as AgentWorkspaceMode,
 };
-pub use crate::bindings::molecule::model::chat::{
-    ChatRequest, Completion, ModelDelta, ToolChoice,
-};
+pub use crate::bindings::molecule::model::chat::{ChatRequest, Completion, ModelDelta, ToolChoice};
 pub use crate::bindings::molecule::model::types::{Message, Role, ToolCall, ToolSpec, Usage};
 pub use crate::bindings::molecule::policy::check::Verdict;
 

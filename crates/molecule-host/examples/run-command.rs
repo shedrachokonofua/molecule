@@ -1,8 +1,8 @@
-use std::io::Write;
-use std::path::PathBuf;
-use molecule_host::process::{run_command, CommandSpec};
+use molecule_host::process::{CommandSpec, run_command};
 use molecule_host::registry::Registry;
 use molecule_host::workspace::{Workspace, WorkspaceMode};
+use std::io::Write;
+use std::path::PathBuf;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

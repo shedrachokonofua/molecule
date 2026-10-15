@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use wasmtime::component::{HasData, Linker, Resource, ResourceTable};
+use wasmtime_wasi::WasiView;
 use wasmtime_wasi::cli::{WasiCli, WasiCliView as _};
 use wasmtime_wasi::clocks::{WasiClocks, WasiClocksView as _};
 use wasmtime_wasi::filesystem::{WasiFilesystem, WasiFilesystemView as _};
 use wasmtime_wasi::p2::bindings::{cli, clocks, filesystem, random};
 use wasmtime_wasi::random::WasiRandom;
-use wasmtime_wasi::WasiView;
 
 use crate::bindings;
 use crate::hooks::{
@@ -189,10 +189,7 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         };
         if let Some(stream) = stream {
             let mut stream_guard = stream.lock().await;
-            stream_guard
-                .finish()
-                .await
-                .map_err(|e| e.to_string())
+            stream_guard.finish().await.map_err(|e| e.to_string())
         } else {
             Err("completion stream not found".to_string())
         }
@@ -252,10 +249,7 @@ impl bindings::molecule::process::spawn::HostChild for Arc<RunState> {
         }
     }
 
-    async fn wait(
-        &mut self,
-        self_: Resource<bindings::molecule::process::spawn::Child>,
-    ) -> i32 {
+    async fn wait(&mut self, self_: Resource<bindings::molecule::process::spawn::Child>) -> i32 {
         let child = {
             let guard = self.resources.lock().await;
             guard.children.get(&self_.rep()).cloned()

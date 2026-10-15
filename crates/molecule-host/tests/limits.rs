@@ -4,8 +4,8 @@ use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine};
 
 use molecule_host::limits::Limits;
-use molecule_host::linker::{add_to_linker, add_wasi_to_linker, RunState};
-use molecule_host::process::{run_command_with_limits, CommandSpec};
+use molecule_host::linker::{RunState, add_to_linker, add_wasi_to_linker};
+use molecule_host::process::{CommandSpec, run_command_with_limits};
 use molecule_host::registry::Registry;
 use molecule_host::workspace::{Workspace, WorkspaceMode};
 
@@ -43,7 +43,10 @@ async fn test_epoch_deadline_kills_infinite_loop() -> anyhow::Result<()> {
     };
 
     let result = run_command_with_limits(&registry, &workspace, &spec, &limits).await;
-    assert!(result.is_err(), "expected infinite loop to fail by epoch deadline");
+    assert!(
+        result.is_err(),
+        "expected infinite loop to fail by epoch deadline"
+    );
     let err = result.unwrap_err();
     println!("Epoch error Display: {err}");
     println!("Epoch error Alt: {err:#}");
@@ -309,4 +312,3 @@ async fn test_command_and_process_skills_preopen() -> anyhow::Result<()> {
 
     Ok(())
 }
-

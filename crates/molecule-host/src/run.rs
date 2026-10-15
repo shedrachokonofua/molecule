@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex, Notify};
-use wasmtime::component::{Component, Linker, ResourceTable};
+use tokio::sync::{Mutex, Notify, mpsc};
 use wasmtime::Store;
+use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::bindings;
@@ -10,7 +10,7 @@ use crate::hooks::{
     ApprovalPayload, Control, ControlSource, Event, EventSink, HostConfig, Outcome, RunRequest,
 };
 use crate::limits::MemoryLimiter;
-use crate::linker::{add_to_linker, add_wasi_to_linker, RunState};
+use crate::linker::{RunState, add_to_linker, add_wasi_to_linker};
 use crate::workspace::Workspace;
 
 /// Asynchronous stream of agent events.
@@ -231,10 +231,10 @@ impl Host {
                 add_to_linker(&mut linker, |s| s.run_state.clone())?;
 
                 let mut builder = WasiCtxBuilder::new();
-                let effective_skills =
-                    skills_dir.as_deref().or_else(|| workspace.skills_dir());
-                let effective_ws =
-                    workspace.clone().with_skills_dir(effective_skills.map(std::path::Path::to_path_buf));
+                let effective_skills = skills_dir.as_deref().or_else(|| workspace.skills_dir());
+                let effective_ws = workspace
+                    .clone()
+                    .with_skills_dir(effective_skills.map(std::path::Path::to_path_buf));
                 effective_ws.apply_to_wasi(&mut builder)?;
                 let wasi_ctx = builder.build();
 
@@ -252,7 +252,10 @@ impl Host {
 
                 let agent =
                     bindings::Agent::instantiate_async(&mut store, &component, &linker).await?;
-                let run_res = agent.molecule_agent_run().call_run(&mut store, &request).await?;
+                let run_res = agent
+                    .molecule_agent_run()
+                    .call_run(&mut store, &request)
+                    .await?;
                 match run_res {
                     Ok(outcome) => Ok(outcome),
                     Err(err_msg) => anyhow::bail!("agent error: {err_msg}"),
