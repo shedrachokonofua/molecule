@@ -704,17 +704,13 @@ async fn test_cancel_isolation_two_runs() -> anyhow::Result<()> {
         "Expected 'run canceled' error on A, got: {err_a:#}"
     );
 
-    // Assert Run B is still running after A has been killed
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Run B can now be canceled cleanly
-    handle_b.cancel("cleanup B");
-    let res_b = handle_b.join().await;
-    assert!(res_b.is_err(), "Run B should fail upon cancel");
-    let err_b = res_b.unwrap_err();
+    // B's infinite loop only ends at its own 10 s deadline or a cancel, so its join must
+    // still be pending after A was killed. Dropping a timed-out join leaves B detached to
+    // run out its deadline, which is the outcome this test allows.
+    let b_join = tokio::time::timeout(Duration::from_millis(200), handle_b.join()).await;
     assert!(
-        format!("{err_b:#}").contains("run canceled"),
-        "Expected 'run canceled' error on B, got: {err_b:#}"
+        b_join.is_err(),
+        "run B completed while only run A was killed: {b_join:?}"
     );
 
     Ok(())
