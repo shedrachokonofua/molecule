@@ -276,10 +276,7 @@ impl ChildProcess {
             return code;
         }
         if let Some(handle) = self.join_handle.as_mut() {
-            let code = match handle.await {
-                Ok(c) => c,
-                Err(_) => -1,
-            };
+            let code = handle.await.unwrap_or(-1);
             self.join_handle = None;
             self.exit_code = Some(code);
             return code;
@@ -514,16 +511,29 @@ mod tests {
                 run_command_with_limits(&reg, &ws, &sp, &limits).await
             });
 
-            let timer_start = std::time::Instant::now();
-            let mut progress = false;
-            while timer_start.elapsed() < Duration::from_millis(30) {
-                tokio::task::yield_now().await;
-            }
-            progress = true;
-            let timer_elapsed = timer_start.elapsed();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let timer_handle = tokio::spawn(async move {
+                let timer_start = std::time::Instant::now();
+                while timer_start.elapsed() < Duration::from_millis(30) {
+                    let mut yielded = false;
+                    std::future::poll_fn(|cx| {
+                        if yielded {
+                            std::task::Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+                let _ = tx.send((true, timer_start.elapsed()));
+            });
 
+            let (progress, timer_elapsed) = rx.await.expect("receive timer result");
             direct_handle.abort();
             let _ = direct_handle.await;
+            timer_handle.await.expect("join timer task");
 
             assert!(progress, "timer must record progress");
             assert!(
@@ -536,16 +546,29 @@ mod tests {
         {
             let mut child = spawn_command(&registry, &workspace, &spec, &limits, None);
 
-            let timer_start = std::time::Instant::now();
-            let mut progress = false;
-            while timer_start.elapsed() < Duration::from_millis(30) {
-                tokio::task::yield_now().await;
-            }
-            progress = true;
-            let timer_elapsed = timer_start.elapsed();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let timer_handle = tokio::spawn(async move {
+                let timer_start = std::time::Instant::now();
+                while timer_start.elapsed() < Duration::from_millis(30) {
+                    let mut yielded = false;
+                    std::future::poll_fn(|cx| {
+                        if yielded {
+                            std::task::Poll::Ready(())
+                        } else {
+                            yielded = true;
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+                let _ = tx.send((true, timer_start.elapsed()));
+            });
 
+            let (progress, timer_elapsed) = rx.await.expect("receive timer result");
             child.join_handle.as_ref().unwrap().abort();
             let _ = child.wait().await;
+            timer_handle.await.expect("join timer task");
 
             assert!(progress, "timer must record progress");
             assert!(
