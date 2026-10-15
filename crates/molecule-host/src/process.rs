@@ -650,8 +650,7 @@ mod tests {
             let mut child = spawn_command(&registry, &workspace, &spec, &limits, None);
 
             let fired_after = spawn_fire_timer().await.expect("timer result");
-            child.join_handle.as_ref().unwrap().abort();
-            let _ = child.wait().await;
+            child.terminate().await;
 
             assert!(
                 fired_after < Duration::from_millis(300),
