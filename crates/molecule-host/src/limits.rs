@@ -34,30 +34,55 @@ impl Limits {
 /// A wasmtime `ResourceLimiter` that enforces a hard memory cap and traps on exceeding it.
 pub struct MemoryLimiter {
     pub max_bytes: usize,
+    pub allocated_bytes: usize,
+    last_growth_delta: usize,
 }
 
 impl MemoryLimiter {
     pub fn new(max_bytes: usize) -> Self {
-        Self { max_bytes }
+        Self {
+            max_bytes,
+            allocated_bytes: 0,
+            last_growth_delta: 0,
+        }
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
     }
 }
 
 impl ResourceLimiter for MemoryLimiter {
     fn memory_growing(
         &mut self,
-        _current: usize,
+        current: usize,
         desired: usize,
         _maximum: Option<usize>,
     ) -> Result<bool, Error> {
-        if desired > self.max_bytes {
+        let delta = desired.saturating_sub(current);
+        let new_total = self
+            .allocated_bytes
+            .checked_add(delta)
+            .ok_or_else(|| wasmtime::Error::msg("memory limit exceeded: aggregate overflow"))?;
+
+        if new_total > self.max_bytes {
             // Returning an Err causes memory.grow to raise a WebAssembly trap
             Err(wasmtime::Error::msg(format!(
-                "memory limit exceeded: requested {} bytes, limit is {} bytes",
-                desired, self.max_bytes
+                "memory limit exceeded: requested {} bytes, total allocated {} bytes, limit is {} bytes",
+                desired, new_total, self.max_bytes
             )))
         } else {
+            self.allocated_bytes = new_total;
+            self.last_growth_delta = delta;
             Ok(true)
         }
+    }
+
+    fn memory_grow_failed(&mut self, error: Error) -> Result<(), Error> {
+        let _ = error;
+        self.allocated_bytes = self.allocated_bytes.saturating_sub(self.last_growth_delta);
+        self.last_growth_delta = 0;
+        Ok(())
     }
 
     fn table_growing(

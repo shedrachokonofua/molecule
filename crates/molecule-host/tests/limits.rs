@@ -122,6 +122,97 @@ async fn test_memory_cap_traps_growing_allocation() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn test_memory_cap_is_aggregate() -> anyhow::Result<()> {
+    // WAT command component instantiating two core modules, each with (memory 2).
+    // Total requested = 4 pages (262144 bytes).
+    // Cap is 3 pages (196608 bytes). Instantiation must fail even though neither memory individually exceeds 196608 bytes.
+    let wat = r#"
+        (component
+            (type $run-sig (func (result (result))))
+            (core module $m1
+                (memory (export "mem1") 2)
+            )
+            (core module $m2
+                (memory (export "mem2") 2)
+            )
+            (core instance $i1 (instantiate $m1))
+            (core instance $i2 (instantiate $m2))
+            (core module $mrun
+                (func (export "run") (result i32)
+                    (i32.const 0)
+                )
+            )
+            (core instance $irun (instantiate $mrun))
+            (func $r (type $run-sig)
+                (canon lift (core func $irun "run"))
+            )
+            (instance $run_inst (export "run" (func $r)))
+            (export "wasi:cli/run@0.2.12" (instance $run_inst))
+        )
+    "#;
+    let bytes = wat::parse_str(wat)?;
+    let temp = tempfile::tempdir()?;
+    let wasm_path = temp.path().join("multimem.wasm");
+    std::fs::write(&wasm_path, bytes)?;
+
+    let registry = Registry::load(temp.path())?;
+    let workspace = Workspace::new(temp.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let spec = CommandSpec::new("multimem", Vec::<String>::new());
+    let limits = Limits {
+        epoch_deadline: Duration::from_secs(5),
+        memory_bytes: 3 * 65536,
+    };
+
+    let result = run_command_with_limits(&registry, &workspace, &spec, &limits).await;
+    assert!(result.is_err(), "expected instantiation to fail due to aggregate memory limit");
+    let err = result.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("memory limit exceeded"),
+        "expected error about memory limit exceeded, got: {err:#}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_memory_limiter_rollback_and_overflow() -> anyhow::Result<()> {
+    use molecule_host::limits::MemoryLimiter;
+    use wasmtime::{Engine, Memory, MemoryType, ResourceLimiter, Store};
+
+    let engine = Engine::default();
+    let mut store = Store::new(&engine, MemoryLimiter::new(3 * 65536));
+    store.limiter(|s| s);
+
+    // Creates a 1-page memory with maximum 1
+    let mem1 = Memory::new(&mut store, MemoryType::new(1, Some(1)))?;
+    assert_eq!(store.data().allocated_bytes(), 65536);
+
+    // Tries grow(1) (must fail)
+    let grow_res = mem1.grow(&mut store, 1);
+    assert!(grow_res.is_err());
+    assert_eq!(store.data().allocated_bytes(), 65536);
+
+    // Creates a 2-page memory (must succeed)
+    let _mem2 = Memory::new(&mut store, MemoryType::new(2, None))?;
+    assert_eq!(store.data().allocated_bytes(), 3 * 65536);
+
+    // Rejects another 1-page memory
+    let mem3_res = Memory::new(&mut store, MemoryType::new(1, None));
+    assert!(mem3_res.is_err());
+
+    // Checked-add overflow unit assertion
+    let mut limiter = MemoryLimiter::new(usize::MAX);
+    limiter.allocated_bytes = usize::MAX - 10;
+    let overflow_res = limiter.memory_growing(0, 20, None);
+    assert!(overflow_res.is_err());
+    let err = overflow_res.unwrap_err();
+    assert!(err.to_string().contains("aggregate overflow"));
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_each_run_gets_fresh_store() -> anyhow::Result<()> {
     // Component with a mutable core global counter.
     // If stores are fresh, each run sees $counter == 0, sets it to 1, and exits with 0.
