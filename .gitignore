@@ -14,3 +14,4 @@ spikes/lg2-wasi/libgit2/
 spikes/lg2-wasi/build/
 spikes/lg2-wasi/ws/
 spikes/lg2-wasi/home/
+.tools/

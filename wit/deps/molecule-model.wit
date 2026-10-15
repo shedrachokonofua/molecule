@@ -1,0 +1,76 @@
+package molecule:model@0.1.0;
+
+interface types {
+    record tool-spec {
+        name: string,
+        description: string,
+        parameters-json: string,
+    }
+
+    record tool-call {
+        id: string,
+        name: string,
+        args-json: string,
+    }
+
+    enum role {
+        system,
+        user,
+        assistant,
+        tool,
+    }
+
+    record message {
+        role: role,
+        content: string,
+        reasoning: option<string>,
+        tool-calls: list<tool-call>,
+        tool-call-id: option<string>,
+    }
+
+    record usage {
+        input-tokens: u64,
+        output-tokens: u64,
+    }
+}
+
+interface chat {
+    use types.{tool-spec, message, usage};
+
+    record chat-request {
+        messages: list<message>,
+        tools: list<tool-spec>,
+        max-tokens: option<u32>,
+        tool-choice: tool-choice,
+    }
+
+    enum tool-choice {
+        auto,
+        %none,
+    }
+
+    enum delta-kind {
+        text,
+        reasoning,
+        tool-args,
+    }
+
+    record model-delta {
+        block: u32,
+        kind: delta-kind,
+        text: string,
+    }
+
+    record completion {
+        id: string,
+        message: message,
+        usage: usage,
+    }
+
+    resource completion-stream {
+        next: func() -> option<model-delta>;
+        finish: func() -> result<completion, string>;
+    }
+
+    complete: func(req: chat-request) -> result<completion-stream, string>;
+}

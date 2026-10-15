@@ -1,0 +1,20 @@
+image: rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6
+
+fmt:
+  script:
+    - cargo fmt --all -- --check
+
+clippy:
+  script:
+    - cargo clippy --workspace --all-targets -- -D warnings
+
+test:
+  script:
+    - cargo test --workspace
+
+components:
+  script:
+    - bash tools/fetch-tool.sh wasi-sdk
+    - bash tools/fetch-tool.sh cmake
+    - scripts/build-components.sh
+    - MOLECULE_REQUIRE_COMPONENTS=1 cargo test --workspace

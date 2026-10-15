@@ -1,0 +1,13 @@
+package molecule:policy@0.1.0;
+
+interface check {
+    use molecule:model/types@0.1.0.{tool-call};
+
+    variant verdict {
+        allow,
+        deny(string),
+        ask(string),
+    }
+
+    check: func(call: tool-call) -> verdict;
+}

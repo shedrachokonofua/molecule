@@ -1,0 +1,21 @@
+[package]
+name = "molecule-host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wasmtime = { workspace = true }
+wasmtime-wasi = { workspace = true }
+wasmtime-wasi-io = { workspace = true }
+wit-parser = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+
+[dev-dependencies]
+wit-parser = { workspace = true }
+serde_yaml = "0.9"
+toml = "0.8"
