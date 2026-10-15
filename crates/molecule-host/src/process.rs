@@ -53,6 +53,19 @@ struct CommandStoreState {
     limiter: MemoryLimiter,
 }
 
+/// Trap a command once its absolute deadline passes, yielding to the executor at
+/// every epoch tick so a looping command cannot starve other tasks on the runtime.
+fn set_command_deadline(store: &mut Store<CommandStoreState>, limits: &Limits) {
+    let deadline_at = std::time::Instant::now() + limits.epoch_deadline;
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_| {
+        if std::time::Instant::now() >= deadline_at {
+            return Err(wasmtime::Error::msg("epoch deadline exceeded"));
+        }
+        Ok(wasmtime::UpdateDeadline::Yield(1))
+    });
+}
+
 impl WasiView for CommandStoreState {
     fn ctx(&mut self) -> WasiCtxView<'_> {
         WasiCtxView {
@@ -138,8 +151,7 @@ pub async fn run_command_with_options(
 
     let mut store = Store::new(registry.engine(), state);
     store.limiter(|s| &mut s.limiter);
-    store.set_epoch_deadline(limits.deadline_ticks());
-    store.epoch_deadline_trap();
+    set_command_deadline(&mut store, limits);
 
     let mut linker = Linker::<CommandStoreState>::new(registry.engine());
     crate::linker::add_wasi_to_linker(&mut linker)?;
@@ -352,8 +364,7 @@ pub fn spawn_command(
 
         let mut store = Store::new(&engine, state);
         store.limiter(|s| &mut s.limiter);
-        store.set_epoch_deadline(limits.deadline_ticks());
-        store.epoch_deadline_trap();
+        set_command_deadline(&mut store, &limits);
 
         let mut linker = Linker::<CommandStoreState>::new(&engine);
         if let Err(e) = crate::linker::add_wasi_to_linker(&mut linker) {
@@ -415,6 +426,7 @@ pub fn spawn_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
@@ -452,5 +464,94 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 64, "expected exactly 64 enqueued chunks");
+    }
+
+    const LOOPING_COMMAND_WAT: &str = r#"
+        (component
+            (type $run-sig (func (result (result))))
+            (core module $m
+                (func (export "run") (result i32)
+                    (loop (br 0))
+                    (i32.const 0)
+                )
+            )
+            (core instance $i (instantiate $m))
+            (func $r (type $run-sig)
+                (canon lift (core func $i "run"))
+            )
+            (instance $run_inst (export "run" (func $r)))
+            (export "wasi:cli/run@0.2.12" (instance $run_inst))
+        )
+    "#;
+
+    fn looping_registry() -> (tempfile::TempDir, Registry) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bytes = wat::parse_str(LOOPING_COMMAND_WAT).expect("valid WAT");
+        std::fs::write(temp.path().join("looper.wasm"), bytes).expect("write component");
+        let registry = Registry::load(temp.path()).expect("load registry");
+        (temp, registry)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_looping_commands_yield() {
+        let (_temp, registry) = looping_registry();
+        let workspace = Workspace::new(
+            tempfile::tempdir().expect("tempdir").path().to_path_buf(),
+            crate::workspace::WorkspaceMode::ReadWrite,
+        );
+        let limits = Limits {
+            epoch_deadline: Duration::from_secs(1),
+            memory_bytes: 512 * 1024 * 1024,
+        };
+        let spec = CommandSpec::new("looper", Vec::<String>::new());
+
+        // Subcase 1: Direct path
+        {
+            let reg = registry.clone();
+            let ws = workspace.clone();
+            let sp = spec.clone();
+            let direct_handle = tokio::spawn(async move {
+                run_command_with_limits(&reg, &ws, &sp, &limits).await
+            });
+
+            let timer_start = std::time::Instant::now();
+            let mut progress = false;
+            while timer_start.elapsed() < Duration::from_millis(30) {
+                tokio::task::yield_now().await;
+            }
+            progress = true;
+            let timer_elapsed = timer_start.elapsed();
+
+            direct_handle.abort();
+            let _ = direct_handle.await;
+
+            assert!(progress, "timer must record progress");
+            assert!(
+                timer_elapsed < Duration::from_millis(300),
+                "direct path: timer fired after {timer_elapsed:?}"
+            );
+        }
+
+        // Subcase 2: Streaming path
+        {
+            let mut child = spawn_command(&registry, &workspace, &spec, &limits, None);
+
+            let timer_start = std::time::Instant::now();
+            let mut progress = false;
+            while timer_start.elapsed() < Duration::from_millis(30) {
+                tokio::task::yield_now().await;
+            }
+            progress = true;
+            let timer_elapsed = timer_start.elapsed();
+
+            child.join_handle.as_ref().unwrap().abort();
+            let _ = child.wait().await;
+
+            assert!(progress, "timer must record progress");
+            assert!(
+                timer_elapsed < Duration::from_millis(300),
+                "streaming path: timer fired after {timer_elapsed:?}"
+            );
+        }
     }
 }
