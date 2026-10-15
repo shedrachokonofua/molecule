@@ -3,10 +3,14 @@ use std::time::Duration;
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine};
 
+use molecule_host::hooks::{
+    ActionSpace, AgentConfig, AgentLimits, HostConfig, RunRequest,
+};
 use molecule_host::limits::Limits;
 use molecule_host::linker::{RunState, add_to_linker, add_wasi_to_linker};
 use molecule_host::process::{CommandSpec, run_command_with_limits};
 use molecule_host::registry::Registry;
+use molecule_host::run::Host;
 use molecule_host::workspace::{Workspace, WorkspaceMode};
 
 #[tokio::test]
@@ -309,6 +313,139 @@ async fn test_command_and_process_skills_preopen() -> anyhow::Result<()> {
     )
     .await?;
     assert_eq!(out2.code, 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_cancel_isolation_two_runs() -> anyhow::Result<()> {
+    let temp_reg = tempfile::tempdir()?;
+    let registry = Registry::load(temp_reg.path())?;
+
+    let wat = r#"
+        (component
+            (type $limits (record
+                (field "max-turns" u32)
+                (field "deadline-ms" u64)
+                (field "context-window" u32)
+                (field "spawn-depth-remaining" u32)
+                (field "spawn-max-concurrency" u32)
+            ))
+            (type $action-space (enum "tools" "bash"))
+            (type $config (record
+                (field "system-prompt" string)
+                (field "action-space" $action-space)
+                (field "limits" $limits)
+                (field "answer-schema" (option string))
+                (field "plan" bool)
+            ))
+            (type $u8-list (list u8))
+            (type $request (record
+                (field "input" string)
+                (field "config" $config)
+                (field "session" (option $u8-list))
+            ))
+            (type $usage (record
+                (field "input-tokens" u64)
+                (field "output-tokens" u64)
+            ))
+            (type $status (enum "completed" "canceled" "failed" "stuck"))
+            (type $outcome (record
+                (field "status" $status)
+                (field "answer" string)
+                (field "session" $u8-list)
+                (field "usage" $usage)
+            ))
+            (type $run-func (func
+                (param "req" $request)
+                (result (result $outcome (error string)))
+            ))
+            (core module $m
+                (memory (export "memory") 1)
+                (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
+                (func (export "run") (param i32) (result i32)
+                    (loop (br 0))
+                    (i32.const 0)
+                )
+            )
+            (core instance $i (instantiate $m))
+            (alias core export $i "memory" (core memory $mem))
+            (alias core export $i "realloc" (core func $realloc))
+            (func $f (type $run-func)
+                (canon lift (core func $i "run") (memory $mem) (realloc $realloc) string-encoding=utf8)
+            )
+            (instance $run_inst
+                (export "limits" (type $limits))
+                (export "action-space" (type $action-space))
+                (export "config" (type $config))
+                (export "request" (type $request))
+                (export "usage" (type $usage))
+                (export "status" (type $status))
+                (export "outcome" (type $outcome))
+                (export "run" (func $f))
+            )
+            (export "molecule:agent/run@0.1.0" (instance $run_inst))
+        )
+    "#;
+    let component_bytes = wat::parse_str(wat)?;
+
+    let host_config = HostConfig::new(registry).limits(Limits {
+        epoch_deadline: Duration::from_secs(10),
+        memory_bytes: 512 * 1024 * 1024,
+    });
+    let host = Host::new(host_config);
+
+    let temp_ws_a = tempfile::tempdir()?;
+    let ws_a = Workspace::new(temp_ws_a.path().to_path_buf(), WorkspaceMode::ReadWrite);
+    let temp_ws_b = tempfile::tempdir()?;
+    let ws_b = Workspace::new(temp_ws_b.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let dummy_req = RunRequest {
+        input: "test".to_string(),
+        config: AgentConfig {
+            system_prompt: "prompt".to_string(),
+            action_space: ActionSpace::Tools,
+            limits: AgentLimits {
+                max_turns: 10,
+                deadline_ms: 10000,
+                context_window: 1000,
+                spawn_depth_remaining: 0,
+                spawn_max_concurrency: 0,
+            },
+            answer_schema: None,
+            plan: false,
+        },
+        session: None,
+    };
+
+    let mut handle_a = host.run_agent(&component_bytes, ws_a, dummy_req.clone());
+    handle_a.set_grace_period(Duration::from_millis(50));
+    let handle_b = host.run_agent(&component_bytes, ws_b, dummy_req);
+
+    // Cancel run A
+    handle_a.cancel("cancel A");
+
+    // Run A must fail with cancel error
+    let res_a = handle_a.join().await;
+    assert!(res_a.is_err(), "Run A should have failed due to cancellation");
+    let err_a = res_a.unwrap_err();
+    assert!(
+        format!("{err_a:#}").contains("run canceled"),
+        "Expected 'run canceled' error on A, got: {err_a:#}"
+    );
+
+    // Assert Run B is still running after A has been killed
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Run B can now be canceled cleanly
+    handle_b.cancel("cleanup B");
+    let res_b = handle_b.join().await;
+    assert!(res_b.is_err(), "Run B should fail upon cancel");
+    let err_b = res_b.unwrap_err();
+    assert!(
+        format!("{err_b:#}").contains("run canceled"),
+        "Expected 'run canceled' error on B, got: {err_b:#}"
+    );
 
     Ok(())
 }

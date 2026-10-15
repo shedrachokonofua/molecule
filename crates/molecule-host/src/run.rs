@@ -1,8 +1,9 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, mpsc};
-use wasmtime::Store;
 use wasmtime::component::{Component, Linker, ResourceTable};
+use wasmtime::{Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::bindings;
@@ -67,8 +68,9 @@ pub struct RunHandle {
     control_tx: mpsc::UnboundedSender<Control>,
     control_rx: Arc<Mutex<mpsc::UnboundedReceiver<Control>>>,
     event_rx: Arc<Mutex<mpsc::UnboundedReceiver<Event>>>,
-    engine: wasmtime::Engine,
-    epoch_ticks: u64,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_called: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
     grace_period: Duration,
     cancel_notify: Arc<Notify>,
     join_handle: Option<tokio::task::JoinHandle<anyhow::Result<Outcome>>>,
@@ -98,18 +100,24 @@ impl RunHandle {
     /// Request cooperative cancellation. If the run does not stop within the grace period,
     /// an epoch kill terminates it.
     pub fn cancel(&self, reason: impl Into<String>) {
+        if self.finished.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.cancel_called.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let _ = self.control_tx.send(Control::Cancel(reason.into()));
 
-        let engine = self.engine.clone();
-        let ticks = self.epoch_ticks;
+        let cancel_flag = self.cancel_flag.clone();
         let grace_period = self.grace_period;
         let cancel_notify = self.cancel_notify.clone();
+        let finished = self.finished.clone();
 
         tokio::spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(grace_period) => {
-                    for _ in 0..ticks.max(1) {
-                        engine.increment_epoch();
+                    if !finished.load(Ordering::Relaxed) {
+                        cancel_flag.store(true, Ordering::Relaxed);
                     }
                 }
                 _ = cancel_notify.notified() => {}
@@ -129,6 +137,7 @@ impl RunHandle {
             .take()
             .ok_or_else(|| anyhow::anyhow!("agent run already joined"))?;
         let res = handle.await?;
+        self.finished.store(true, Ordering::Relaxed);
         self.cancel_notify.notify_waiters();
         res
     }
@@ -220,6 +229,12 @@ impl Host {
         run_state.event_sink = event_sink;
         let run_state = Arc::new(run_state);
 
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_called = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+
+        let cancel_flag_store = cancel_flag.clone();
+        let finished_inner = finished.clone();
         let cancel_notify_inner = cancel_notify.clone();
         let engine_for_task = engine.clone();
 
@@ -247,8 +262,17 @@ impl Host {
 
                 let mut store = Store::new(&engine_for_task, state);
                 store.limiter(|s| &mut s.limiter);
-                store.set_epoch_deadline(limits.deadline_ticks());
-                store.epoch_deadline_trap();
+                let deadline_at = std::time::Instant::now() + limits.epoch_deadline;
+                store.set_epoch_deadline(1);
+                store.epoch_deadline_callback(move |_ctx| {
+                    if cancel_flag_store.load(Ordering::Relaxed) {
+                        return Err(wasmtime::Error::msg("run canceled"));
+                    }
+                    if std::time::Instant::now() >= deadline_at {
+                        return Err(wasmtime::Error::msg("epoch deadline exceeded"));
+                    }
+                    Ok(UpdateDeadline::Yield(1))
+                });
 
                 let agent =
                     bindings::Agent::instantiate_async(&mut store, &component, &linker).await?;
@@ -263,6 +287,7 @@ impl Host {
             }
             .await;
 
+            finished_inner.store(true, Ordering::Relaxed);
             cancel_notify_inner.notify_waiters();
             res
         });
@@ -271,8 +296,9 @@ impl Host {
             control_tx,
             control_rx,
             event_rx: Arc::new(Mutex::new(event_rx)),
-            engine,
-            epoch_ticks: limits.deadline_ticks(),
+            cancel_flag,
+            cancel_called,
+            finished,
             grace_period: Duration::from_secs(2),
             cancel_notify,
             join_handle: Some(join_handle),
