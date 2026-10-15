@@ -1130,6 +1130,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "cap-primitives",
  "criterion",
  "serde",
  "serde_json",

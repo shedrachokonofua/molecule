@@ -243,6 +243,90 @@ fn test_subdir_rejects_path_traversal_and_absolute_paths() -> anyhow::Result<()>
     let sub_ws = ws.subdir("sub")?;
     assert_eq!(sub_ws.root(), valid_sub.canonicalize()?);
 
+    // Nested missing-directory creation
+    let nested_sub = ws.subdir("nested/missing/dir")?;
+    assert!(nested_sub.root().exists());
+
+    // Symlink pointing outside rejected
+    let outside_dir = tempfile::tempdir()?;
+    let sym_path = temp.path().join("out_sym");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside_dir.path(), &sym_path)?;
+    assert!(ws.subdir("out_sym").is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_subdir_race_symlink_replacement() -> anyhow::Result<()> {
+    let temp_build = tempfile::tempdir()?;
+    let src_path = temp_build.path().join("main.rs");
+    let wasm_path = temp_build.path().join("check_inside.wasm");
+    std::fs::write(
+        &src_path,
+        r#"
+use std::fs;
+
+fn main() {
+    let inside = fs::read_to_string("/work/inside.txt").expect("failed to read inside.txt");
+    if inside != "inside_secret" {
+        std::process::exit(1);
+    }
+    if fs::metadata("/work/secret.txt").is_ok() {
+        std::process::exit(2);
+    }
+}
+"#,
+    )?;
+
+    let status = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "--target", "wasm32-wasip2", "-o"])
+        .arg(&wasm_path)
+        .arg(&src_path)
+        .status()?;
+    assert!(
+        status.success(),
+        "failed to compile wasm32-wasip2 test component"
+    );
+
+    let wasm_bytes = std::fs::read(&wasm_path)?;
+    let temp_reg = tempfile::tempdir()?;
+    std::fs::write(temp_reg.path().join("check_inside.wasm"), wasm_bytes)?;
+    let registry = Registry::load(temp_reg.path())?;
+
+    let temp_parent = tempfile::tempdir()?;
+    let ws = Workspace::new(temp_parent.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    // Create child containing inside.txt
+    let child_path = temp_parent.path().join("child");
+    std::fs::create_dir(&child_path)?;
+    std::fs::write(child_path.join("inside.txt"), "inside_secret")?;
+
+    // Obtain sub_ws
+    let sub_ws = ws.subdir("child")?;
+
+    // Rename child to backup
+    let backup_path = temp_parent.path().join("child_backup");
+    std::fs::rename(&child_path, &backup_path)?;
+
+    // Create outside directory with secret.txt
+    let temp_outside = tempfile::tempdir()?;
+    std::fs::write(temp_outside.path().join("secret.txt"), "outside_secret")?;
+
+    // Replace original name with symlink to outside directory
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(temp_outside.path(), &child_path)?;
+
+    // Run command through sub_ws: asserts /work/inside.txt equals inside bytes and /work/secret.txt cannot be read
+    let spec = CommandSpec::new("check_inside", Vec::<String>::new());
+    let out = run_command_with_limits(&registry, &sub_ws, &spec, &Limits::default()).await?;
+    assert_eq!(
+        out.code,
+        0,
+        "expected exit code 0, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
     Ok(())
 }
 
