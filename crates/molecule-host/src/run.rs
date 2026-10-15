@@ -270,6 +270,7 @@ impl Host {
         let engine_for_task = engine.clone();
         let deadline_at = std::time::Instant::now() + limits.epoch_deadline;
         let kill_deadline = tokio::time::Instant::from_std(deadline_at);
+        let cleanup_state = run_state.clone();
 
         let join_handle = tokio::spawn(async move {
             let _kill_sender = kill_tx_for_task;
@@ -320,6 +321,7 @@ impl Host {
             };
             let res = guard_execution(execution, kill_rx, kill_deadline).await;
 
+            cleanup_state.shutdown_children().await;
             finished_inner.store(true, Ordering::Relaxed);
             cancel_notify_inner.notify_waiters();
             res
@@ -464,11 +466,9 @@ mod tests {
     #[tokio::test]
     async fn test_explicit_control_source_overrides_configured_source() {
         let explicit = vec![Control::Steer("explicit steer".to_string())];
-        let host = Host::new(
-            HostConfig::new(empty_registry()).control_source(Arc::new(FixedControlSource(
-                vec![Control::Cancel("configured cancel".to_string())],
-            ))),
-        );
+        let host = Host::new(HostConfig::new(empty_registry()).control_source(Arc::new(
+            FixedControlSource(vec![Control::Cancel("configured cancel".to_string())]),
+        )));
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         internal_tx
             .send(Control::Steer("internal steer".to_string()))

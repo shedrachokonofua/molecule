@@ -288,6 +288,31 @@ impl ChildProcess {
         }
         self.exit_code.unwrap_or(0)
     }
+
+    /// Stop the command and wait until its task has ended.
+    ///
+    /// Termination stops further guest execution and new WASI calls. It cannot retract
+    /// filesystem operations the OS already accepted: blocking WASI I/O runs on blocking
+    /// threads that abort cannot interrupt. Buffered output stays readable.
+    pub(crate) async fn terminate(&mut self) {
+        if let Some(handle) = self.join_handle.as_mut() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        self.join_handle.take();
+        self.exit_code = self.exit_code.or(Some(-1));
+        self.receiver.close();
+    }
+}
+
+// Dropping a Tokio JoinHandle detaches the task, which would keep the command writing
+// to its preopened workspace after the owning run has released it.
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.join_handle {
+            handle.abort();
+        }
+    }
 }
 
 /// Spawn a command streaming stdout and stderr chunks into a ChildProcess.
@@ -427,6 +452,7 @@ pub fn spawn_command(
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{assert_progress_stops, progress_registry, wait_for_progress};
     use super::*;
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
@@ -507,6 +533,89 @@ mod tests {
         rx
     }
 
+    fn progress_workspace(dir: &std::path::Path) -> Workspace {
+        Workspace::new(
+            dir.to_path_buf(),
+            crate::workspace::WorkspaceMode::ReadWrite,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_dropping_child_aborts_its_task() {
+        let (_reg_temp, registry) = progress_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let workspace = progress_workspace(work.path());
+        let spec = CommandSpec::new("progress", Vec::<String>::new());
+        let progress = work.path().join("progress");
+
+        let child = spawn_command(&registry, &workspace, &spec, &Limits::default(), None);
+        wait_for_progress(&progress).await;
+        let abort = child
+            .join_handle
+            .as_ref()
+            .expect("running child")
+            .abort_handle();
+        drop(child);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !abort.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the child must abort its task");
+        assert_progress_stops(&progress).await;
+    }
+
+    #[tokio::test]
+    async fn test_terminate_stops_guest_and_keeps_output_readable() {
+        let (_reg_temp, registry) = progress_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let workspace = progress_workspace(work.path());
+        let spec = CommandSpec::new("progress", Vec::<String>::new());
+        let progress = work.path().join("progress");
+
+        let mut child = spawn_command(&registry, &workspace, &spec, &Limits::default(), None);
+        wait_for_progress(&progress).await;
+        tokio::time::timeout(Duration::from_secs(2), child.terminate())
+            .await
+            .expect("terminate must finish without waiting for the guest deadline");
+
+        assert!(
+            child.join_handle.is_none(),
+            "terminate must release the handle"
+        );
+        assert_eq!(child.wait().await, -1);
+        match child.read().await {
+            Some(OutputChunk::Stdout(bytes)) => assert_eq!(bytes, b"started\n"),
+            other => panic!("expected buffered stdout after terminate, got {other:?}"),
+        }
+        assert_progress_stops(&progress).await;
+    }
+
+    #[tokio::test]
+    async fn test_canceled_wait_leaves_child_owned_and_terminable() {
+        let (_reg_temp, registry) = progress_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let workspace = progress_workspace(work.path());
+        let spec = CommandSpec::new("progress", Vec::<String>::new());
+        let progress = work.path().join("progress");
+
+        let mut child = spawn_command(&registry, &workspace, &spec, &Limits::default(), None);
+        wait_for_progress(&progress).await;
+        let canceled = tokio::time::timeout(Duration::from_millis(20), child.wait()).await;
+        assert!(canceled.is_err(), "wait on a running command must time out");
+        assert!(
+            child.join_handle.is_some(),
+            "a canceled wait must not detach the still-running task"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), child.terminate())
+            .await
+            .expect("terminate must finish after a canceled wait");
+        assert_progress_stops(&progress).await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn test_looping_commands_yield() {
         let (_temp, registry) = looping_registry();
@@ -549,5 +658,75 @@ mod tests {
                 "streaming path: timer fired after {fired_after:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::registry::Registry;
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// Registry holding a guest that prints `started` once, then appends a numbered record
+    /// to `/work/progress` every 10 ms. The returned TempDir owns the guest source and must outlive the test.
+    pub(crate) fn progress_registry() -> (tempfile::TempDir, Registry) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let src = temp.path().join("progress.rs");
+        let wasm = temp.path().join("progress.wasm");
+        std::fs::write(
+            &src,
+            r#"
+use std::io::Write;
+
+fn main() {
+    println!("started");
+    let mut n: u64 = 0;
+    loop {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/work/progress")
+            .expect("open progress");
+        writeln!(f, "{n}").expect("write progress");
+        n += 1;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+"#,
+        )
+        .expect("write guest source");
+        let status = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "--target", "wasm32-wasip2", "-o"])
+            .arg(&wasm)
+            .arg(&src)
+            .status()
+            .expect("run rustc");
+        assert!(
+            status.success(),
+            "failed to compile wasm32-wasip2 progress guest"
+        );
+        let reg_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::copy(&wasm, reg_dir.path().join("progress.wasm")).expect("copy guest");
+        let registry = Registry::load(reg_dir.path()).expect("load registry");
+        (temp, registry)
+    }
+
+    /// Waits until the guest has written its first record.
+    pub(crate) async fn wait_for_progress(path: &Path) {
+        for _ in 0..500 {
+            if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("guest never made progress");
+    }
+
+    /// Asserts the guest writes nothing across a 100 ms window.
+    pub(crate) async fn assert_progress_stops(path: &Path) {
+        let before = std::fs::metadata(path).expect("progress file").len();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = std::fs::metadata(path).expect("progress file").len();
+        assert_eq!(before, after, "child kept writing after teardown");
     }
 }

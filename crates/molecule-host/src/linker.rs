@@ -105,6 +105,24 @@ impl RunState {
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
+
+    /// Terminate every child command this run spawned and wait until each has stopped.
+    ///
+    /// Children are detached from the resource table before any lock on a child is taken,
+    /// so this cannot deadlock against a host call that is still holding one.
+    pub(crate) async fn shutdown_children(&self) {
+        let children: Vec<_> = self
+            .resources
+            .lock()
+            .await
+            .children
+            .drain()
+            .map(|(_, child)| child)
+            .collect();
+        for child in children {
+            child.lock().await.terminate().await;
+        }
+    }
 }
 
 pub struct RunStateData;
@@ -266,8 +284,10 @@ impl bindings::molecule::process::spawn::HostChild for Arc<RunState> {
         &mut self,
         rep: Resource<bindings::molecule::process::spawn::Child>,
     ) -> wasmtime::Result<()> {
-        let mut guard = self.resources.lock().await;
-        guard.children.remove(&rep.rep());
+        let child = self.resources.lock().await.children.remove(&rep.rep());
+        if let Some(child) = child {
+            child.lock().await.terminate().await;
+        }
         Ok(())
     }
 }
@@ -412,4 +432,74 @@ pub fn add_wasi_to_linker<T: WasiView>(linker: &mut Linker<T>) -> anyhow::Result
     })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bindings::molecule::process::spawn::{Host as ProcessHost, HostChild, SpawnRequest};
+    use crate::limits::Limits;
+    use crate::process::test_support::{
+        assert_progress_stops, progress_registry, wait_for_progress,
+    };
+    use crate::workspace::WorkspaceMode;
+    use std::time::Duration;
+
+    fn spawn_request() -> SpawnRequest {
+        SpawnRequest {
+            name: "progress".to_string(),
+            args: vec![],
+            env: vec![],
+            cwd: "/work".to_string(),
+            stdin: vec![],
+        }
+    }
+
+    fn progress_run_state(work: &std::path::Path, registry: Registry) -> Arc<RunState> {
+        let workspace = Workspace::new(work.to_path_buf(), WorkspaceMode::ReadWrite);
+        Arc::new(RunState::new(
+            workspace,
+            registry,
+            Limits::default(),
+            "root",
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_host_resource_drop_stops_child_writes() {
+        let (_reg_temp, registry) = progress_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let progress = work.path().join("progress");
+        let mut state = progress_run_state(work.path(), registry);
+
+        let child = ProcessHost::spawn(&mut state, spawn_request())
+            .await
+            .expect("spawn child");
+        wait_for_progress(&progress).await;
+
+        tokio::time::timeout(Duration::from_secs(2), HostChild::drop(&mut state, child))
+            .await
+            .expect("host resource drop must terminate the child promptly")
+            .expect("drop child resource");
+        assert_progress_stops(&progress).await;
+    }
+
+    #[tokio::test]
+    async fn test_run_state_shutdown_stops_children_despite_retained_arc() {
+        let (_reg_temp, registry) = progress_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let progress = work.path().join("progress");
+        let mut state = progress_run_state(work.path(), registry);
+
+        let _child = ProcessHost::spawn(&mut state, spawn_request())
+            .await
+            .expect("spawn child");
+        wait_for_progress(&progress).await;
+
+        let retained = state.clone();
+        tokio::time::timeout(Duration::from_secs(2), retained.shutdown_children())
+            .await
+            .expect("shutdown must terminate children promptly");
+        assert_progress_stops(&progress).await;
+    }
 }
