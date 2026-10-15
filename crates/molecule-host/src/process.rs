@@ -429,7 +429,10 @@ mod tests {
 
         let data = vec![1u8; 10];
         for i in 0..64 {
-            let n = writer.write(&data).await.expect("initial 64 writes succeed");
+            let n = writer
+                .write(&data)
+                .await
+                .expect("initial 64 writes succeed");
             assert_eq!(n, 10, "wrote 10 bytes on iteration {i}");
         }
         assert!(!output_failed.load(Ordering::Relaxed));
@@ -451,4 +454,3 @@ mod tests {
         assert_eq!(count, 64, "expected exactly 64 enqueued chunks");
     }
 }
-

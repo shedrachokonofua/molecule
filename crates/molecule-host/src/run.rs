@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -63,6 +63,27 @@ impl ControlSource for CombinedControlSource {
     }
 }
 
+/// Race a run's whole execution against its hard-kill signal and absolute deadline.
+///
+/// The epoch callback only fires while Wasm executes, so a host import that is
+/// awaiting a stalled provider never reaches it. Dropping `execution` here drops
+/// any pending host future together with the Store that owns it.
+async fn guard_execution<F, T>(
+    execution: F,
+    mut kill: watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<T>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
+    tokio::select! {
+        biased;
+        _ = kill.wait_for(|value| *value) => anyhow::bail!("run canceled"),
+        _ = tokio::time::sleep_until(deadline) => anyhow::bail!("epoch deadline exceeded"),
+        result = execution => result,
+    }
+}
+
 /// A handle to an active or completed agent run.
 pub struct RunHandle {
     control_tx: mpsc::UnboundedSender<Control>,
@@ -73,6 +94,7 @@ pub struct RunHandle {
     finished: Arc<AtomicBool>,
     grace_period: Duration,
     cancel_notify: Arc<Notify>,
+    kill_tx: watch::Sender<bool>,
     join_handle: Option<tokio::task::JoinHandle<anyhow::Result<Outcome>>>,
 }
 
@@ -98,7 +120,8 @@ impl RunHandle {
     }
 
     /// Request cooperative cancellation. If the run does not stop within the grace period,
-    /// an epoch kill terminates it.
+    /// it is killed: its store traps at the next epoch check, and any host call still
+    /// pending is dropped. Repeated calls have no further effect.
     pub fn cancel(&self, reason: impl Into<String>) {
         if self.finished.load(Ordering::Relaxed) {
             return;
@@ -109,6 +132,7 @@ impl RunHandle {
         let _ = self.control_tx.send(Control::Cancel(reason.into()));
 
         let cancel_flag = self.cancel_flag.clone();
+        let kill_tx = self.kill_tx.clone();
         let grace_period = self.grace_period;
         let cancel_notify = self.cancel_notify.clone();
         let finished = self.finished.clone();
@@ -118,6 +142,7 @@ impl RunHandle {
                 _ = tokio::time::sleep(grace_period) => {
                     if !finished.load(Ordering::Relaxed) {
                         cancel_flag.store(true, Ordering::Relaxed);
+                        kill_tx.send_replace(true);
                     }
                 }
                 _ = cancel_notify.notified() => {}
@@ -185,6 +210,10 @@ impl Host {
         &self.config
     }
 
+    fn effective_control(&self, control: Option<Arc<dyn ControlSource>>) -> Arc<dyn ControlSource> {
+        control.unwrap_or_else(|| self.config.control_source.clone())
+    }
+
     /// Run an agent component in a fresh store with configured limits and isolation.
     pub fn run_agent(
         &self,
@@ -203,7 +232,7 @@ impl Host {
         request: RunRequest,
         control: impl Into<Option<Arc<dyn ControlSource>>>,
     ) -> RunHandle {
-        let control = control.into();
+        let control = Some(self.effective_control(control.into()));
         let engine = self.config.registry.engine().clone();
         let limits = self.config.limits;
         let component_bytes = component_bytes.to_vec();
@@ -232,14 +261,19 @@ impl Host {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_called = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
+        let (kill_tx, kill_rx) = watch::channel(false);
+        let kill_tx_for_task = kill_tx.clone();
 
         let cancel_flag_store = cancel_flag.clone();
         let finished_inner = finished.clone();
         let cancel_notify_inner = cancel_notify.clone();
         let engine_for_task = engine.clone();
+        let deadline_at = std::time::Instant::now() + limits.epoch_deadline;
+        let kill_deadline = tokio::time::Instant::from_std(deadline_at);
 
         let join_handle = tokio::spawn(async move {
-            let res = async {
+            let _kill_sender = kill_tx_for_task;
+            let execution = async {
                 let component = Component::from_binary(&engine_for_task, &component_bytes)?;
                 let mut linker = Linker::<AgentStoreState>::new(&engine_for_task);
                 add_wasi_to_linker(&mut linker)?;
@@ -262,7 +296,6 @@ impl Host {
 
                 let mut store = Store::new(&engine_for_task, state);
                 store.limiter(|s| &mut s.limiter);
-                let deadline_at = std::time::Instant::now() + limits.epoch_deadline;
                 store.set_epoch_deadline(1);
                 store.epoch_deadline_callback(move |_ctx| {
                     if cancel_flag_store.load(Ordering::Relaxed) {
@@ -284,8 +317,8 @@ impl Host {
                     Ok(outcome) => Ok(outcome),
                     Err(err_msg) => anyhow::bail!("agent error: {err_msg}"),
                 }
-            }
-            .await;
+            };
+            let res = guard_execution(execution, kill_rx, kill_deadline).await;
 
             finished_inner.store(true, Ordering::Relaxed);
             cancel_notify_inner.notify_waiters();
@@ -301,6 +334,7 @@ impl Host {
             finished,
             grace_period: Duration::from_secs(2),
             cancel_notify,
+            kill_tx,
             join_handle: Some(join_handle),
         }
     }
@@ -315,4 +349,105 @@ pub fn run_agent_with_control(
     control: Arc<dyn ControlSource>,
 ) -> RunHandle {
     host.run_agent_with_control(component_bytes, workspace, request, Some(control))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hooks::ToolProvider;
+    use std::sync::atomic::AtomicUsize;
+
+    struct DropSentinel(Arc<AtomicUsize>);
+
+    impl Drop for DropSentinel {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct StalledToolProvider {
+        entered: Arc<Notify>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::hooks::ToolProvider for StalledToolProvider {
+        async fn list(&self) -> anyhow::Result<Vec<crate::hooks::ToolSpec>> {
+            let _sentinel = DropSentinel(self.dropped.clone());
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+
+        async fn invoke(&self, _name: String, _args_json: String) -> anyhow::Result<String> {
+            anyhow::bail!("not used")
+        }
+    }
+
+    fn stalled_provider_call() -> (Arc<StalledToolProvider>, Arc<Notify>, Arc<AtomicUsize>) {
+        let entered = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(StalledToolProvider {
+            entered: entered.clone(),
+            dropped: dropped.clone(),
+        });
+        (provider, entered, dropped)
+    }
+
+    #[tokio::test]
+    async fn test_hard_kill_drops_pending_provider_call() {
+        let (provider, entered, dropped) = stalled_provider_call();
+        let (kill_tx, kill_rx) = watch::channel(false);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+
+        let call = async move {
+            let _ = provider.list().await;
+            anyhow::Ok(())
+        };
+        let guarded = tokio::spawn(guard_execution(call, kill_rx, deadline));
+
+        tokio::time::timeout(Duration::from_millis(500), entered.notified())
+            .await
+            .expect("provider call must be entered before the kill");
+        kill_tx.send_replace(true);
+
+        let res = tokio::time::timeout(Duration::from_millis(500), guarded)
+            .await
+            .expect("guarded call must resolve after hard kill")
+            .expect("guard task must not panic");
+        let err = res.expect_err("hard kill must fail the run");
+        assert!(format!("{err:#}").contains("run canceled"), "got: {err:#}");
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "pending provider future must be dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_deadline_drops_pending_provider_call() {
+        let (provider, _entered, dropped) = stalled_provider_call();
+        let (_kill_tx, kill_rx) = watch::channel(false);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(30);
+
+        let call = async move {
+            let _ = provider.list().await;
+            anyhow::Ok(())
+        };
+        let guarded = tokio::spawn(guard_execution(call, kill_rx, deadline));
+
+        let res = tokio::time::timeout(Duration::from_millis(500), guarded)
+            .await
+            .expect("guarded call must resolve at its deadline")
+            .expect("guard task must not panic");
+        let err = res.expect_err("deadline must fail the run");
+        assert!(
+            format!("{err:#}").contains("epoch deadline exceeded"),
+            "got: {err:#}"
+        );
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "pending provider future must be dropped"
+        );
+    }
 }

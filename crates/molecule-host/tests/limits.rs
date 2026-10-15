@@ -165,7 +165,10 @@ async fn test_memory_cap_is_aggregate() -> anyhow::Result<()> {
     };
 
     let result = run_command_with_limits(&registry, &workspace, &spec, &limits).await;
-    assert!(result.is_err(), "expected instantiation to fail due to aggregate memory limit");
+    assert!(
+        result.is_err(),
+        "expected instantiation to fail due to aggregate memory limit"
+    );
     let err = result.unwrap_err();
     assert!(
         format!("{err:#}").contains("memory limit exceeded"),
@@ -768,7 +771,10 @@ fn main() {
     let code = tokio::time::timeout(Duration::from_secs(3), child.wait())
         .await
         .expect("wait() timed out");
-    assert_eq!(code, -1, "expected exit code -1 due to output buffer overflow");
+    assert_eq!(
+        code, -1,
+        "expected exit code -1 due to output buffer overflow"
+    );
 
     let mut total_chunks = 0;
     let mut total_bytes = 0;
@@ -782,8 +788,14 @@ fn main() {
         total_bytes += len;
     }
 
-    assert!(total_chunks <= 64, "expected <=64 chunks, got {total_chunks}");
-    assert!(total_bytes <= 1024 * 1024, "expected combined <=1 MiB, got {total_bytes}");
+    assert!(
+        total_chunks <= 64,
+        "expected <=64 chunks, got {total_chunks}"
+    );
+    assert!(
+        total_bytes <= 1024 * 1024,
+        "expected combined <=1 MiB, got {total_bytes}"
+    );
 
     Ok(())
 }
