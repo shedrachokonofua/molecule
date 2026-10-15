@@ -41,17 +41,12 @@ pub trait ToolProvider: Send + Sync {
 
 /// Policy hook verdict enum or WIT Verdict re-use.
 /// Spec: `PolicyHook (Allow | Deny(String) | Ask(String), default allow)`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PolicyVerdict {
+    #[default]
     Allow,
     Deny(String),
     Ask(String),
-}
-
-impl Default for PolicyVerdict {
-    fn default() -> Self {
-        Self::Allow
-    }
 }
 
 impl From<PolicyVerdict> for Verdict {
@@ -139,19 +134,10 @@ pub struct DefaultGitRemote;
 impl GitRemote for DefaultGitRemote {}
 
 /// Spawn policy: max_depth, max_concurrency; default 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SpawnPolicy {
     pub max_depth: u32,
     pub max_concurrency: u32,
-}
-
-impl Default for SpawnPolicy {
-    fn default() -> Self {
-        Self {
-            max_depth: 0,
-            max_concurrency: 0,
-        }
-    }
 }
 
 /// Session store trait: load and save by conversation id.

@@ -1,6 +1,10 @@
 pub mod hooks;
 pub mod limits;
+pub mod linker;
+pub mod process;
 pub mod registry;
+pub mod run;
+pub mod testing;
 pub mod workspace;
 
 pub mod bindings {

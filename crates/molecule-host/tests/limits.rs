@@ -1,0 +1,312 @@
+use std::sync::Arc;
+use std::time::Duration;
+use wasmtime::component::{Component, Linker};
+use wasmtime::{Config, Engine};
+
+use molecule_host::limits::Limits;
+use molecule_host::linker::{add_to_linker, add_wasi_to_linker, RunState};
+use molecule_host::process::{run_command_with_limits, CommandSpec};
+use molecule_host::registry::Registry;
+use molecule_host::workspace::{Workspace, WorkspaceMode};
+
+#[tokio::test]
+async fn test_epoch_deadline_kills_infinite_loop() -> anyhow::Result<()> {
+    let wat = r#"
+        (component
+            (type $run-sig (func (result (result))))
+            (core module $m
+                (func (export "run") (result i32)
+                    (loop (br 0))
+                    (i32.const 0)
+                )
+            )
+            (core instance $i (instantiate $m))
+            (func $r (type $run-sig)
+                (canon lift (core func $i "run"))
+            )
+            (instance $run_inst (export "run" (func $r)))
+            (export "wasi:cli/run@0.2.12" (instance $run_inst))
+        )
+    "#;
+    let bytes = wat::parse_str(wat)?;
+    let temp = tempfile::tempdir()?;
+    let wasm_path = temp.path().join("infloop.wasm");
+    std::fs::write(&wasm_path, bytes)?;
+
+    let registry = Registry::load(temp.path())?;
+    let workspace = Workspace::new(temp.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let spec = CommandSpec::new("infloop", Vec::<String>::new());
+    let limits = Limits {
+        epoch_deadline: Duration::from_millis(50),
+        memory_bytes: 512 * 1024 * 1024,
+    };
+
+    let result = run_command_with_limits(&registry, &workspace, &spec, &limits).await;
+    assert!(result.is_err(), "expected infinite loop to fail by epoch deadline");
+    let err = result.unwrap_err();
+    println!("Epoch error Display: {err}");
+    println!("Epoch error Alt: {err:#}");
+    for (i, cause) in err.chain().enumerate() {
+        println!("Epoch error Cause {i}: {cause}");
+    }
+    assert!(
+        format!("{err:#}").contains("epoch")
+            || format!("{err:#}").contains("trap")
+            || format!("{err:#}").contains("interrupt")
+            || err.downcast_ref::<wasmtime::Trap>().is_some(),
+        "expected error about epoch deadline or trap, got: {err:#}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_memory_cap_traps_growing_allocation() -> anyhow::Result<()> {
+    // Component that attempts to grow memory beyond the 1-page cap (64 KiB = 65536 bytes)
+    let wat = r#"
+        (component
+            (type $run-sig (func (result (result))))
+            (core module $m
+                (memory (export "mem") 1)
+                (func (export "run") (result i32)
+                    ;; grow by 10 pages (640 KiB)
+                    (memory.grow (i32.const 10))
+                    (drop)
+                    (i32.const 0)
+                )
+            )
+            (core instance $i (instantiate $m))
+            (func $r (type $run-sig)
+                (canon lift (core func $i "run"))
+            )
+            (instance $run_inst (export "run" (func $r)))
+            (export "wasi:cli/run@0.2.12" (instance $run_inst))
+        )
+    "#;
+    let bytes = wat::parse_str(wat)?;
+    let temp = tempfile::tempdir()?;
+    let wasm_path = temp.path().join("memtest.wasm");
+    std::fs::write(&wasm_path, bytes)?;
+
+    let registry = Registry::load(temp.path())?;
+    let workspace = Workspace::new(temp.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let spec = CommandSpec::new("memtest", Vec::<String>::new());
+    // Limit to 64 KiB (1 page) so growing by 10 pages triggers memory_growing Err
+    let limits = Limits {
+        epoch_deadline: Duration::from_secs(5),
+        memory_bytes: 64 * 1024,
+    };
+
+    let result = run_command_with_limits(&registry, &workspace, &spec, &limits).await;
+    assert!(result.is_err(), "expected memory cap exceeded to trap");
+    let err = result.unwrap_err();
+    let err_str = err.to_string();
+    println!("Display: {err}");
+    println!("Alt: {err:#}");
+    for (i, cause) in err.chain().enumerate() {
+        println!("Cause {i}: {cause}");
+    }
+    assert!(
+        format!("{err:#}").contains("memory limit exceeded") || err_str.contains("trap"),
+        "expected memory limit trap error, got: {err_str}"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_each_run_gets_fresh_store() -> anyhow::Result<()> {
+    // Component with a mutable core global counter.
+    // If stores are fresh, each run sees $counter == 0, sets it to 1, and exits with 0.
+    // If store state were reused across runs, the second run would see $counter != 0 and exit with 1.
+    let wat = r#"
+        (component
+            (type $run-sig (func (result (result))))
+            (core module $m
+                (global $counter (mut i32) (i32.const 0))
+                (func (export "run") (result i32)
+                    (global.get $counter)
+                    (if (result i32)
+                        (then (i32.const 1))
+                        (else
+                            (global.set $counter (i32.const 1))
+                            (i32.const 0)
+                        )
+                    )
+                )
+            )
+            (core instance $i (instantiate $m))
+            (func $r (type $run-sig)
+                (canon lift (core func $i "run"))
+            )
+            (instance $run_inst (export "run" (func $r)))
+            (export "wasi:cli/run@0.2.12" (instance $run_inst))
+        )
+    "#;
+    let bytes = wat::parse_str(wat)?;
+    let temp = tempfile::tempdir()?;
+    let wasm_path = temp.path().join("freshstore.wasm");
+    std::fs::write(&wasm_path, bytes)?;
+
+    let registry = Registry::load(temp.path())?;
+    let workspace = Workspace::new(temp.path().to_path_buf(), WorkspaceMode::ReadWrite);
+    let spec = CommandSpec::new("freshstore", Vec::<String>::new());
+
+    let out1 = run_command_with_limits(&registry, &workspace, &spec, &Limits::default()).await?;
+    assert_eq!(out1.code, 0, "first run should succeed with code 0");
+
+    let out2 = run_command_with_limits(&registry, &workspace, &spec, &Limits::default()).await?;
+    assert_eq!(
+        out2.code, 0,
+        "second run should also see fresh store state and succeed with code 0"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sockets_fail_to_instantiate() -> anyhow::Result<()> {
+    // A component importing from wasi:sockets/tcp@0.2.12 must fail to instantiate
+    // because add_wasi_to_linker never links wasi:sockets
+    let wat = r#"
+        (component
+            (type $t (func))
+            (import "wasi:sockets/tcp@0.2.12" (instance $tcp
+                (export "start-bind" (func (type $t)))
+            ))
+        )
+    "#;
+    let bytes = wat::parse_str(wat)?;
+
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    let engine = Engine::new(&config)?;
+    let component = Component::from_binary(&engine, &bytes)?;
+
+    struct DummyState;
+    impl wasmtime_wasi::WasiView for DummyState {
+        fn ctx(&mut self) -> wasmtime_wasi::WasiCtxView<'_> {
+            unimplemented!()
+        }
+    }
+
+    let mut linker = Linker::<DummyState>::new(&engine);
+    add_wasi_to_linker(&mut linker)?;
+
+    let mut store = wasmtime::Store::new(&engine, DummyState);
+    let instantiate_res = linker.instantiate_async(&mut store, &component).await;
+
+    assert!(
+        instantiate_res.is_err(),
+        "component importing wasi:sockets must fail instantiation"
+    );
+    let err_str = instantiate_res.unwrap_err().to_string();
+    assert!(
+        err_str.contains("wasi:sockets"),
+        "error should mention missing wasi:sockets, got: {err_str}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_subdir_rejects_path_traversal_and_absolute_paths() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let ws = Workspace::new(temp.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    // Reject parent traversal
+    assert!(
+        ws.subdir("../outside").is_err(),
+        "subdir must reject `../outside`"
+    );
+    assert!(
+        ws.subdir("foo/../../bar").is_err(),
+        "subdir must reject traversal attempting to escape root"
+    );
+
+    // Reject absolute paths
+    assert!(
+        ws.subdir("/etc").is_err(),
+        "subdir must reject absolute path `/etc`"
+    );
+
+    // Subdir within workspace must succeed
+    let valid_sub = temp.path().join("sub");
+    std::fs::create_dir(&valid_sub)?;
+    let sub_ws = ws.subdir("sub")?;
+    assert_eq!(sub_ws.root(), valid_sub.canonicalize()?);
+
+    Ok(())
+}
+
+#[test]
+fn test_add_to_linker_compiles_with_test_local_store_type() -> anyhow::Result<()> {
+    struct CustomEmbedderState {
+        run_state: Arc<RunState>,
+    }
+
+    let mut config = Config::new();
+    config.wasm_component_model(true);
+    let engine = Engine::new(&config)?;
+
+    let mut linker = Linker::<CustomEmbedderState>::new(&engine);
+    add_to_linker(&mut linker, |s| s.run_state.clone())?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_command_and_process_skills_preopen() -> anyhow::Result<()> {
+    let temp_skills = tempfile::tempdir()?;
+    let skill_file = temp_skills.path().join("SKILL.md");
+    std::fs::write(&skill_file, "name: test-skill\ndescription: demo")?;
+
+    let temp_work = tempfile::tempdir()?;
+    let ws = Workspace::new(temp_work.path().to_path_buf(), WorkspaceMode::ReadWrite)
+        .with_skills_dir(Some(temp_skills.path().to_path_buf()));
+
+    assert_eq!(ws.skills_dir(), Some(temp_skills.path()));
+
+    let wat = r#"
+        (component
+            (type $run-sig (func (result (result))))
+            (core module $m
+                (func (export "run") (result i32)
+                    i32.const 0
+                )
+            )
+            (core instance $i (instantiate $m))
+            (func $r (type $run-sig)
+                (canon lift (core func $i "run"))
+            )
+            (instance $run_inst (export "run" (func $r)))
+            (export "wasi:cli/run@0.2.12" (instance $run_inst))
+        )
+    "#;
+    let bytes = wat::parse_str(wat)?;
+    let temp_reg = tempfile::tempdir()?;
+    std::fs::write(temp_reg.path().join("skillcmd.wasm"), bytes)?;
+
+    let registry = Registry::load(temp_reg.path())?;
+    let spec = CommandSpec::new("skillcmd", Vec::<String>::new());
+
+    // 1. run_command_with_limits inherits workspace.skills_dir()
+    let out = run_command_with_limits(&registry, &ws, &spec, &Limits::default()).await?;
+    assert_eq!(out.code, 0);
+
+    // 2. run_command_with_options allows explicit skills_dir override
+    let out2 = molecule_host::process::run_command_with_options(
+        &registry,
+        &ws,
+        &spec,
+        &Limits::default(),
+        Some(temp_skills.path()),
+    )
+    .await?;
+    assert_eq!(out2.code, 0);
+
+    Ok(())
+}
+

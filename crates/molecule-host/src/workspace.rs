@@ -125,10 +125,10 @@ impl Workspace {
 
         builder.preopened_dir(&self.root, "/work", perms)?;
 
-        if let Some(skills) = &self.skills_dir {
-            if skills.exists() {
-                builder.preopened_dir(skills, "/skills", FsPerms::ReadOnly)?;
-            }
+        if let Some(skills) = &self.skills_dir
+            && skills.exists()
+        {
+            builder.preopened_dir(skills, "/skills", FsPerms::ReadOnly)?;
         }
 
         Ok(())

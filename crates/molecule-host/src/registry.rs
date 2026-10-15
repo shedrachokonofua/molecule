@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use wasmtime::component::Component;
 use wasmtime::Engine;
+
+use crate::limits::EpochTicker;
 
 /// Registry of precompiled WASI/molecule command components.
 #[derive(Clone)]
@@ -10,15 +13,18 @@ pub struct Registry {
     engine: Engine,
     components: HashMap<String, Component>,
     names: Vec<String>,
+    _ticker: Arc<EpochTicker>,
 }
 
 impl Registry {
     /// Create a new empty Registry for an engine.
     pub fn new(engine: Engine) -> Self {
+        let ticker = Arc::new(EpochTicker::spawn(engine.clone()));
         Self {
             engine,
             components: HashMap::new(),
             names: Vec::new(),
+            _ticker: ticker,
         }
     }
 
@@ -37,11 +43,13 @@ impl Registry {
         let mut components = HashMap::new();
         let mut names = Vec::new();
 
+        let ticker = Arc::new(EpochTicker::spawn(engine.clone()));
         if !dir.exists() {
             return Ok(Self {
                 engine,
                 components,
                 names,
+                _ticker: ticker,
             });
         }
 
@@ -106,6 +114,7 @@ impl Registry {
             engine,
             components,
             names,
+            _ticker: ticker,
         })
     }
 

@@ -73,7 +73,7 @@ impl ResourceLimiter for MemoryLimiter {
 /// A background ticker that increments engine epochs every 10 ms.
 pub struct EpochTicker {
     shutdown: Arc<AtomicBool>,
-    handle: Option<tokio::task::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl EpochTicker {
@@ -81,28 +81,26 @@ impl EpochTicker {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = Arc::clone(&shutdown);
 
-        let handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Limits::TICK_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let thread = std::thread::Builder::new()
+            .name("molecule-epoch-ticker".to_string())
+            .spawn(move || {
+                while !shutdown_clone.load(Ordering::Relaxed) {
+                    std::thread::park_timeout(Limits::TICK_INTERVAL);
+                    engine.increment_epoch();
+                }
+            })
+            .ok();
 
-            while !shutdown_clone.load(Ordering::Relaxed) {
-                interval.tick().await;
-                engine.increment_epoch();
-            }
-        });
-
-        Self {
-            shutdown,
-            handle: Some(handle),
-        }
+        Self { shutdown, thread }
     }
 }
 
 impl Drop for EpochTicker {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
         }
     }
 }
