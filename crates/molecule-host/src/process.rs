@@ -1,5 +1,7 @@
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::AsyncWrite;
 use wasmtime::Store;
@@ -171,8 +173,9 @@ pub async fn run_command_with_options(
 // ---------------------------------------------------------------------------
 
 struct ChunkWriter {
-    sender: tokio::sync::mpsc::UnboundedSender<OutputChunk>,
+    sender: tokio::sync::mpsc::Sender<OutputChunk>,
     is_stderr: bool,
+    output_failed: Arc<AtomicBool>,
 }
 
 impl AsyncWrite for ChunkWriter {
@@ -184,13 +187,29 @@ impl AsyncWrite for ChunkWriter {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let chunk = if self.is_stderr {
-            OutputChunk::Stderr(buf.to_vec())
-        } else {
-            OutputChunk::Stdout(buf.to_vec())
-        };
-        let _ = self.sender.send(chunk);
-        Poll::Ready(Ok(buf.len()))
+        if self.output_failed.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(std::io::Error::other(
+                "command output buffer full or closed",
+            )));
+        }
+        match self.sender.try_reserve() {
+            Ok(permit) => {
+                let n = buf.len().min(16 * 1024);
+                let bytes = buf[..n].to_vec();
+                permit.send(if self.is_stderr {
+                    OutputChunk::Stderr(bytes)
+                } else {
+                    OutputChunk::Stdout(bytes)
+                });
+                Poll::Ready(Ok(n))
+            }
+            Err(_) => {
+                self.output_failed.store(true, Ordering::Relaxed);
+                Poll::Ready(Err(std::io::Error::other(
+                    "command output buffer full or closed",
+                )))
+            }
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -203,8 +222,9 @@ impl AsyncWrite for ChunkWriter {
 }
 
 struct StreamingPipe {
-    sender: tokio::sync::mpsc::UnboundedSender<OutputChunk>,
+    sender: tokio::sync::mpsc::Sender<OutputChunk>,
     is_stderr: bool,
+    output_failed: Arc<AtomicBool>,
 }
 
 impl IsTerminal for StreamingPipe {
@@ -218,13 +238,14 @@ impl StdoutStream for StreamingPipe {
         Box::new(ChunkWriter {
             sender: self.sender.clone(),
             is_stderr: self.is_stderr,
+            output_failed: self.output_failed.clone(),
         })
     }
 }
 
 /// A running child command process providing streaming chunks and exit code.
 pub struct ChildProcess {
-    receiver: tokio::sync::mpsc::UnboundedReceiver<OutputChunk>,
+    receiver: tokio::sync::mpsc::Receiver<OutputChunk>,
     join_handle: Option<tokio::task::JoinHandle<i32>>,
     exit_code: Option<i32>,
 }
@@ -234,12 +255,20 @@ impl ChildProcess {
         self.receiver.recv().await
     }
 
+    /// Wait for the child process to complete and return its exit code.
+    ///
+    /// Wait-before-read never blocks on a full channel; overflow is a command failure,
+    /// and buffered chunks remain readable. No output loss is reported as successful execution.
     pub async fn wait(&mut self) -> i32 {
         if let Some(code) = self.exit_code {
             return code;
         }
-        if let Some(handle) = self.join_handle.take() {
-            let code = handle.await.unwrap_or(-1);
+        if let Some(handle) = self.join_handle.as_mut() {
+            let code = match handle.await {
+                Ok(c) => c,
+                Err(_) => -1,
+            };
+            self.join_handle = None;
             self.exit_code = Some(code);
             return code;
         }
@@ -255,14 +284,17 @@ pub fn spawn_command(
     limits: &Limits,
     skills_dir: Option<&Path>,
 ) -> ChildProcess {
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, receiver) = tokio::sync::mpsc::channel(64);
+    let output_failed = Arc::new(AtomicBool::new(false));
 
     let component = match registry.get(&spec.name) {
         Some(c) => c.clone(),
         None => {
-            let _ = sender.send(OutputChunk::Stderr(
-                format!("{}: command not found\n", spec.name).into_bytes(),
-            ));
+            let mut msg = format!("{}: command not found\n", spec.name).into_bytes();
+            msg.truncate(16 * 1024);
+            if sender.try_send(OutputChunk::Stderr(msg)).is_err() {
+                output_failed.store(true, Ordering::Relaxed);
+            }
             drop(sender);
             return ChildProcess {
                 receiver,
@@ -277,6 +309,7 @@ pub fn spawn_command(
     let limits = *limits;
     let workspace = workspace.clone();
     let skills_dir = skills_dir.map(Path::to_path_buf);
+    let task_output_failed = output_failed.clone();
 
     let join_handle = tokio::spawn(async move {
         let mut builder = WasiCtxBuilder::new();
@@ -291,18 +324,22 @@ pub fn spawn_command(
         builder.stdout(StreamingPipe {
             sender: sender.clone(),
             is_stderr: false,
+            output_failed: task_output_failed.clone(),
         });
         builder.stderr(StreamingPipe {
             sender: sender.clone(),
             is_stderr: true,
+            output_failed: task_output_failed.clone(),
         });
 
         let effective_skills = skills_dir.or_else(|| workspace.skills_dir().map(Path::to_path_buf));
         let effective_ws = workspace.with_skills_dir(effective_skills);
         if let Err(e) = effective_ws.apply_to_wasi(&mut builder) {
-            let _ = sender.send(OutputChunk::Stderr(
-                format!("wasi preopen error: {e}\n").into_bytes(),
-            ));
+            let mut msg = format!("wasi preopen error: {e}\n").into_bytes();
+            msg.truncate(16 * 1024);
+            if sender.try_send(OutputChunk::Stderr(msg)).is_err() {
+                task_output_failed.store(true, Ordering::Relaxed);
+            }
             return 1;
         }
 
@@ -320,9 +357,11 @@ pub fn spawn_command(
 
         let mut linker = Linker::<CommandStoreState>::new(&engine);
         if let Err(e) = crate::linker::add_wasi_to_linker(&mut linker) {
-            let _ = sender.send(OutputChunk::Stderr(
-                format!("linker error: {e}\n").into_bytes(),
-            ));
+            let mut msg = format!("linker error: {e}\n").into_bytes();
+            msg.truncate(16 * 1024);
+            if sender.try_send(OutputChunk::Stderr(msg)).is_err() {
+                task_output_failed.store(true, Ordering::Relaxed);
+            }
             return 1;
         }
 
@@ -333,9 +372,11 @@ pub fn spawn_command(
         {
             Ok(cmd) => cmd,
             Err(e) => {
-                let _ = sender.send(OutputChunk::Stderr(
-                    format!("instantiate error: {e}\n").into_bytes(),
-                ));
+                let mut msg = format!("instantiate error: {e}\n").into_bytes();
+                msg.truncate(16 * 1024);
+                if sender.try_send(OutputChunk::Stderr(msg)).is_err() {
+                    task_output_failed.store(true, Ordering::Relaxed);
+                }
                 return 1;
             }
         };
@@ -345,7 +386,7 @@ pub fn spawn_command(
         drop(store);
         drop(sender);
 
-        match run_res {
+        let code = match run_res {
             Ok(Ok(())) => 0,
             Ok(Err(())) => 1,
             Err(err) => {
@@ -355,6 +396,12 @@ pub fn spawn_command(
                     -1
                 }
             }
+        };
+
+        if task_output_failed.load(Ordering::Relaxed) {
+            -1
+        } else {
+            code
         }
     });
 
@@ -364,3 +411,44 @@ pub fn spawn_command(
         exit_code: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn test_chunk_writer_overflow() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+        let output_failed = Arc::new(AtomicBool::new(false));
+        let mut writer = ChunkWriter {
+            sender,
+            is_stderr: false,
+            output_failed: output_failed.clone(),
+        };
+
+        let data = vec![1u8; 10];
+        for i in 0..64 {
+            let n = writer.write(&data).await.expect("initial 64 writes succeed");
+            assert_eq!(n, 10, "wrote 10 bytes on iteration {i}");
+        }
+        assert!(!output_failed.load(Ordering::Relaxed));
+
+        // 65th write should fail
+        let res = writer.write(&data).await;
+        assert!(res.is_err(), "65th write must error due to full buffer");
+        assert!(output_failed.load(Ordering::Relaxed));
+
+        // Enqueued items should be exactly 64
+        let mut count = 0;
+        while let Ok(chunk) = receiver.try_recv() {
+            match chunk {
+                OutputChunk::Stdout(b) => assert_eq!(b.len(), 10),
+                _ => panic!("expected stdout chunk"),
+            }
+            count += 1;
+        }
+        assert_eq!(count, 64, "expected exactly 64 enqueued chunks");
+    }
+}
+

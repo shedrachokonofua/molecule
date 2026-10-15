@@ -625,3 +625,74 @@ async fn test_cancel_isolation_two_runs() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_stream_output_is_bounded_without_reader() -> anyhow::Result<()> {
+    let temp_build = tempfile::tempdir()?;
+    let src_path = temp_build.path().join("main.rs");
+    let wasm_path = temp_build.path().join("prolific.wasm");
+    std::fs::write(
+        &src_path,
+        r#"
+use std::io::Write;
+
+fn main() {
+    let chunk = vec![b'a'; 8192];
+    for _ in 0..512 {
+        if std::io::stdout().write_all(&chunk).is_err() {
+            break;
+        }
+    }
+}
+"#,
+    )?;
+
+    let status = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "--target", "wasm32-wasip2", "-o"])
+        .arg(&wasm_path)
+        .arg(&src_path)
+        .status()?;
+    assert!(
+        status.success(),
+        "failed to compile wasm32-wasip2 test component"
+    );
+
+    let wasm_bytes = std::fs::read(&wasm_path)?;
+    let temp_reg = tempfile::tempdir()?;
+    std::fs::write(temp_reg.path().join("prolific.wasm"), wasm_bytes)?;
+    let registry = Registry::load(temp_reg.path())?;
+
+    let temp_work = tempfile::tempdir()?;
+    let ws = Workspace::new(temp_work.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let spec = CommandSpec::new("prolific", Vec::<String>::new());
+    let limits = Limits {
+        epoch_deadline: Duration::from_secs(2),
+        memory_bytes: 512 * 1024 * 1024,
+    };
+
+    let mut child = molecule_host::process::spawn_command(&registry, &ws, &spec, &limits, None);
+
+    // do not read until wait() completes under a 3 s timeout
+    let code = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("wait() timed out");
+    assert_eq!(code, -1, "expected exit code -1 due to output buffer overflow");
+
+    let mut total_chunks = 0;
+    let mut total_bytes = 0;
+    while let Some(chunk) = child.read().await {
+        total_chunks += 1;
+        let len = match chunk {
+            molecule_host::process::OutputChunk::Stdout(b) => b.len(),
+            molecule_host::process::OutputChunk::Stderr(b) => b.len(),
+        };
+        assert!(len <= 16 * 1024, "chunk len {len} exceeds 16 KiB");
+        total_bytes += len;
+    }
+
+    assert!(total_chunks <= 64, "expected <=64 chunks, got {total_chunks}");
+    assert!(total_bytes <= 1024 * 1024, "expected combined <=1 MiB, got {total_bytes}");
+
+    Ok(())
+}
