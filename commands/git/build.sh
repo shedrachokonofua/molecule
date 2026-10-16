@@ -110,10 +110,25 @@ COMPONENTS="$REPO_ROOT/target/components"
 mkdir -p "$COMPONENTS"
 cp "$TARGET/wasm32-wasip2/release/git.wasm" "$COMPONENTS/git.wasm"
 
-# The molecule host links no wasi:sockets. Component import names are stored as plain
-# UTF-8, so a byte search finds one; the artifact must exist for the search to mean anything.
+# The molecule host links no wasi:sockets. A failed WIT read must abort the build, not
+# pass as "no sockets", so the command's status is checked before the grep.
 [[ -s "$COMPONENTS/git.wasm" ]] || { echo "git.wasm missing or empty" >&2; exit 1; }
-if grep -aq "wasi:sockets" "$COMPONENTS/git.wasm"; then
+if command -v wasm-tools >/dev/null 2>&1; then
+  WASM_TOOLS="$(command -v wasm-tools)"
+else
+  WT_DIR="$TARGET/wasm-tools"
+  WT_ARCHIVE="$DL/$(basename "$WASM_TOOLS_URL")"
+  fetch "$WASM_TOOLS_URL" "$WASM_TOOLS_SHA256" "$WT_ARCHIVE"
+  rm -rf "$WT_DIR"
+  mkdir -p "$WT_DIR"
+  tar -xzf "$WT_ARCHIVE" -C "$WT_DIR" --strip-components=1
+  WASM_TOOLS="$WT_DIR/wasm-tools"
+fi
+WIT="$("$WASM_TOOLS" component wit "$COMPONENTS/git.wasm")" || {
+  echo "wasm-tools could not read the WIT of git.wasm" >&2
+  exit 1
+}
+if grep -q "wasi:sockets" <<<"$WIT"; then
   echo "git.wasm imports wasi:sockets; the molecule host cannot link it" >&2
   exit 1
 fi
