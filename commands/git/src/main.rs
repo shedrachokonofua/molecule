@@ -280,9 +280,13 @@ fn worktree_code(st: Status) -> char {
 
 fn write_long_status(repo: &Repository, entries: &[StatusEntry], out: &mut Vec<u8>) -> Result<()> {
     let unborn = matches!(&repo.head(), Err(e) if e.code() == ErrorCode::UnbornBranch);
-    let branch = match repo.head() {
-        Ok(h) => h.shorthand().unwrap_or("HEAD").to_string(),
-        Err(_) => "master".to_string(),
+    let branch = match repo.find_reference("HEAD") {
+        Ok(head) => head
+            .symbolic_target()
+            .and_then(|target| target.strip_prefix("refs/heads/"))
+            .unwrap_or("HEAD")
+            .to_string(),
+        Err(_) => "HEAD".to_string(),
     };
     writeln!(out, "On branch {branch}")?;
     if unborn {
