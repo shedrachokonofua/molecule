@@ -86,7 +86,7 @@ fn cmd_add(paths: &[String]) -> Result<()> {
 
 fn status_entries(repo: &Repository) -> Result<Vec<(String, Status)>> {
     let mut opts = StatusOptions::new();
-    opts.include_untracked(true).recurse_untracked_dirs(true);
+    opts.include_untracked(true);
     let statuses = repo.statuses(Some(&mut opts))?;
     Ok(statuses
         .iter()

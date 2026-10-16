@@ -9,25 +9,36 @@ use molecule_host::workspace::Workspace;
 const AUTHOR_DATE: &str = "2024-01-02T03:04:05+00:00";
 const COMMITTER_DATE: &str = "2024-01-02T03:05:06+00:00";
 
-/// Each step runs through the component and through native git in twin directories.
+/// One scripted step, run through the component and through native git in twin
+/// directories. `Git` runs from the repository root, or from `sub` when `in_sub` is set.
 enum Step {
-    Git(&'static [&'static str]),
+    Git {
+        args: &'static [&'static str],
+        in_sub: bool,
+    },
     Edit {
         path: &'static str,
         contents: &'static str,
     },
 }
 
+const fn git(args: &'static [&'static str]) -> Step {
+    Step::Git {
+        args,
+        in_sub: false,
+    }
+}
+
 const SCRIPT: &[Step] = &[
-    Step::Git(&["init"]),
+    git(&["init"]),
     Step::Edit {
         path: "a.txt",
         contents: "one\n",
     },
-    Step::Git(&["add", "a.txt"]),
-    Step::Git(&["commit", "-m", "first"]),
-    Step::Git(&["branch", "feature"]),
-    Step::Git(&["checkout", "-b", "topic"]),
+    git(&["add", "a.txt"]),
+    git(&["commit", "-m", "first"]),
+    git(&["branch", "feature"]),
+    git(&["checkout", "-b", "topic"]),
     Step::Edit {
         path: "a.txt",
         contents: "one\ntwo\n",
@@ -36,15 +47,23 @@ const SCRIPT: &[Step] = &[
         path: "c.txt",
         contents: "new\n",
     },
-    Step::Git(&["status", "--porcelain"]),
-    Step::Git(&["status"]),
-    Step::Git(&["diff"]),
-    Step::Git(&["add", "a.txt"]),
-    Step::Git(&["diff", "--cached"]),
-    Step::Git(&["log"]),
-    Step::Git(&["log", "--oneline"]),
-    Step::Git(&["log", "-n", "1"]),
-    Step::Git(&["show", "HEAD"]),
+    git(&["status", "--porcelain"]),
+    git(&["status"]),
+    git(&["diff"]),
+    git(&["add", "a.txt"]),
+    git(&["diff", "--cached"]),
+    git(&["log"]),
+    git(&["log", "--oneline"]),
+    git(&["log", "-n", "1"]),
+    git(&["show", "HEAD"]),
+    Step::Edit {
+        path: "sub/d.txt",
+        contents: "deep\n",
+    },
+    Step::Git {
+        args: &["status", "--porcelain"],
+        in_sub: true,
+    },
 ];
 
 fn identity() -> Vec<(String, String)> {
@@ -81,12 +100,17 @@ fn run_native(dir: &Path, home: &Path, args: &[&str]) -> CommandOutput {
     }
 }
 
-async fn run_component(registry: &Registry, workspace: &Workspace, args: &[&str]) -> CommandOutput {
+async fn run_component(
+    registry: &Registry,
+    workspace: &Workspace,
+    cwd: &str,
+    args: &[&str],
+) -> CommandOutput {
     let spec = CommandSpec {
         name: "git".into(),
         args: args.iter().map(|s| s.to_string()).collect(),
         env: identity(),
-        cwd: "/work".into(),
+        cwd: cwd.into(),
         stdin: vec![],
     };
     run_command(registry, workspace, &spec)
@@ -123,12 +147,24 @@ async fn git_component_matches_native_git_byte_for_byte() -> anyhow::Result<()> 
     for step in SCRIPT {
         match step {
             Step::Edit { path, contents } => {
-                std::fs::write(comp_ws.root().join(path), contents)?;
-                std::fs::write(native_dir.join(path), contents)?;
+                let comp_path = comp_ws.root().join(path);
+                let native_path = native_dir.join(path);
+                for file in [comp_path, native_path] {
+                    if let Some(parent) = file.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(file, contents)?;
+                }
             }
-            Step::Git(args) => {
-                let comp = run_component(&registry, &comp_ws, args).await;
-                let native = run_native(&native_dir, native_home.path(), args);
+            Step::Git { args, in_sub } => {
+                let (comp_cwd, native_cwd) = if *in_sub {
+                    std::fs::create_dir_all(native_dir.join("sub"))?;
+                    ("/work/sub".to_string(), native_dir.join("sub"))
+                } else {
+                    ("/work".to_string(), native_dir.clone())
+                };
+                let comp = run_component(&registry, &comp_ws, &comp_cwd, args).await;
+                let native = run_native(&native_cwd, native_home.path(), args);
                 assert_eq!(
                     normalise(&comp.stdout, "/work"),
                     normalise(&native.stdout, &native_dir.display().to_string()),
