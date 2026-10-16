@@ -1,0 +1,30 @@
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -82,9 +82,12 @@
+     Ok((cstrs, ptrs, raw))
+ }
+ 
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "wasi"))]
+ pub fn bytes2path(b: &[u8]) -> &Path {
++    #[cfg(unix)]
+     use std::os::unix::prelude::*;
++    #[cfg(target_os = "wasi")]
++    use std::os::wasi::ffi::OsStrExt;
+     Path::new(OsStr::from_bytes(b))
+ }
+ #[cfg(windows)]
+@@ -147,9 +150,12 @@
+ }
+ 
+ impl IntoCString for OsString {
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "wasi"))]
+     fn into_c_string(self) -> Result<CString, Error> {
++        #[cfg(unix)]
+         use std::os::unix::prelude::*;
++        #[cfg(target_os = "wasi")]
++        use std::os::wasi::ffi::OsStrExt;
+         let s: &OsStr = self.as_ref();
+         Ok(CString::new(s.as_bytes())?)
+     }
