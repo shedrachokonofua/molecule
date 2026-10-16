@@ -22,6 +22,26 @@ pub const GLOB: &str = "glob";
 pub const GREP: &str = "grep";
 pub const UPDATE_PLAN: &str = "update_plan";
 
+/// Built-in tool names for the `tools` action space, in the order the spec
+/// lists them.
+pub const TOOLS_ACTION_SPACE: &[&str] = &[BASH, READ_FILE, WRITE_FILE, EDIT_FILE, GLOB, GREP];
+
+/// Built-in tool names for the `bash` action space: the shell only.
+pub const BASH_ACTION_SPACE: &[&str] = &[BASH];
+
+/// Built-in tool names visible under an action space. `update_plan` is added
+/// by the loop when the plan is enabled, not here.
+pub fn builtin_names(bash_only: bool) -> &'static [&'static str] {
+    if bash_only { BASH_ACTION_SPACE } else { TOOLS_ACTION_SPACE }
+}
+
+/// Whether a built-in tool only reads. Read-only calls may run in parallel;
+/// everything else runs serially. Embedder tools are never read-only here, so
+/// they are always serial.
+pub fn is_builtin_read_only(name: &str) -> bool {
+    matches!(name, READ_FILE | GLOB | GREP)
+}
+
 /// Truncates `text` to at most `RESULT_CAP_CHARS` characters and appends a note
 /// stating how much was dropped. Text within the cap is returned unchanged.
 pub fn cap_result(text: &str) -> String {
@@ -108,9 +128,213 @@ pub fn apply_exact_edit(content: &str, old: &str, new: &str) -> Result<String, S
     }
 }
 
+/// File tools over one workspace root. Every path is resolved under the root,
+/// and every read is recorded so that later writes can be checked.
+#[derive(Debug)]
+pub struct Workspace {
+    root: PathBuf,
+    ledger: ReadLedger,
+}
+
+impl Workspace {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into(), ledger: ReadLedger::new() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Resolves `path` under the root. Absolute paths outside the root and `..`
+    /// components that climb out of it are refused. Normalization is lexical so
+    /// that files which do not exist yet can still be written.
+    fn resolve(&self, path: &str) -> Result<PathBuf, String> {
+        let joined = crate::grep::resolve_path(&self.root, Some(path));
+        let mut normalized = PathBuf::new();
+        for component in joined.components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        if normalized.starts_with(&self.root) {
+            Ok(normalized)
+        } else {
+            Err(format!("path `{path}` is outside the workspace"))
+        }
+    }
+
+    /// Returns the file's text and records its content as read in this run.
+    pub fn read_file(&mut self, path: &str) -> Result<String, String> {
+        let full = self.resolve(path)?;
+        let content = std::fs::read_to_string(&full)
+            .map_err(|e| format!("read_file {}: {e}", full.display()))?;
+        self.ledger.record_read(&full, &content);
+        Ok(content)
+    }
+
+    /// Creates or overwrites a file. Overwriting requires the file to have been
+    /// read in this run and to be unchanged since.
+    pub fn write_file(&mut self, path: &str, content: &str) -> Result<String, String> {
+        let full = self.resolve(path)?;
+        if full.exists() {
+            let current = std::fs::read_to_string(&full)
+                .map_err(|e| format!("write_file {}: {e}", full.display()))?;
+            self.ledger.check_writable(&full, &current)?;
+        }
+        std::fs::write(&full, content).map_err(|e| format!("write_file {}: {e}", full.display()))?;
+        self.ledger.record_read(&full, content);
+        Ok(format!("wrote {} bytes to {path}", content.len()))
+    }
+
+    /// Replaces the single exact occurrence of `old` with `new`. The file must
+    /// have been read in this run and be unchanged since.
+    pub fn edit_file(&mut self, path: &str, old: &str, new: &str) -> Result<String, String> {
+        let full = self.resolve(path)?;
+        let current = std::fs::read_to_string(&full)
+            .map_err(|e| format!("edit_file {}: {e}", full.display()))?;
+        self.ledger.check_writable(&full, &current)?;
+        let updated = apply_exact_edit(&current, old, new)?;
+        std::fs::write(&full, &updated).map_err(|e| format!("edit_file {}: {e}", full.display()))?;
+        self.ledger.record_read(&full, &updated);
+        Ok(format!("edited {path}"))
+    }
+
+    /// Lists files under the root whose root-relative path matches `pattern`.
+    pub fn glob(&self, pattern: &str) -> Result<String, String> {
+        let matcher = glob::Pattern::new(pattern).map_err(|e| format!("glob: invalid pattern: {e}"))?;
+        let mut hits = Vec::new();
+        let mut dirs = vec![self.root.clone()];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if let Ok(rel) = path.strip_prefix(&self.root) {
+                    let rel = rel.to_string_lossy().into_owned();
+                    if matcher.matches(&rel) {
+                        hits.push(rel);
+                    }
+                }
+            }
+        }
+        hits.sort();
+        Ok(hits.join("\n"))
+    }
+
+    /// In-process grep over the workspace, as in `grep::grep_in_process`.
+    pub fn grep(&self, pattern: &str, path: Option<&str>) -> Result<String, String> {
+        let target = self.resolve(path.unwrap_or("."))?;
+        crate::grep::grep_in_process(pattern, &target, &self.root, true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_only_reads_and_searches_are_read_only() {
+        assert!(is_builtin_read_only(READ_FILE));
+        assert!(is_builtin_read_only(GLOB));
+        assert!(is_builtin_read_only(GREP));
+        assert!(!is_builtin_read_only(BASH));
+        assert!(!is_builtin_read_only(WRITE_FILE));
+        assert!(!is_builtin_read_only(EDIT_FILE));
+        assert!(!is_builtin_read_only("embedder_tool"));
+    }
+
+    #[test]
+    fn test_bash_only_action_space_hides_file_tools() {
+        assert_eq!(builtin_names(true), &["bash"]);
+        assert_eq!(
+            builtin_names(false),
+            &["bash", "read_file", "write_file", "edit_file", "glob", "grep"],
+        );
+    }
+
+    fn workspace_with(files: &[(&str, &str)]) -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in files {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let ws = Workspace::new(dir.path());
+        (dir, ws)
+    }
+
+    #[test]
+    fn test_edit_after_read_applies_and_changes_disk() {
+        let (dir, mut ws) = workspace_with(&[("src.sh", "greet() { echo hi; }\n")]);
+        ws.read_file("src.sh").unwrap();
+        ws.edit_file("src.sh", "echo hi", "echo hello").unwrap();
+        let on_disk = std::fs::read_to_string(dir.path().join("src.sh")).unwrap();
+        assert_eq!(on_disk, "greet() { echo hello; }\n");
+    }
+
+    #[test]
+    fn test_edit_without_read_is_refused_and_leaves_file_untouched() {
+        let (dir, mut ws) = workspace_with(&[("a.txt", "original")]);
+        let err = ws.edit_file("a.txt", "original", "changed").unwrap_err();
+        assert!(err.contains("not read in this run"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "original");
+    }
+
+    #[test]
+    fn test_edit_refused_when_file_changed_after_read() {
+        let (dir, mut ws) = workspace_with(&[("a.txt", "one")]);
+        ws.read_file("a.txt").unwrap();
+        std::fs::write(dir.path().join("a.txt"), "two").unwrap();
+        let err = ws.edit_file("a.txt", "two", "three").unwrap_err();
+        assert!(err.contains("changed on disk"));
+    }
+
+    #[test]
+    fn test_write_creates_new_file_without_prior_read() {
+        let (dir, mut ws) = workspace_with(&[]);
+        ws.write_file("new.txt", "fresh").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("new.txt")).unwrap(), "fresh");
+    }
+
+    #[test]
+    fn test_write_over_existing_unread_file_is_refused() {
+        let (_dir, mut ws) = workspace_with(&[("a.txt", "keep")]);
+        let err = ws.write_file("a.txt", "clobber").unwrap_err();
+        assert!(err.contains("not read in this run"));
+    }
+
+    #[test]
+    fn test_glob_matches_root_relative_paths_recursively() {
+        let (_dir, ws) = workspace_with(&[("a.rs", ""), ("sub/b.rs", ""), ("c.txt", "")]);
+        let hits = ws.glob("**/*.rs").unwrap();
+        assert_eq!(hits, "a.rs\nsub/b.rs");
+    }
+
+    #[test]
+    fn test_grep_finds_matches_under_root() {
+        let (_dir, ws) = workspace_with(&[("a.txt", "needle here\nnothing\n")]);
+        let out = ws.grep("needle", None).unwrap();
+        assert!(out.contains("a.txt:1:needle here"));
+    }
+
+    #[test]
+    fn test_paths_are_confined_under_root() {
+        let (_dir, ws) = workspace_with(&[]);
+        assert_eq!(ws.resolve("/work/x.txt").unwrap(), ws.root().join("x.txt"));
+        assert_eq!(ws.resolve("sub/y.txt").unwrap(), ws.root().join("sub/y.txt"));
+    }
+
+    #[test]
+    fn test_paths_outside_root_are_refused() {
+        let (_dir, mut ws) = workspace_with(&[]);
+        assert!(ws.resolve("/etc/passwd").is_err());
+        assert!(ws.resolve("../escape.txt").is_err());
+        assert!(ws.read_file("/etc/passwd").unwrap_err().contains("outside the workspace"));
+    }
 
     #[test]
     fn test_result_within_cap_is_unchanged() {
