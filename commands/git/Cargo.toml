@@ -1,0 +1,20 @@
+[package]
+name = "git"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone workspace: the root workspace excludes commands/, and this empty
+# [workspace] keeps cargo from searching upward into it.
+[workspace]
+
+[[bin]]
+name = "git"
+path = "src/main.rs"
+
+[dependencies]
+git2 = { version = "=0.20.2", default-features = false }
+
+[patch.crates-io]
+git2 = { path = "target/vendor/git2" }
