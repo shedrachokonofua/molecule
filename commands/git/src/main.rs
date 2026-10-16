@@ -5,9 +5,9 @@
 //! not execute them, and nothing here calls one.
 
 use git2::{
-    BranchType, CheckoutNotificationType, Commit, Delta, DiffFormat, DiffOptions, ErrorCode,
-    IndexAddOption, Oid, Repository, RepositoryInitOptions, Signature, Sort, Status, StatusOptions,
-    Time,
+    BranchType, CheckoutNotificationType, Commit, Delta, DiffFindOptions, DiffFormat, DiffOptions,
+    ErrorCode, IndexAddOption, Oid, Repository, RepositoryInitOptions, Signature, Sort, Status,
+    StatusOptions, Time,
 };
 use std::env;
 use std::io::{self, Write};
@@ -473,7 +473,9 @@ fn cmd_diff(args: &[String], out: &mut Vec<u8>) -> Result<()> {
             Err(e) if e.code() == ErrorCode::UnbornBranch => None,
             Err(e) => return Err(e.into()),
         };
-        repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))?
+        let mut diff = repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))?;
+        find_renames(&mut diff)?;
+        diff
     } else {
         repo.diff_index_to_workdir(None, Some(&mut opts))?
     };
@@ -485,6 +487,14 @@ fn cmd_diff(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(line.content());
         true
     })?;
+    Ok(())
+}
+
+/// Pairs deleted and added files as renames, as native git's diff does by default.
+fn find_renames(diff: &mut git2::Diff) -> Result<()> {
+    let mut find = DiffFindOptions::new();
+    find.renames(true);
+    diff.find_similar(Some(&mut find))?;
     Ok(())
 }
 
