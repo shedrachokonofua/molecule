@@ -55,7 +55,10 @@ WASI_SDK="$REPO_ROOT/$(bash "$REPO_ROOT/tools/fetch-tool.sh" wasi-sdk)"
 
 # wasi-libc has no system(); shell.c's .system, edit() and .open calls are
 # compiled out under this define rather than linked against a missing symbol.
-"$WASI_SDK/bin/clang" --target=wasm32-wasip2 \
+# wasi-sdk 27's wasip2 stdio links __wasilibc_fd_renumber.o, which imports
+# wasi:sockets. The host never links sockets, so LTO must drop the unreachable
+# imports; without it the component fails to instantiate.
+"$WASI_SDK/bin/clang" --target=wasm32-wasip2 -Oz -flto \
   -DSQLITE_OMIT_LOAD_EXTENSION \
   -DSQLITE_THREADSAFE=0 \
   -DSQLITE_OMIT_POPEN \
@@ -70,5 +73,8 @@ WASI_SDK="$REPO_ROOT/$(bash "$REPO_ROOT/tools/fetch-tool.sh" wasi-sdk)"
   -lwasi-emulated-getpid \
   -lwasi-emulated-mman \
   -o "$OUT_DIR/sqlite3.wasm"
+
+# Registry::load reuses an existing .cwasm instead of recompiling the .wasm.
+rm -f "$OUT_DIR/sqlite3.cwasm"
 
 echo "built $OUT_DIR/sqlite3.wasm ($(wc -c < "$OUT_DIR/sqlite3.wasm") bytes)"
