@@ -934,3 +934,19 @@ async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> 
 
     Ok(())
 }
+
+#[test]
+fn test_missing_skills_dir_fails_preopen_closed() -> anyhow::Result<()> {
+    let temp_work = tempfile::tempdir()?;
+    let missing_skills = temp_work.path().join("no-such-skills");
+    let ws = Workspace::new(temp_work.path().to_path_buf(), WorkspaceMode::ReadWrite)
+        .with_skills_dir(Some(missing_skills));
+
+    let mut builder = wasmtime_wasi::WasiCtxBuilder::new();
+    let err = ws
+        .apply_to_wasi(&mut builder)
+        .expect_err("a configured skills dir that cannot be opened must fail the preopen");
+    assert!(format!("{err:#}").contains("skills"), "got: {err:#}");
+
+    Ok(())
+}
