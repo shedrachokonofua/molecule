@@ -96,6 +96,7 @@ pub struct RunHandle {
     cancel_notify: Arc<Notify>,
     kill_tx: watch::Sender<bool>,
     join_handle: Option<tokio::task::JoinHandle<anyhow::Result<Outcome>>>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl RunHandle {
@@ -122,6 +123,8 @@ impl RunHandle {
     /// Request cooperative cancellation. If the run does not stop within the grace period,
     /// it is killed: its store traps at the next epoch check, and any host call still
     /// pending is dropped. Repeated calls have no further effect.
+    ///
+    /// Callable from any thread: the grace timer runs on the runtime that started the run.
     pub fn cancel(&self, reason: impl Into<String>) {
         if self.finished.load(Ordering::Relaxed) {
             return;
@@ -137,7 +140,7 @@ impl RunHandle {
         let cancel_notify = self.cancel_notify.clone();
         let finished = self.finished.clone();
 
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(grace_period) => {
                     if !finished.load(Ordering::Relaxed) {
@@ -338,6 +341,7 @@ impl Host {
             cancel_notify,
             kill_tx,
             join_handle: Some(join_handle),
+            runtime: tokio::runtime::Handle::current(),
         }
     }
 }

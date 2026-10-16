@@ -584,12 +584,7 @@ fn main() {
     Ok(())
 }
 
-#[tokio::test]
-async fn test_cancel_isolation_two_runs() -> anyhow::Result<()> {
-    let temp_reg = tempfile::tempdir()?;
-    let registry = Registry::load(temp_reg.path())?;
-
-    let wat = r#"
+const LOOPING_AGENT_WAT: &str = r#"
         (component
             (type $limits (record
                 (field "max-turns" u32)
@@ -653,21 +648,10 @@ async fn test_cancel_isolation_two_runs() -> anyhow::Result<()> {
             )
             (export "molecule:agent/run@0.1.0" (instance $run_inst))
         )
-    "#;
-    let component_bytes = wat::parse_str(wat)?;
+"#;
 
-    let host_config = HostConfig::new(registry).limits(Limits {
-        epoch_deadline: Duration::from_secs(10),
-        memory_bytes: 512 * 1024 * 1024,
-    });
-    let host = Host::new(host_config);
-
-    let temp_ws_a = tempfile::tempdir()?;
-    let ws_a = Workspace::new(temp_ws_a.path().to_path_buf(), WorkspaceMode::ReadWrite);
-    let temp_ws_b = tempfile::tempdir()?;
-    let ws_b = Workspace::new(temp_ws_b.path().to_path_buf(), WorkspaceMode::ReadWrite);
-
-    let dummy_req = RunRequest {
+fn dummy_run_request() -> RunRequest {
+    RunRequest {
         input: "test".to_string(),
         config: AgentConfig {
             system_prompt: "prompt".to_string(),
@@ -683,11 +667,30 @@ async fn test_cancel_isolation_two_runs() -> anyhow::Result<()> {
             plan: false,
         },
         session: None,
-    };
+    }
+}
 
-    let mut handle_a = host.run_agent(&component_bytes, ws_a, dummy_req.clone());
+#[tokio::test]
+async fn test_cancel_isolation_two_runs() -> anyhow::Result<()> {
+    let temp_reg = tempfile::tempdir()?;
+    let registry = Registry::load(temp_reg.path())?;
+
+    let component_bytes = wat::parse_str(LOOPING_AGENT_WAT)?;
+
+    let host_config = HostConfig::new(registry).limits(Limits {
+        epoch_deadline: Duration::from_secs(10),
+        memory_bytes: 512 * 1024 * 1024,
+    });
+    let host = Host::new(host_config);
+
+    let temp_ws_a = tempfile::tempdir()?;
+    let ws_a = Workspace::new(temp_ws_a.path().to_path_buf(), WorkspaceMode::ReadWrite);
+    let temp_ws_b = tempfile::tempdir()?;
+    let ws_b = Workspace::new(temp_ws_b.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let mut handle_a = host.run_agent(&component_bytes, ws_a, dummy_run_request());
     handle_a.set_grace_period(Duration::from_millis(50));
-    let handle_b = host.run_agent(&component_bytes, ws_b, dummy_req);
+    let handle_b = host.run_agent(&component_bytes, ws_b, dummy_run_request());
 
     // Cancel run A
     handle_a.cancel("cancel A");
@@ -947,6 +950,42 @@ fn test_missing_skills_dir_fails_preopen_closed() -> anyhow::Result<()> {
         .apply_to_wasi(&mut builder)
         .expect_err("a configured skills dir that cannot be opened must fail the preopen");
     assert!(format!("{err:#}").contains("skills"), "got: {err:#}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_cancel_from_non_runtime_thread_still_hard_kills_run() -> anyhow::Result<()> {
+    let temp_reg = tempfile::tempdir()?;
+    let registry = Registry::load(temp_reg.path())?;
+    let component_bytes = wat::parse_str(LOOPING_AGENT_WAT)?;
+    let host = Host::new(HostConfig::new(registry).limits(Limits {
+        epoch_deadline: Duration::from_secs(10),
+        memory_bytes: 512 * 1024 * 1024,
+    }));
+    let temp_ws = tempfile::tempdir()?;
+    let ws = Workspace::new(temp_ws.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let mut handle = host.run_agent(&component_bytes, ws, dummy_run_request());
+    handle.set_grace_period(Duration::from_millis(50));
+
+    // Cancel from a plain OS thread with no Tokio runtime, as an embedder's
+    // signal handler might. It must not panic, and the grace kill must still fire.
+    let handle = std::thread::spawn(move || {
+        handle.cancel("cancel off the runtime");
+        handle
+    })
+    .join()
+    .expect("cancel must not panic outside a runtime");
+
+    let err = tokio::time::timeout(Duration::from_secs(5), handle.join())
+        .await
+        .expect("run must be killed after the grace period")
+        .expect_err("canceled run must fail");
+    assert!(
+        format!("{err:#}").contains("run canceled"),
+        "expected 'run canceled', got: {err:#}"
+    );
 
     Ok(())
 }
