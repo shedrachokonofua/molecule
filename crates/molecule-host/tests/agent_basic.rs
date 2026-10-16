@@ -24,6 +24,14 @@ fn agent_bytes() -> Option<Vec<u8>> {
 }
 
 fn request(input: &str, action_space: ActionSpace) -> RunRequest {
+    request_with_schema(input, action_space, None)
+}
+
+fn request_with_schema(
+    input: &str,
+    action_space: ActionSpace,
+    answer_schema: Option<&str>,
+) -> RunRequest {
     RunRequest {
         input: input.to_string(),
         config: AgentConfig {
@@ -36,7 +44,7 @@ fn request(input: &str, action_space: ActionSpace) -> RunRequest {
                 spawn_depth_remaining: 0,
                 spawn_max_concurrency: 0,
             },
-            answer_schema: None,
+            answer_schema: answer_schema.map(str::to_string),
             plan: false,
         },
         session: None,
@@ -151,9 +159,92 @@ async fn test_repeated_failing_call_ends_the_run_stuck() -> anyhow::Result<()> {
         .await?;
 
     assert_eq!(outcome.status, Status::Stuck);
+    let requests = model.requests();
     assert!(
-        model.requests().len() < 10,
+        requests.len() < 10,
         "stuck detection should stop the run before the scripted turns are exhausted"
+    );
+    let observation = requests[1]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("id-bash"))
+        .expect("an observation for the failing bash call");
+    assert!(
+        observation.content.starts_with("exit code 1"),
+        "bash must run `false` and report its exit code, got: {}",
+        observation.content
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_structured_answer_mismatch_gets_a_retry_then_completes() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let schema = r#"{"type":"object","required":["ok"]}"#;
+    let model = ScriptedModel::new(vec![text_turn("not json"), text_turn(r#"{"ok":true}"#)]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request_with_schema("answer as json", ActionSpace::Tools, Some(schema)),
+        )
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(outcome.answer, r#"{"ok":true}"#);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "one retry after the mismatched answer");
+    let retry = requests[1]
+        .messages
+        .last()
+        .expect("the retry request carries the schema message");
+    assert!(
+        retry.content.contains("did not match the required JSON schema"),
+        "retry should name the schema mismatch, got: {}",
+        retry.content
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_unknown_command_exits_127_as_an_observation() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("bash", r#"{"command":"definitely_not_a_command_xyz"}"#),
+        text_turn("saw it"),
+    ]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), request("run it", ActionSpace::Tools))
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    let requests = model.requests();
+    let observation = requests[1]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("id-bash"))
+        .expect("an observation for the bash call");
+    assert!(
+        observation.content.contains("exit code 127"),
+        "unknown command should exit 127, got: {}",
+        observation.content
+    );
+    assert!(
+        observation.content.contains("definitely_not_a_command_xyz: command not found"),
+        "got: {}",
+        observation.content
     );
     Ok(())
 }

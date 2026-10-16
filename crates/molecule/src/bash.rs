@@ -115,7 +115,7 @@ impl BashSession {
         let stdout = CaptureFile::new(&dir);
         let stderr = CaptureFile::new(&dir);
         let mut params = ExecutionParameters::default();
-        params.set_fd(brush_core::openfiles::OpenFiles::STDIN_FD, empty_stdin()?);
+        params.set_fd(brush_core::openfiles::OpenFiles::STDIN_FD, empty_stdin(&dir)?);
         params.set_fd(brush_core::openfiles::OpenFiles::STDOUT_FD, stdout.open()?.into());
         params.set_fd(brush_core::openfiles::OpenFiles::STDERR_FD, stderr.open()?.into());
 
@@ -144,11 +144,15 @@ impl BashSession {
 }
 
 /// Stdin for scripts: an empty file. Without it a forwarded command inherits
-/// the host process's stdin and blocks on it.
-fn empty_stdin() -> Result<brush_core::openfiles::OpenFile, String> {
-    std::fs::File::open("/dev/null")
-        .map(Into::into)
-        .map_err(|e| format!("stdin: {e}"))
+/// the host process's stdin and blocks on it. `/dev/null` is not reachable from
+/// the guest, which sees only its preopened workspace.
+fn empty_stdin(dir: &Path) -> Result<brush_core::openfiles::OpenFile, String> {
+    let path = dir.join(format!(".molecule-stdin-{}", next_capture_id()));
+    let file = std::fs::File::create(&path).map_err(|e| format!("stdin: {e}"))?;
+    drop(file);
+    let file = std::fs::File::open(&path).map_err(|e| format!("stdin: {e}"))?;
+    std::fs::remove_file(&path).map_err(|e| format!("stdin: {e}"))?;
+    Ok(file.into())
 }
 
 /// Names brush itself owns; a host command with one of these names must not
