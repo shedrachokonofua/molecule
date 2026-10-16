@@ -99,7 +99,7 @@ fn run(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         None => return Err("no subcommand given".into()),
     };
     match cmd {
-        "init" => cmd_init(out),
+        "init" => cmd_init(rest, out),
         "add" => cmd_add(rest),
         "status" => cmd_status(rest, out),
         "diff" => cmd_diff(rest, out),
@@ -116,19 +116,30 @@ fn open() -> Result<Repository> {
     Ok(Repository::discover(".")?)
 }
 
-fn cmd_init(out: &mut Vec<u8>) -> Result<()> {
+fn cmd_init(args: &[String], out: &mut Vec<u8>) -> Result<()> {
+    let quiet = args.iter().any(|a| a == "-q" || a == "--quiet");
+    let dir = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map_or(".", String::as_str);
+    std::fs::create_dir_all(dir)?;
+    let existed = Repository::open(dir).is_ok_and(|r| !r.is_bare() && r.workdir().is_some());
     let mut opts = RepositoryInitOptions::new();
     opts.initial_head("master");
-    let repo = Repository::init_opts(".", &opts)?;
+    let repo = Repository::init_opts(dir, &opts)?;
+    if quiet {
+        return Ok(());
+    }
     let git_dir = repo
         .path()
         .canonicalize()
         .unwrap_or_else(|_| repo.path().to_path_buf());
-    writeln!(
-        out,
-        "Initialized empty Git repository in {}",
-        git_dir.display()
-    )?;
+    let banner = if existed {
+        "Reinitialized existing Git repository in"
+    } else {
+        "Initialized empty Git repository in"
+    };
+    writeln!(out, "{banner} {}/", git_dir.display())?;
     Ok(())
 }
 
@@ -138,18 +149,72 @@ fn cmd_add(paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return Err("nothing specified, nothing added".into());
     }
+    for path in paths {
+        let tracked = index.get_path(Path::new(path), 0).is_some();
+        let on_disk = Path::new(path).exists();
+        if !tracked && !on_disk {
+            return Err(format!("pathspec '{path}' did not match any files").into());
+        }
+    }
     index.add_all(paths.iter(), IndexAddOption::DEFAULT, None)?;
+    index.update_all(paths.iter(), None)?;
     index.write()?;
     Ok(())
 }
 
-fn status_entries(repo: &Repository) -> Result<Vec<(String, Status)>> {
+/// The options native `git status` uses by default: untracked directories are collapsed
+/// to one entry (a nested repository is one such entry), ignored files are hidden, and
+/// renames are detected in both the index and the worktree.
+fn status_options() -> StatusOptions {
     let mut opts = StatusOptions::new();
-    opts.include_untracked(true);
-    let statuses = repo.statuses(Some(&mut opts))?;
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(false)
+        .include_ignored(false)
+        .renames_head_to_index(true)
+        .renames_index_to_workdir(true);
+    opts
+}
+
+/// One line of `git status`: the path, its status bits, and the rename source when the
+/// entry is a rename (native prints `old -> new`).
+struct StatusEntry {
+    path: String,
+    from: Option<String>,
+    status: Status,
+}
+
+impl StatusEntry {
+    /// The path as native prints it: `new`, or `old -> new` for a rename.
+    fn label(&self) -> String {
+        match &self.from {
+            Some(from) => format!("{from} -> {}", self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+fn status_entries(repo: &Repository) -> Result<Vec<StatusEntry>> {
+    let statuses = repo.statuses(Some(&mut status_options()))?;
     Ok(statuses
         .iter()
-        .map(|e| (e.path().unwrap_or("").to_string(), e.status()))
+        .map(|e| {
+            let rename = e
+                .head_to_index()
+                .or_else(|| e.index_to_workdir())
+                .filter(|d| d.status() == Delta::Renamed);
+            let (path, from) = match rename {
+                Some(d) => (
+                    d.new_file().path(),
+                    d.old_file().path().map(|p| p.display().to_string()),
+                ),
+                None => (e.path().map(Path::new), None),
+            };
+            StatusEntry {
+                path: path.map(|p| p.display().to_string()).unwrap_or_default(),
+                from,
+                status: e.status(),
+            }
+        })
         .collect())
 }
 
@@ -160,8 +225,15 @@ fn cmd_status(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     let repo = open()?;
     let entries = status_entries(&repo)?;
     if short {
-        for (path, st) in &entries {
-            writeln!(out, "{}{} {}", index_code(*st), worktree_code(*st), path)?;
+        for entry in &entries {
+            let st = entry.status;
+            writeln!(
+                out,
+                "{}{} {}",
+                index_code(st),
+                worktree_code(st),
+                entry.label()
+            )?;
         }
         return Ok(());
     }
@@ -206,11 +278,7 @@ fn worktree_code(st: Status) -> char {
     }
 }
 
-fn write_long_status(
-    repo: &Repository,
-    entries: &[(String, Status)],
-    out: &mut Vec<u8>,
-) -> Result<()> {
+fn write_long_status(repo: &Repository, entries: &[StatusEntry], out: &mut Vec<u8>) -> Result<()> {
     let unborn = matches!(&repo.head(), Err(e) if e.code() == ErrorCode::UnbornBranch);
     let branch = match repo.head() {
         Ok(h) => h.shorthand().unwrap_or("HEAD").to_string(),
@@ -220,20 +288,22 @@ fn write_long_status(
     if unborn {
         writeln!(out)?;
         writeln!(out, "No commits yet")?;
+        writeln!(out)?;
     }
 
     let staged: Vec<_> = entries
         .iter()
-        .filter(|(_, s)| has_index_change(*s))
+        .filter(|e| has_index_change(e.status))
         .collect();
     let unstaged: Vec<_> = entries
         .iter()
-        .filter(|(_, s)| s.is_wt_modified() || s.is_wt_deleted() || s.is_wt_typechange())
+        .filter(|e| {
+            e.status.is_wt_modified() || e.status.is_wt_deleted() || e.status.is_wt_typechange()
+        })
         .collect();
-    let untracked: Vec<_> = entries.iter().filter(|(_, s)| s.is_wt_new()).collect();
+    let untracked: Vec<_> = entries.iter().filter(|e| e.status.is_wt_new()).collect();
 
     if entries.is_empty() {
-        writeln!(out)?;
         if unborn {
             writeln!(
                 out,
@@ -252,23 +322,29 @@ fn write_long_status(
         } else {
             writeln!(out, "  (use \"git restore --staged <file>...\" to unstage)")?;
         }
-        for (path, st) in &staged {
-            writeln!(out, "\t{}:   {}", index_label(*st), path)?;
+        for e in &staged {
+            writeln!(out, "\t{}", change_line(index_label(e.status), &e.label()))?;
         }
         writeln!(out)?;
     }
     if !unstaged.is_empty() {
         writeln!(out, "Changes not staged for commit:")?;
+        let has_deletion = unstaged.iter().any(|e| e.status.is_wt_deleted());
+        let add = if has_deletion { "add/rm" } else { "add" };
         writeln!(
             out,
-            "  (use \"git add <file>...\" to update what will be committed)"
+            "  (use \"git {add} <file>...\" to update what will be committed)"
         )?;
         writeln!(
             out,
             "  (use \"git restore <file>...\" to discard changes in working directory)"
         )?;
-        for (path, st) in &unstaged {
-            writeln!(out, "\t{}:   {}", worktree_label(*st), path)?;
+        for e in &unstaged {
+            writeln!(
+                out,
+                "\t{}",
+                change_line(worktree_label(e.status), &e.label())
+            )?;
         }
         writeln!(out)?;
     }
@@ -278,8 +354,8 @@ fn write_long_status(
             out,
             "  (use \"git add <file>...\" to include in what will be committed)"
         )?;
-        for (path, _) in &untracked {
-            writeln!(out, "\t{path}")?;
+        for e in &untracked {
+            writeln!(out, "\t{}", e.label())?;
         }
         writeln!(out)?;
     }
@@ -305,6 +381,13 @@ fn has_index_change(st: Status) -> bool {
         || st.is_index_deleted()
         || st.is_index_renamed()
         || st.is_index_typechange()
+}
+
+/// One long-format change line. Native pads the `label:` to the width of `modified:`, then
+/// separates it from the path by three spaces, so the paths line up.
+fn change_line(label: &str, path: &str) -> String {
+    const WIDTH: usize = "modified:".len();
+    format!("{:<WIDTH$}   {path}", format!("{label}:"))
 }
 
 fn index_label(st: Status) -> &'static str {

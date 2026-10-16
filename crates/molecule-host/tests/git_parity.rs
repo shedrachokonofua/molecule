@@ -20,6 +20,9 @@ enum Step {
         path: &'static str,
         contents: &'static str,
     },
+    Remove {
+        path: &'static str,
+    },
 }
 
 const fn git(args: &'static [&'static str]) -> Step {
@@ -72,6 +75,14 @@ const SCRIPT: &[Step] = &[
         args: &["status", "--porcelain"],
         in_sub: true,
     },
+    Step::Remove { path: "c.txt" },
+    Step::Edit {
+        path: "d.txt",
+        contents: "new\n",
+    },
+    git(&["add", "c.txt", "d.txt"]),
+    git(&["status"]),
+    git(&["status", "--porcelain"]),
     git(&["commit", "-m", "second"]),
     git(&["commit", "-m", ""]),
     git(&["commit", "-m", "nothing new"]),
@@ -176,6 +187,10 @@ async fn git_component_matches_native_git_byte_for_byte() -> anyhow::Result<()> 
                     std::fs::write(file, contents)?;
                 }
             }
+            Step::Remove { path } => {
+                std::fs::remove_file(comp_ws.root().join(path))?;
+                std::fs::remove_file(native_dir.join(path))?;
+            }
             Step::Git { args, in_sub } => {
                 let (comp_cwd, native_cwd) = if *in_sub {
                     std::fs::create_dir_all(native_dir.join("sub"))?;
@@ -244,8 +259,51 @@ async fn git_component_commit_hashes_match_native_for_each_date_form() -> anyhow
                 normalise(&native.stdout, &native_dir.display().to_string()),
                 "stdout diverged for {args:?} with date {date:?}"
             );
-            assert_eq!(comp.code, native.code, "exit code diverged for {args:?} with date {date:?}");
+            assert_eq!(
+                comp.code, native.code,
+                "exit code diverged for {args:?} with date {date:?}"
+            );
         }
     }
+    Ok(())
+}
+
+/// `init <dir>` creates the repository inside `<dir>` and prints its banner, and a second
+/// init of the same directory reports the re-initialisation. Only the init output is
+/// compared: a later status would list the nested repository, which libgit2 does not
+/// report the way native git does.
+#[tokio::test]
+async fn git_component_init_honours_directory_and_reinit_like_native() -> anyhow::Result<()> {
+    if StdCommand::new("git").arg("--version").output().is_err() {
+        eprintln!("skipping: native git is not installed");
+        return Ok(());
+    }
+    if require_component("git").is_none() {
+        eprintln!("skipping: git component is not built");
+        return Ok(());
+    }
+    let registry = Registry::load(&components_dir().expect("components dir"))?;
+    let native_home = tempfile::tempdir()?;
+    let (_comp_root, comp_ws) = temp_workspace();
+    let (_native_root, native_ws) = temp_workspace();
+    let native_dir = native_ws.root().to_path_buf();
+    let dates = (AUTHOR_DATE, COMMITTER_DATE);
+
+    for args in [
+        &["init", "proj"][..],
+        &["init", "proj"],
+        &["init", "-q", "quiet"],
+    ] {
+        let comp = run_component(&registry, &comp_ws, "/work", args, dates).await;
+        let native = run_native(&native_dir, native_home.path(), args, dates);
+        assert_eq!(
+            normalise(&comp.stdout, "/work"),
+            normalise(&native.stdout, &native_dir.display().to_string()),
+            "stdout diverged for {args:?}"
+        );
+        assert_eq!(comp.code, native.code, "exit code diverged for {args:?}");
+    }
+    assert!(comp_ws.root().join("proj/.git").is_dir());
+    assert!(comp_ws.root().join("quiet/.git").is_dir());
     Ok(())
 }
