@@ -134,6 +134,22 @@ async fn python3_dash_c_without_code_fails() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn python3_rejects_unsupported_flags_with_nonzero_code() -> anyhow::Result<()> {
+    let Some(registry) = PYTHON3.as_ref() else {
+        return Ok(());
+    };
+    let (_ws_dir, workspace) = temp_workspace();
+
+    for flag in ["-m", "--"] {
+        let out = run_command(registry, &workspace, &python3(&[flag, "json.tool"])).await?;
+
+        assert_ne!(out.code, 0, "`python3 {flag}` must not succeed silently");
+        assert!(out.stdout.is_empty(), "`python3 {flag}` wrote stdout");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn python3_runs_script_path_from_workspace() -> anyhow::Result<()> {
     let Some(registry) = PYTHON3.as_ref() else {
         return Ok(());
@@ -144,12 +160,7 @@ async fn python3_runs_script_path_from_workspace() -> anyhow::Result<()> {
         "import sys\nprint('script', sys.argv[1:])\nsys.exit(3)\n",
     )?;
 
-    let out = run_command(
-        registry,
-        &workspace,
-        &python3(&["/work/hello.py", "alpha"]),
-    )
-    .await?;
+    let out = run_command(registry, &workspace, &python3(&["/work/hello.py", "alpha"])).await?;
 
     assert_eq!(out.code, 3);
     assert_eq!(out.stdout, b"script ['alpha']\n");
