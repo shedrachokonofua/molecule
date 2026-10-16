@@ -88,7 +88,8 @@ impl WasiView for CommandStoreState {
 
 /// Run a command using default limits.
 ///
-/// Output is capped at [`OUTPUT_CAP_BYTES`] per stream; a command that exceeds it exits with `-1`.
+/// Each of stdout and stderr is capped at [`OUTPUT_CAP_BYTES`]. A command whose output
+/// exceeds the cap exits with `-1`, and the bytes up to the cap are still returned.
 pub async fn run_command(
     registry: &Registry,
     workspace: &Workspace,
@@ -99,7 +100,8 @@ pub async fn run_command(
 
 /// Run a command using explicit limits.
 ///
-/// Output is capped at [`OUTPUT_CAP_BYTES`] per stream; a command that exceeds it exits with `-1`.
+/// Each of stdout and stderr is capped at [`OUTPUT_CAP_BYTES`]. A command whose output
+/// exceeds the cap exits with `-1`, and the bytes up to the cap are still returned.
 pub async fn run_command_with_limits(
     registry: &Registry,
     workspace: &Workspace,
@@ -111,7 +113,8 @@ pub async fn run_command_with_limits(
 
 /// Run a command with explicit limits and optional skills dir preopen.
 ///
-/// Output is capped at [`OUTPUT_CAP_BYTES`] per stream; a command that exceeds it exits with `-1`.
+/// Each of stdout and stderr is capped at [`OUTPUT_CAP_BYTES`]. A command whose output
+/// exceeds the cap exits with `-1`, and the bytes up to the cap are still returned.
 pub async fn run_command_with_options(
     registry: &Registry,
     workspace: &Workspace,
@@ -119,7 +122,7 @@ pub async fn run_command_with_options(
     limits: &Limits,
     skills_dir: Option<&Path>,
 ) -> anyhow::Result<CommandOutput> {
-    run_command_capped(
+    run_command_with_output_cap(
         registry,
         workspace,
         spec,
@@ -130,7 +133,11 @@ pub async fn run_command_with_options(
     .await
 }
 
-async fn run_command_capped(
+/// Run a command with explicit limits, optional skills dir preopen, and a per-stream output cap.
+///
+/// `output_cap` replaces [`OUTPUT_CAP_BYTES`] for stdout and stderr separately. A command
+/// whose output exceeds it exits with `-1`, and the bytes up to the cap are still returned.
+pub async fn run_command_with_output_cap(
     registry: &Registry,
     workspace: &Workspace,
     spec: &CommandSpec,
@@ -799,6 +806,31 @@ fn main() {
     }
 
     #[tokio::test]
+    async fn test_direct_command_output_cap_is_caller_configurable() {
+        let (_temp, registry) = flood_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let workspace = flood_workspace(work.path());
+        let spec = CommandSpec::new("flood", Vec::<String>::new());
+        let cap = OUTPUT_CAP_BYTES + 2 * 1024 * 1024;
+
+        let output = run_command_with_output_cap(
+            &registry,
+            &workspace,
+            &spec,
+            &Limits::default(),
+            None,
+            cap,
+        )
+        .await
+        .expect("a raised cap must not fail the command");
+        assert_eq!(
+            output.code, 0,
+            "output within the raised cap must not fail the command"
+        );
+        assert_eq!(output.stdout, flood_prefix(11 * 1024 * 1024));
+    }
+
+    #[tokio::test]
     async fn test_direct_command_straddling_write_keeps_fitting_prefix() {
         let (_temp, registry) = flood_registry();
         let work = tempfile::tempdir().expect("tempdir");
@@ -806,10 +838,16 @@ fn main() {
         // The fourth 300-byte write (900..1200) straddles the 1000-byte cap.
         let spec = CommandSpec::new("flood", ["chunk=300"]);
 
-        let output =
-            run_command_capped(&registry, &workspace, &spec, &Limits::default(), None, 1000)
-                .await
-                .expect("a straddling write past the cap must not fail the whole command");
+        let output = run_command_with_output_cap(
+            &registry,
+            &workspace,
+            &spec,
+            &Limits::default(),
+            None,
+            1000,
+        )
+        .await
+        .expect("a straddling write past the cap must not fail the whole command");
         assert_eq!(output.code, -1);
         assert_eq!(output.stdout, flood_prefix(1000));
     }
@@ -822,10 +860,16 @@ fn main() {
         // The guest swallows refused writes and exits 0, so only the overflow flag can fail it.
         let spec = CommandSpec::new("flood", ["chunk=300", "exit"]);
 
-        let output =
-            run_command_capped(&registry, &workspace, &spec, &Limits::default(), None, 1000)
-                .await
-                .expect("a refused write must not fail the whole command");
+        let output = run_command_with_output_cap(
+            &registry,
+            &workspace,
+            &spec,
+            &Limits::default(),
+            None,
+            1000,
+        )
+        .await
+        .expect("a refused write must not fail the whole command");
         assert_eq!(
             output.code, -1,
             "a silently truncated run must not report success"

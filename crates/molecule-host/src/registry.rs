@@ -31,7 +31,8 @@ impl Registry {
     ///
     /// The engine must have `epoch_interruption` enabled; other engines are rejected.
     ///
-    /// Breaking change in 0.2.0: this previously returned `Self` infallibly.
+    /// Breaking change: earlier releases returned `Self` infallibly, so callers must now
+    /// handle the `Result`.
     pub fn new(engine: Engine) -> anyhow::Result<Self> {
         require_epoch_interruption(&engine)?;
         let ticker = Arc::new(EpochTicker::spawn(engine.clone()));
