@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -17,7 +17,7 @@ use crate::workspace::Workspace;
 /// Asynchronous stream of agent events.
 #[derive(Clone)]
 pub struct EventStream {
-    receiver: Arc<Mutex<mpsc::Receiver<Event>>>,
+    receiver: Arc<Mutex<EventReceiver>>,
 }
 
 impl EventStream {
@@ -36,24 +36,72 @@ impl EventStream {
 /// so a full queue drops the event instead. The external `EventSink` still receives it.
 const EVENT_QUEUE_CAPACITY: usize = 256;
 
+/// Payload bytes buffered for `RunHandle::events()` across all queued events.
+///
+/// Event payloads are guest-sized strings, so the count bound alone would still let
+/// queued events hold far more host memory than the guest's own limit suggests.
+const EVENT_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bytes an event occupies in the forwarding queue, used against `EVENT_QUEUE_MAX_BYTES`.
+fn event_payload_bytes(event: &Event) -> usize {
+    match event {
+        Event::Text(t) | Event::Reasoning(t) => t.msg.len() + t.text.len(),
+        Event::ToolCall(c) => c.id.len() + c.name.len() + c.args_json.len(),
+        Event::ToolResult(r) => r.id.len() + r.output.len(),
+        Event::Plan(p) => p.len(),
+        Event::Usage(_) => 0,
+        Event::Delta(d) => d.msg.len() + d.text.len(),
+    }
+}
+
+struct EventReceiver {
+    rx: mpsc::Receiver<Event>,
+    bytes: Arc<Semaphore>,
+}
+
+impl EventReceiver {
+    async fn recv(&mut self) -> Option<Event> {
+        let event = self.rx.recv().await?;
+        self.release(&event);
+        Some(event)
+    }
+
+    fn release(&self, event: &Event) {
+        self.bytes.add_permits(event_payload_bytes(event));
+    }
+}
+
 struct ForwardingEventSink {
     tx: mpsc::Sender<Event>,
+    bytes: Arc<Semaphore>,
     external: Arc<dyn EventSink>,
 }
 
 #[async_trait::async_trait]
 impl EventSink for ForwardingEventSink {
     async fn emit(&self, path: &str, event: Event) {
-        let _ = self.tx.try_send(event.clone());
+        let size = event_payload_bytes(&event);
+        if let Ok(permits) = u32::try_from(size)
+            && let Ok(permit) = self.bytes.clone().try_acquire_many_owned(permits)
+            && self.tx.try_send(event.clone()).is_ok()
+        {
+            permit.forget();
+        }
         self.external.emit(path, event).await;
     }
 }
 
-fn event_channel(
-    external: Arc<dyn EventSink>,
-) -> (Arc<ForwardingEventSink>, mpsc::Receiver<Event>) {
+fn event_channel(external: Arc<dyn EventSink>) -> (Arc<ForwardingEventSink>, EventReceiver) {
     let (tx, rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
-    (Arc::new(ForwardingEventSink { tx, external }), rx)
+    let bytes = Arc::new(Semaphore::new(EVENT_QUEUE_MAX_BYTES));
+    (
+        Arc::new(ForwardingEventSink {
+            tx,
+            bytes: bytes.clone(),
+            external,
+        }),
+        EventReceiver { rx, bytes },
+    )
 }
 
 struct CombinedControlSource {
@@ -101,7 +149,7 @@ where
 pub struct RunHandle {
     control_tx: mpsc::UnboundedSender<Control>,
     control_rx: Arc<Mutex<mpsc::UnboundedReceiver<Control>>>,
-    event_rx: Arc<Mutex<mpsc::Receiver<Event>>>,
+    event_rx: Arc<Mutex<EventReceiver>>,
     cancel_flag: Arc<AtomicBool>,
     cancel_called: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
@@ -369,6 +417,7 @@ pub fn run_agent_with_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hooks::NoopEventSink;
     use crate::hooks::{ApprovalPayload, Control, ControlSource, HostConfig, ToolProvider};
     use crate::registry::Registry;
     use crate::workspace::WorkspaceMode;
@@ -534,14 +583,62 @@ mod tests {
             emitted,
             "external sink must receive every event"
         );
-        let mut queued = 0;
-        while rx.try_recv().is_ok() {
-            queued += 1;
-        }
+        let queued = drain_queued(&mut rx).await.len();
         assert!(
             queued <= EVENT_QUEUE_CAPACITY,
             "unread events must stay bounded: queued {queued} of {emitted}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_unconsumed_event_payload_bytes_are_bounded() {
+        let (sink, mut rx) = event_channel(Arc::new(NoopEventSink));
+        let mut run_state = RunState::new(
+            Workspace::new(
+                tempfile::tempdir().expect("tempdir").path().to_path_buf(),
+                WorkspaceMode::ReadWrite,
+            ),
+            empty_registry(),
+            crate::limits::Limits::default(),
+            "root",
+        );
+        run_state.event_sink = sink;
+        let mut state = Arc::new(run_state);
+
+        let payload = "x".repeat(1024 * 1024);
+        for _ in 0..64 {
+            bindings::molecule::agent::events::Host::emit(&mut state, Event::Plan(payload.clone()))
+                .await;
+        }
+
+        let queued_bytes: usize = drain_queued(&mut rx)
+            .await
+            .iter()
+            .map(event_payload_bytes)
+            .sum();
+        assert!(
+            queued_bytes <= EVENT_QUEUE_MAX_BYTES,
+            "unread event payload must stay bounded: queued {queued_bytes} bytes"
+        );
+
+        // Receiving releases payload budget, so a consumer that keeps up keeps receiving.
+        let next = Event::Plan("y".repeat(1024 * 1024));
+        bindings::molecule::agent::events::Host::emit(&mut state, next).await;
+        let after = drain_queued(&mut rx).await;
+        assert_eq!(
+            after.len(),
+            1,
+            "budget must be restored after the reader drains"
+        );
+    }
+
+    async fn drain_queued(rx: &mut EventReceiver) -> Vec<Event> {
+        let mut queued = Vec::new();
+        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(10), rx.recv()).await
+        {
+            queued.push(event);
+        }
+        queued
     }
 
     #[tokio::test]
