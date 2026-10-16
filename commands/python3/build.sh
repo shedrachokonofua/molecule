@@ -42,25 +42,27 @@ download_verified() {
   mv "$tmp" "$dest"
 }
 
+# Every run re-verifies each archive against pins.env and re-extracts from it, so a
+# cached or tampered extracted binary is never executed without a fresh digest check.
+extract_verified() {
+  local archive="$1" dir="$2"
+  shift 2
+  rm -rf "$dir"
+  mkdir -p "$dir"
+  tar -xzf "$archive" -C "$dir" "$@"
+}
+
 install_tools() {
   mkdir -p "$TOOL_DIR"
 
-  if [[ ! -x "$COMPONENTIZE_PY" ]]; then
-    download_verified "$COMPONENTIZE_PY_URL" "$COMPONENTIZE_PY_SHA256" "$TOOL_DIR/componentize-py.tar.gz"
-    mkdir -p "$TOOL_DIR/componentize-py"
-    tar -xzf "$TOOL_DIR/componentize-py.tar.gz" -C "$TOOL_DIR/componentize-py"
-  fi
+  download_verified "$COMPONENTIZE_PY_URL" "$COMPONENTIZE_PY_SHA256" "$TOOL_DIR/componentize-py.tar.gz"
+  extract_verified "$TOOL_DIR/componentize-py.tar.gz" "$TOOL_DIR/componentize-py"
 
-  if [[ ! -x "$WASM_TOOLS" ]]; then
-    download_verified "$WASM_TOOLS_URL" "$WASM_TOOLS_SHA256" "$TOOL_DIR/wasm-tools.tar.gz"
-    mkdir -p "$TOOL_DIR/wasm-tools"
-    tar -xzf "$TOOL_DIR/wasm-tools.tar.gz" -C "$TOOL_DIR/wasm-tools" --strip-components=1
-  fi
+  download_verified "$WASM_TOOLS_URL" "$WASM_TOOLS_SHA256" "$TOOL_DIR/wasm-tools.tar.gz"
+  extract_verified "$TOOL_DIR/wasm-tools.tar.gz" "$TOOL_DIR/wasm-tools" --strip-components=1
 
-  if [[ ! -x "$WAC" ]]; then
-    download_verified "$WAC_URL" "$WAC_SHA256" "$WAC"
-    chmod +x "$WAC"
-  fi
+  download_verified "$WAC_URL" "$WAC_SHA256" "$WAC"
+  chmod +x "$WAC"
 }
 
 assemble_wit() {
@@ -76,8 +78,17 @@ assemble_wit() {
   done
 }
 
+# Prints every WIT line naming a wasi:sockets or wasi:http package (import, package
+# header or use). Matching the package name rather than the import statement catches
+# every spelling. A wasm-tools failure exits here, and the caller's `$(...)` assignment
+# then aborts the build; an empty result must mean no sockets, never a failed scan.
 socket_imports() {
-  "$WASM_TOOLS" component wit "$1" | grep -E '^\s*import (wasi:sockets|wasi:http)/' || true
+  local wit
+  if ! wit="$("$WASM_TOOLS" component wit "$1")"; then
+    echo "wasm-tools could not read the WIT of $1" >&2
+    exit 1
+  fi
+  grep -E 'wasi:(sockets|http)' <<<"$wit" || true
 }
 
 build_component() {
@@ -86,7 +97,7 @@ build_component() {
 
 compose_deny_sockets() {
   local deny_dir="$RECIPE_DIR/deny-sockets"
-  cargo build --manifest-path "$deny_dir/Cargo.toml" --release --target wasm32-wasip2
+  cargo build --locked --manifest-path "$deny_dir/Cargo.toml" --release --target wasm32-wasip2
   "$WAC" plug \
     --plug "$deny_dir/target/wasm32-wasip2/release/deny_sockets.wasm" \
     "$TARGET_DIR/python3.wasm" \
