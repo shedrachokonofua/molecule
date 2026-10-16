@@ -736,15 +736,15 @@ async fn test_looping_agent_yields_so_cancel_grace_fires_promptly() -> anyhow::R
     let mut handle = host.run_agent(&component_bytes, ws, dummy_run_request());
     handle.set_grace_period(Duration::from_millis(50));
 
+    // Let the agent enter its Wasm loop before cancelling.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
     let (fired_tx, fired_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let start = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(30)).await;
         let _ = fired_tx.send(start.elapsed());
     });
-
-    // Let the agent enter its Wasm loop before cancelling.
-    tokio::time::sleep(Duration::from_millis(20)).await;
     handle.cancel("cancel loop");
 
     let elapsed = fired_rx.await?;
@@ -753,7 +753,10 @@ async fn test_looping_agent_yields_so_cancel_grace_fires_promptly() -> anyhow::R
         "timer fired after {elapsed:?}: agent loop starved the runtime"
     );
 
-    let err = handle.join().await.expect_err("canceled run must fail");
+    let err = tokio::time::timeout(Duration::from_secs(5), handle.join())
+        .await
+        .expect("canceled run must be killed by the grace timer within 5 s")
+        .expect_err("canceled run must fail");
     assert!(format!("{err:#}").contains("run canceled"), "got: {err:#}");
 
     Ok(())
