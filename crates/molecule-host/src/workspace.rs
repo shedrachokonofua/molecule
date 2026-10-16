@@ -1,0 +1,194 @@
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use wasmtime_wasi::WasiCtxBuilder;
+use wasmtime_wasi::filesystem::FsPerms;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    ReadWrite,
+    ReadOnly,
+}
+
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    root: PathBuf,
+    mode: WorkspaceMode,
+    skills_dir: Option<PathBuf>,
+    skills_file: Option<Arc<std::io::Result<fs::File>>>,
+    dir: Arc<std::io::Result<fs::File>>,
+}
+
+impl Workspace {
+    pub fn new(root: PathBuf, mode: WorkspaceMode) -> Self {
+        let dir_res = if !root.exists() {
+            match fs::create_dir_all(&root) {
+                Ok(()) => fs::File::open(&root),
+                Err(e) => Err(e),
+            }
+        } else {
+            fs::File::open(&root)
+        };
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+
+        Self {
+            root: canonical_root,
+            mode,
+            skills_dir: None,
+            skills_file: None,
+            dir: Arc::new(dir_res),
+        }
+    }
+
+    pub fn with_skills_dir(mut self, skills_dir: Option<PathBuf>) -> Self {
+        self.skills_file = skills_dir.as_ref().map(|p| Arc::new(fs::File::open(p)));
+        self.skills_dir = skills_dir;
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn mode(&self) -> WorkspaceMode {
+        self.mode
+    }
+
+    pub fn skills_dir(&self) -> Option<&Path> {
+        self.skills_dir.as_deref()
+    }
+
+    fn directory(&self) -> anyhow::Result<&fs::File> {
+        match self.dir.as_ref() {
+            Ok(file) => Ok(file),
+            Err(e) => anyhow::bail!("workspace directory open failed: {e}"),
+        }
+    }
+
+    /// Returns a new `Workspace` rooted at `rel` subpath.
+    /// Canonicalises and rejects `..`, absolute paths and symlinks leading outside the root.
+    pub fn subdir(&self, rel: &str) -> anyhow::Result<Workspace> {
+        let rel_path = Path::new(rel);
+
+        // Reject absolute paths
+        if rel_path.is_absolute() {
+            anyhow::bail!("workspace subdir path must be relative: {}", rel);
+        }
+
+        // Reject paths containing `..` or root / prefix components
+        for c in rel_path.components() {
+            match c {
+                Component::ParentDir => {
+                    anyhow::bail!("workspace subdir path cannot contain '..': {}", rel);
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    anyhow::bail!(
+                        "workspace subdir path cannot contain root or prefix: {}",
+                        rel
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let parent = self.directory()?;
+        let child_file = match cap_primitives::fs::open_dir(parent, rel_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut prefix = PathBuf::new();
+                for c in rel_path.components() {
+                    if let Component::Normal(name) = c {
+                        prefix.push(name);
+                        match cap_primitives::fs::create_dir(
+                            parent,
+                            &prefix,
+                            &cap_primitives::fs::DirOptions::new(),
+                        ) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+                cap_primitives::fs::open_dir(parent, rel_path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let candidate = self.root.join(rel_path);
+        let canonical_candidate = candidate.canonicalize().unwrap_or(candidate);
+
+        Ok(Workspace {
+            root: canonical_candidate,
+            mode: self.mode,
+            skills_dir: self.skills_dir.clone(),
+            skills_file: self.skills_file.clone(),
+            dir: Arc::new(Ok(child_file)),
+        })
+    }
+
+    /// Preopen directories into WasiCtxBuilder.
+    /// Only the root is preopened, as /work; ReadOnly gets read-only perms.
+    /// An optional skills dir is preopened read-only as /skills.
+    ///
+    /// On Linux and macOS, /work is preopened via the held file descriptor
+    /// (`/proc/self/fd/N` or `/dev/fd/N`), providing rename-race resistance.
+    /// On other platforms, fallback to ambient pathname preopening is used,
+    /// where rename-race resistance cannot be guaranteed.
+    pub fn apply_to_wasi(&self, builder: &mut WasiCtxBuilder) -> anyhow::Result<()> {
+        let perms = match self.mode {
+            WorkspaceMode::ReadWrite => FsPerms::ReadWrite,
+            WorkspaceMode::ReadOnly => FsPerms::ReadOnly,
+        };
+
+        let dir = self.directory()?;
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = dir.as_raw_fd();
+            let proc_fd_path = format!("/proc/self/fd/{}", fd);
+            builder.preopened_dir(&proc_fd_path, "/work", perms)?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = dir.as_raw_fd();
+            let proc_fd_path = format!("/dev/fd/{}", fd);
+            builder.preopened_dir(&proc_fd_path, "/work", perms)?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            builder.preopened_dir(&self.root, "/work", perms)?;
+        }
+
+        if let Some(skills_file_arc) = &self.skills_file {
+            let skills_file = match skills_file_arc.as_ref() {
+                Ok(file) => file,
+                Err(e) => anyhow::bail!("skills dir open failed: {e}"),
+            };
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let fd = skills_file.as_raw_fd();
+                let proc_fd_path = format!("/proc/self/fd/{}", fd);
+                builder.preopened_dir(&proc_fd_path, "/skills", FsPerms::ReadOnly)?;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::fd::AsRawFd;
+                let fd = skills_file.as_raw_fd();
+                let proc_fd_path = format!("/dev/fd/{}", fd);
+                builder.preopened_dir(&proc_fd_path, "/skills", FsPerms::ReadOnly)?;
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                if let Some(skills) = &self.skills_dir {
+                    builder.preopened_dir(skills, "/skills", FsPerms::ReadOnly)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+}

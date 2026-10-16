@@ -1,0 +1,269 @@
+use crate::limits::Limits;
+use crate::registry::Registry;
+use async_trait::async_trait;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+// Re-export WIT types used by hooks
+pub use crate::bindings::molecule::agent::types::{
+    ActionSpace, ApprovalPayload, Config as AgentConfig, Control, Delta, DeltaKind, Event,
+    Limits as AgentLimits, Outcome, Request as RunRequest, SpawnRequest, Status, TextEvent,
+    ToolResult, WorkspaceMode as AgentWorkspaceMode,
+};
+pub use crate::bindings::molecule::model::chat::{ChatRequest, Completion, ModelDelta, ToolChoice};
+pub use crate::bindings::molecule::model::types::{Message, Role, ToolCall, ToolSpec, Usage};
+pub use crate::bindings::molecule::policy::check::Verdict;
+
+/// Stream of model deltas plus the final completion.
+#[async_trait]
+pub trait ModelCompletionStream: Send + Sync {
+    async fn next_delta(&mut self) -> anyhow::Result<Option<ModelDelta>>;
+    async fn finish(&mut self) -> anyhow::Result<Completion>;
+}
+
+/// Model provider trait.
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    async fn complete(
+        &self,
+        request: ChatRequest,
+    ) -> anyhow::Result<Box<dyn ModelCompletionStream>>;
+}
+
+/// Tool provider trait (embedder-provided tools, e.g. MCP).
+#[async_trait]
+pub trait ToolProvider: Send + Sync {
+    async fn list(&self) -> anyhow::Result<Vec<ToolSpec>>;
+    async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String>;
+}
+
+/// Policy hook verdict enum or WIT Verdict re-use.
+/// Spec: `PolicyHook (Allow | Deny(String) | Ask(String), default allow)`
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PolicyVerdict {
+    #[default]
+    Allow,
+    Deny(String),
+    Ask(String),
+}
+
+impl From<PolicyVerdict> for Verdict {
+    fn from(v: PolicyVerdict) -> Self {
+        match v {
+            PolicyVerdict::Allow => Verdict::Allow,
+            PolicyVerdict::Deny(msg) => Verdict::Deny(msg),
+            PolicyVerdict::Ask(msg) => Verdict::Ask(msg),
+        }
+    }
+}
+
+#[async_trait]
+pub trait PolicyHook: Send + Sync {
+    async fn check(&self, call: &ToolCall) -> anyhow::Result<PolicyVerdict> {
+        let _ = call;
+        Ok(PolicyVerdict::Allow)
+    }
+}
+
+/// Default policy hook that allows everything.
+pub struct DefaultPolicyHook;
+#[async_trait]
+impl PolicyHook for DefaultPolicyHook {}
+
+/// Control source trait (`async fn poll(&self) -> Vec<Control>`).
+#[async_trait]
+pub trait ControlSource: Send + Sync {
+    async fn poll(&self) -> Vec<Control>;
+}
+
+/// Default control source returning empty vector.
+pub struct EmptyControlSource;
+#[async_trait]
+impl ControlSource for EmptyControlSource {
+    async fn poll(&self) -> Vec<Control> {
+        Vec::new()
+    }
+}
+
+/// Event sink trait (events tagged with a run path such as `root` or `root/child-2`).
+#[async_trait]
+pub trait EventSink: Send + Sync {
+    async fn emit(&self, path: &str, event: Event);
+}
+
+/// Default no-op event sink.
+pub struct NoopEventSink;
+#[async_trait]
+impl EventSink for NoopEventSink {
+    async fn emit(&self, _path: &str, _event: Event) {}
+}
+
+/// Git remote service type matching WIT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitService {
+    UploadPack,
+    ReceivePack,
+}
+
+/// Git connection trait.
+#[async_trait]
+pub trait GitConnection: Send + Sync {
+    async fn write(&mut self, data: Vec<u8>) -> anyhow::Result<()>;
+    async fn read(&mut self) -> anyhow::Result<Option<Vec<u8>>>;
+    async fn finish(&mut self) -> anyhow::Result<()>;
+}
+
+/// GitRemote trait: default denies.
+#[async_trait]
+pub trait GitRemote: Send + Sync {
+    async fn connect(
+        &self,
+        url: &str,
+        service: GitService,
+    ) -> anyhow::Result<Box<dyn GitConnection>> {
+        let _ = (url, service);
+        anyhow::bail!("git remote access denied by default policy")
+    }
+}
+
+/// Default git remote denying connections.
+pub struct DefaultGitRemote;
+#[async_trait]
+impl GitRemote for DefaultGitRemote {}
+
+/// Spawn policy: max_depth, max_concurrency; default 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpawnPolicy {
+    pub max_depth: u32,
+    pub max_concurrency: u32,
+}
+
+/// Session store trait: load and save by conversation id.
+#[async_trait]
+pub trait SessionStore: Send + Sync {
+    async fn load(&self, conversation_id: &str) -> anyhow::Result<Option<Vec<u8>>>;
+    async fn save(&self, conversation_id: &str, session: &[u8]) -> anyhow::Result<()>;
+}
+
+/// Default in-memory session store.
+pub struct MemorySessionStore {
+    sessions: tokio::sync::RwLock<std::collections::HashMap<String, Vec<u8>>>,
+}
+
+impl Default for MemorySessionStore {
+    fn default() -> Self {
+        Self {
+            sessions: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl SessionStore for MemorySessionStore {
+    async fn load(&self, conversation_id: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let guard = self.sessions.read().await;
+        Ok(guard.get(conversation_id).cloned())
+    }
+
+    async fn save(&self, conversation_id: &str, session: &[u8]) -> anyhow::Result<()> {
+        let mut guard = self.sessions.write().await;
+        guard.insert(conversation_id.to_string(), session.to_vec());
+        Ok(())
+    }
+}
+
+/// HostConfig builder taking all hooks, plus Limits, Registry and a skills dir.
+#[derive(Clone)]
+pub struct HostConfig {
+    pub limits: Limits,
+    pub registry: Registry,
+    pub skills_dir: Option<PathBuf>,
+    pub model_provider: Option<Arc<dyn ModelProvider>>,
+    pub tool_provider: Option<Arc<dyn ToolProvider>>,
+    pub policy_hook: Arc<dyn PolicyHook>,
+    pub control_source: Arc<dyn ControlSource>,
+    pub event_sink: Arc<dyn EventSink>,
+    pub git_remote: Arc<dyn GitRemote>,
+    pub spawn_policy: SpawnPolicy,
+    pub session_store: Arc<dyn SessionStore>,
+}
+
+impl HostConfig {
+    pub fn new(registry: Registry) -> Self {
+        Self {
+            limits: Limits::default(),
+            registry,
+            skills_dir: None,
+            model_provider: None,
+            tool_provider: None,
+            policy_hook: Arc::new(DefaultPolicyHook),
+            control_source: Arc::new(EmptyControlSource),
+            event_sink: Arc::new(NoopEventSink),
+            git_remote: Arc::new(DefaultGitRemote),
+            spawn_policy: SpawnPolicy::default(),
+            session_store: Arc::new(MemorySessionStore::default()),
+        }
+    }
+
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn skills_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.skills_dir = Some(dir.into());
+        self
+    }
+
+    pub fn model_provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
+        self.model_provider = Some(provider);
+        self
+    }
+
+    pub fn tool_provider(mut self, provider: Arc<dyn ToolProvider>) -> Self {
+        self.tool_provider = Some(provider);
+        self
+    }
+
+    pub fn policy_hook(mut self, hook: Arc<dyn PolicyHook>) -> Self {
+        self.policy_hook = hook;
+        self
+    }
+
+    pub fn control_source(mut self, source: Arc<dyn ControlSource>) -> Self {
+        self.control_source = source;
+        self
+    }
+
+    pub fn event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
+        self.event_sink = sink;
+        self
+    }
+
+    /// Sets the GitRemote hook.
+    ///
+    /// Note: Reserved for future agent/git integration; currently stored in `RunState`
+    /// but not read by current linker implementations.
+    pub fn git_remote(mut self, remote: Arc<dyn GitRemote>) -> Self {
+        self.git_remote = remote;
+        self
+    }
+
+    /// Sets the SpawnPolicy.
+    ///
+    /// `spawn_policy.max_concurrency` configures the maximum concurrent child processes;
+    /// `max_depth` is reserved for future subagent hierarchy enforcement.
+    pub fn spawn_policy(mut self, policy: SpawnPolicy) -> Self {
+        self.spawn_policy = policy;
+        self
+    }
+
+    /// Sets the SessionStore.
+    ///
+    /// Note: Reserved for future conversation/session persistence; currently stored in
+    /// `RunState` but not read by current linker implementations.
+    pub fn session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
+        self.session_store = store;
+        self
+    }
+}

@@ -1,0 +1,144 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use wasmtime::Engine;
+use wasmtime::component::Component;
+
+use crate::limits::EpochTicker;
+
+/// Registry of precompiled WASI/molecule command components.
+#[derive(Clone)]
+pub struct Registry {
+    engine: Engine,
+    components: HashMap<String, Component>,
+    names: Vec<String>,
+    _ticker: Arc<EpochTicker>,
+}
+
+impl Registry {
+    /// Create a new empty Registry for an engine.
+    pub fn new(engine: Engine) -> Self {
+        let ticker = Arc::new(EpochTicker::spawn(engine.clone()));
+        Self {
+            engine,
+            components: HashMap::new(),
+            names: Vec::new(),
+            _ticker: ticker,
+        }
+    }
+
+    /// Precompiles every `<name>.wasm` in `dir` and caches it as `<name>.cwasm`.
+    /// Also reads optional `<name>.names` file for alias names (one per line).
+    ///
+    /// Note: If a `<name>.cwasm` precompiled file already exists, it is loaded directly.
+    /// Operators must remove `<name>.cwasm` when updating or replacing `<name>.wasm` components.
+    pub fn load(dir: &Path) -> anyhow::Result<Self> {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.epoch_interruption(true);
+        let engine = Engine::new(&config)?;
+        Self::load_with_engine(dir, engine)
+    }
+
+    /// Load registry using an existing engine.
+    pub fn load_with_engine(dir: &Path, engine: Engine) -> anyhow::Result<Self> {
+        let mut components = HashMap::new();
+        let mut names = Vec::new();
+
+        let ticker = Arc::new(EpochTicker::spawn(engine.clone()));
+        if !dir.exists() {
+            return Ok(Self {
+                engine,
+                components,
+                names,
+                _ticker: ticker,
+            });
+        }
+
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("wasm") {
+                let stem = match path.file_stem().and_then(|s| s.to_str()) {
+                    Some(s) => s.to_string(),
+                    None => continue,
+                };
+
+                let cwasm_path = path.with_extension("cwasm");
+                let wasm_bytes = fs::read(&path)?;
+
+                let component = if cwasm_path.exists() {
+                    // Try to load cached cwasm
+                    let cwasm_bytes = fs::read(&cwasm_path)?;
+                    unsafe {
+                        match Component::deserialize(&engine, &cwasm_bytes) {
+                            Ok(c) => c,
+                            Err(_) => {
+                                // Recompile if deserialization failed
+                                let precompiled = engine.precompile_component(&wasm_bytes)?;
+                                let _ = fs::write(&cwasm_path, &precompiled);
+                                Component::deserialize(&engine, &precompiled)?
+                            }
+                        }
+                    }
+                } else {
+                    let precompiled = engine.precompile_component(&wasm_bytes)?;
+                    let _ = fs::write(&cwasm_path, &precompiled);
+                    unsafe { Component::deserialize(&engine, &precompiled)? }
+                };
+
+                // Insert canonical name
+                components.insert(stem.clone(), component.clone());
+                if !names.contains(&stem) {
+                    names.push(stem.clone());
+                }
+
+                // Check for <stem>.names file
+                let names_file = path.with_extension("names");
+                if names_file.exists() {
+                    let extra_content = fs::read_to_string(&names_file)?;
+                    for line in extra_content.lines() {
+                        let name = line.trim();
+                        if !name.is_empty() {
+                            components.insert(name.to_string(), component.clone());
+                            if !names.contains(&name.to_string()) {
+                                names.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        names.sort();
+
+        Ok(Self {
+            engine,
+            components,
+            names,
+            _ticker: ticker,
+        })
+    }
+
+    /// Add a component directly into the registry (useful for testing).
+    pub fn insert(&mut self, name: String, component: Component) {
+        if !self.names.contains(&name) {
+            self.names.push(name.clone());
+            self.names.sort();
+        }
+        self.components.insert(name, component);
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Component> {
+        self.components.get(name)
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.names.clone()
+    }
+}
