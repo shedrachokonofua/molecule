@@ -17,6 +17,9 @@ use crate::workspace::Workspace;
 // Re-export WIT OutputChunk
 pub use crate::bindings::molecule::process::spawn::OutputChunk;
 
+/// Bytes of stdout or stderr a direct-path command buffers before further output is refused.
+const OUTPUT_CAP_BYTES: usize = 10 * 1024 * 1024;
+
 /// Specification for a command execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
@@ -135,8 +138,8 @@ pub async fn run_command_with_options(
     builder.stdin(MemoryInputPipe::new(spec.stdin.clone()));
 
     // Configure stdout & stderr
-    let stdout_pipe = MemoryOutputPipe::new(10 * 1024 * 1024);
-    let stderr_pipe = MemoryOutputPipe::new(10 * 1024 * 1024);
+    let stdout_pipe = MemoryOutputPipe::new(OUTPUT_CAP_BYTES);
+    let stderr_pipe = MemoryOutputPipe::new(OUTPUT_CAP_BYTES);
     builder.stdout(stdout_pipe.clone());
     builder.stderr(stderr_pipe.clone());
 
@@ -172,6 +175,8 @@ pub async fn run_command_with_options(
         Err(err) => {
             if let Some(exit) = err.downcast_ref::<I32Exit>() {
                 exit.0
+            } else if output_overflowed(&stdout_pipe) || output_overflowed(&stderr_pipe) {
+                -1
             } else {
                 return Err(err.into());
             }
@@ -183,6 +188,12 @@ pub async fn run_command_with_options(
         stderr: stderr_pipe.contents().to_vec(),
         code,
     })
+}
+
+/// A guest write past the cap traps inside the pipe, which surfaces as an ordinary
+/// trap from `call_run`. A full buffer identifies that case without matching error text.
+fn output_overflowed(pipe: &MemoryOutputPipe) -> bool {
+    pipe.contents().len() >= OUTPUT_CAP_BYTES
 }
 
 // ---------------------------------------------------------------------------
@@ -614,6 +625,58 @@ mod tests {
             .await
             .expect("terminate must finish after a canceled wait");
         assert_progress_stops(&progress).await;
+    }
+
+    fn flood_registry() -> (tempfile::TempDir, Registry) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let src = temp.path().join("flood.rs");
+        let wasm = temp.path().join("flood.wasm");
+        std::fs::write(
+            &src,
+            r#"
+use std::io::Write;
+
+fn main() {
+    let chunk = [b'x'; 64 * 1024];
+    let mut out = std::io::stdout().lock();
+    for _ in 0..(11 * 1024 / 64) {
+        out.write_all(&chunk).expect("write");
+    }
+}
+"#,
+        )
+        .expect("write guest source");
+        let status = std::process::Command::new("rustc")
+            .args(["--edition", "2021", "--target", "wasm32-wasip2", "-o"])
+            .arg(&wasm)
+            .arg(&src)
+            .status()
+            .expect("run rustc");
+        assert!(
+            status.success(),
+            "failed to compile wasm32-wasip2 flood guest"
+        );
+        let reg_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::copy(&wasm, reg_dir.path().join("flood.wasm")).expect("copy guest");
+        let registry = Registry::load(reg_dir.path()).expect("load registry");
+        (temp, registry)
+    }
+
+    #[tokio::test]
+    async fn test_direct_command_keeps_output_past_cap() {
+        let (_temp, registry) = flood_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let workspace = Workspace::new(
+            work.path().to_path_buf(),
+            crate::workspace::WorkspaceMode::ReadWrite,
+        );
+        let spec = CommandSpec::new("flood", Vec::<String>::new());
+
+        let output = run_command(&registry, &workspace, &spec)
+            .await
+            .expect("output past the cap must not fail the whole command");
+        assert_eq!(output.stdout.len(), OUTPUT_CAP_BYTES);
+        assert_ne!(output.code, 0, "truncated output must not report success");
     }
 
     #[tokio::test(flavor = "current_thread")]
