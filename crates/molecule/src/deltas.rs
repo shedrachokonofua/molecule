@@ -93,18 +93,20 @@ impl DeltaCoalescer {
             first_emitted: false,
         });
 
-        // If kind changes on the same block, flush previous buffer first
+        // A kind change ends the current run: flush what is pending under the old kind.
         let mut emitted = Vec::new();
-        if state.kind != kind && !state.buffer.is_empty() {
-            emitted.push(Delta {
-                msg: msg.to_string(),
-                block,
-                kind: state.kind,
-                offset: state.buffer_start_offset,
-                text: std::mem::take(&mut state.buffer),
-            });
+        if state.kind != kind {
+            if !state.buffer.is_empty() {
+                emitted.push(Delta {
+                    msg: msg.to_string(),
+                    block,
+                    kind: state.kind,
+                    offset: state.buffer_start_offset,
+                    text: std::mem::take(&mut state.buffer),
+                });
+                state.last_emit = now;
+            }
             state.buffer_start_offset = state.total_scalar_offset;
-            state.last_emit = now;
             state.kind = kind;
         }
 
@@ -281,6 +283,18 @@ mod tests {
 
         // Next flush should be None
         assert!(coalescer.flush_block("m", 0).is_none());
+    }
+
+    #[test]
+    fn test_kind_change_with_empty_buffer_is_reflected_in_later_flushes() {
+        let mut coalescer = DeltaCoalescer::new(Duration::from_secs(60), 1024);
+        let _ = coalescer.push("m", 0, DeltaKind::Text, "first");
+        let _ = coalescer.push("m", 0, DeltaKind::ToolOutput, "second");
+
+        let flushed = coalescer.flush_block("m", 0).unwrap();
+        assert_eq!(flushed.kind, DeltaKind::ToolOutput);
+        assert_eq!(flushed.offset, 5);
+        assert_eq!(flushed.text, "second");
     }
 
     #[test]
