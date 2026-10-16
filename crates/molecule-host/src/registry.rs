@@ -16,16 +16,32 @@ pub struct Registry {
     _ticker: Arc<EpochTicker>,
 }
 
+/// Rejects engines without epoch interruption: every store the host builds sets an epoch
+/// deadline, which is a no-op without it, so a guest loop would never be interrupted.
+fn require_epoch_interruption(engine: &Engine) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        engine.get_epoch_interruption(),
+        "registry engine must enable epoch_interruption"
+    );
+    Ok(())
+}
+
 impl Registry {
     /// Create a new empty Registry for an engine.
-    pub fn new(engine: Engine) -> Self {
+    ///
+    /// The engine must have `epoch_interruption` enabled; other engines are rejected.
+    ///
+    /// Breaking change: earlier releases returned `Self` infallibly, so callers must now
+    /// handle the `Result`.
+    pub fn new(engine: Engine) -> anyhow::Result<Self> {
+        require_epoch_interruption(&engine)?;
         let ticker = Arc::new(EpochTicker::spawn(engine.clone()));
-        Self {
+        Ok(Self {
             engine,
             components: HashMap::new(),
             names: Vec::new(),
             _ticker: ticker,
-        }
+        })
     }
 
     /// Precompiles every `<name>.wasm` in `dir` and caches it as `<name>.cwasm`.
@@ -42,7 +58,10 @@ impl Registry {
     }
 
     /// Load registry using an existing engine.
+    ///
+    /// The engine must have `epoch_interruption` enabled; other engines are rejected.
     pub fn load_with_engine(dir: &Path, engine: Engine) -> anyhow::Result<Self> {
+        require_epoch_interruption(&engine)?;
         let mut components = HashMap::new();
         let mut names = Vec::new();
 
@@ -140,5 +159,52 @@ impl Registry {
 
     pub fn names(&self) -> Vec<String> {
         self.names.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine_without_epochs() -> Engine {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        Engine::new(&config).expect("engine")
+    }
+
+    #[test]
+    fn test_constructors_accept_engine_with_epoch_interruption() {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.epoch_interruption(true);
+        let engine = Engine::new(&config).expect("engine");
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        Registry::new(engine.clone()).expect("new accepts epoch engine");
+        Registry::load_with_engine(dir.path(), engine)
+            .expect("load_with_engine accepts epoch engine");
+    }
+
+    #[test]
+    fn test_new_rejects_engine_without_epoch_interruption() {
+        let err = Registry::new(engine_without_epochs())
+            .err()
+            .expect("engine without epoch interruption must be rejected");
+        assert!(
+            format!("{err:#}").contains("epoch_interruption"),
+            "got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_load_with_engine_rejects_engine_without_epoch_interruption() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = Registry::load_with_engine(dir.path(), engine_without_epochs())
+            .err()
+            .expect("engine without epoch interruption must be rejected");
+        assert!(
+            format!("{err:#}").contains("epoch_interruption"),
+            "got: {err:#}"
+        );
     }
 }

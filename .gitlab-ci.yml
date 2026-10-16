@@ -13,6 +13,11 @@ test:
     - cargo test --workspace
 
 components:
+  # The pinned componentize-py v0.25.1 binary requires GLIBC_2.39; bookworm ships 2.36.
+  image: rust:1.99.0-trixie@sha256:81015672d6939b0265f09adf96d5de125482bb1330106076956b0518e74edc90
+  variables:
+    # Cargo's default of 3 retries was exhausted by transient index.crates.io failures.
+    CARGO_NET_RETRY: "10"
   script:
     - bash tools/fetch-tool.sh wasi-sdk
     - bash tools/fetch-tool.sh cmake
