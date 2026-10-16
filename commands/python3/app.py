@@ -74,4 +74,6 @@ class Run(exports.Run):
         sys.stdout.flush()
         sys.stderr.flush()
         if code:
+            # An exception escaping run() reaches the host as exit code 1, so the
+            # real code must go through wasi:cli/exit.
             wasi_exit.exit_with_code(code & 0xFF)
