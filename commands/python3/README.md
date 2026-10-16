@@ -11,8 +11,8 @@ bash commands/python3/build.sh
 ```
 
 `build.sh` reads `pins.env`, downloads componentize-py, wasm-tools and wac into
-`commands/python3/.tools/`, and verifies each archive's SHA-256 before use. It
-then:
+`commands/python3/.tools/`, and verifies each archive's SHA-256 on every run before
+re-extracting it, so a cached tool is never run without a digest check. It then:
 
 1. assembles `target/wit/` from `wit/world.wit`, the repository's `wit/agent.wit`
    and `wit/worlds.wit` (as the `molecule:agent` dependency), and the
