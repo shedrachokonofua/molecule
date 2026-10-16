@@ -5,11 +5,12 @@
 //! not execute them, and nothing here calls one.
 
 use git2::{
-    BranchType, Commit, DiffFormat, DiffOptions, ErrorCode, IndexAddOption, Oid, Repository,
-    RepositoryInitOptions, Signature, Sort, Status, StatusOptions, Time,
+    BranchType, Commit, Delta, DiffFormat, DiffOptions, ErrorCode, IndexAddOption, Oid,
+    Repository, RepositoryInitOptions, Signature, Sort, Status, StatusOptions, Time,
 };
 use std::env;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
@@ -262,9 +263,12 @@ fn cmd_log(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         let commit = repo.find_commit(oid?)?;
         if oneline {
             write_oneline(&commit, out)?;
-        } else {
-            write_full(&commit, out)?;
+            continue;
         }
+        if i > 0 {
+            writeln!(out)?;
+        }
+        write_full(&commit, out)?;
     }
     Ok(())
 }
@@ -296,7 +300,6 @@ fn write_full(commit: &Commit, out: &mut Vec<u8>) -> Result<()> {
     for line in commit.message().unwrap_or("").lines() {
         writeln!(out, "    {line}")?;
     }
-    writeln!(out)?;
     Ok(())
 }
 
@@ -382,6 +385,13 @@ fn cmd_commit(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     };
     let parent_refs: Vec<&Commit> = parents.iter().collect();
 
+    let parent_tree = match parents.first() {
+        Some(parent) => Some(parent.tree()?),
+        None => None,
+    };
+    let stats = repo
+        .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+
     let message = git2::message_prettify(&message, None)?;
     let oid: Oid = repo.commit(
         Some("HEAD"),
@@ -404,7 +414,48 @@ fn cmd_commit(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         "[{branch}{root} {}] {summary}",
         &oid.to_string()[..7]
     )?;
+    writeln!(out, " Author: {}", format_ident(&author))?;
+    write_commit_stat(&stats, out)?;
     Ok(())
+}
+
+/// Writes native git's post-commit diffstat: the totals line, then one mode line for each
+/// added or deleted file, in path order.
+fn write_commit_stat(diff: &git2::Diff, out: &mut Vec<u8>) -> Result<()> {
+    let stats = diff.stats()?;
+    write!(out, " {} changed", plural(stats.files_changed(), "file"))?;
+    if stats.insertions() > 0 {
+        write!(out, ", {}(+)", plural(stats.insertions(), "insertion"))?;
+    }
+    if stats.deletions() > 0 {
+        write!(out, ", {}(-)", plural(stats.deletions(), "deletion"))?;
+    }
+    writeln!(out)?;
+
+    let mut modes = Vec::new();
+    for delta in diff.deltas() {
+        let kind = match delta.status() {
+            Delta::Added => "create",
+            Delta::Deleted => "delete",
+            _ => continue,
+        };
+        let file = if kind == "create" { delta.new_file() } else { delta.old_file() };
+        let path = file.path().unwrap_or(Path::new("")).display().to_string();
+        modes.push(format!(" {kind} mode {:06o} {path}\n", u32::from(file.mode())));
+    }
+    modes.sort();
+    for line in modes {
+        out.extend_from_slice(line.as_bytes());
+    }
+    Ok(())
+}
+
+fn plural(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
 }
 
 /// Reads `<prefix>_NAME`, `<prefix>_EMAIL` and `<prefix>_DATE` from the environment.
@@ -542,9 +593,9 @@ fn cmd_checkout(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     if create {
         let head = repo.head()?.peel_to_commit()?;
         repo.branch(name, &head, false)?;
-        writeln!(out, "Switched to a new branch '{name}'")?;
+        eprintln!("Switched to a new branch '{name}'");
     } else {
-        writeln!(out, "Switched to branch '{name}'")?;
+        eprintln!("Switched to branch '{name}'");
     }
     let refname = format!("refs/heads/{name}");
     repo.set_head(&refname)?;
@@ -560,6 +611,7 @@ fn cmd_show(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     let object = repo.revparse_single(rev)?;
     let commit = object.peel_to_commit()?;
     write_full(&commit, out)?;
+    writeln!(out)?;
 
     let tree = commit.tree()?;
     let parent_tree = match commit.parent_count() {
