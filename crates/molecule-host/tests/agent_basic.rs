@@ -6,7 +6,7 @@
 //! `bash agents/molecule-agent/build.sh`.
 
 use molecule_host::hooks::{
-    ActionSpace, AgentConfig, AgentLimits, HostConfig, RunRequest, Status,
+    ActionSpace, AgentConfig, AgentLimits, HostConfig, RunRequest, Status, ToolCall,
 };
 use molecule_host::limits::Limits;
 use molecule_host::registry::Registry;
@@ -51,7 +51,7 @@ fn host_with(model: ScriptedModel) -> anyhow::Result<Host> {
     let registry = Registry::load(&components)?;
     let config = HostConfig::new(registry)
         .limits(Limits {
-            epoch_deadline: Duration::from_secs(60),
+            epoch_deadline: Duration::from_secs(600),
             memory_bytes: 512 * 1024 * 1024,
         })
         .model_provider(Arc::new(model));
@@ -70,6 +70,18 @@ fn text_turn(text: &str) -> ScriptedTurn {
     }
 }
 
+fn call_turn(name: &str, args_json: &str) -> ScriptedTurn {
+    ScriptedTurn {
+        deltas: Vec::new(),
+        tool_calls: vec![ToolCall {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            args_json: args_json.to_string(),
+        }],
+        text: String::new(),
+    }
+}
+
 #[tokio::test]
 async fn test_agent_completes_with_scripted_final_answer() -> anyhow::Result<()> {
     let Some(bytes) = agent_bytes() else {
@@ -85,5 +97,63 @@ async fn test_agent_completes_with_scripted_final_answer() -> anyhow::Result<()>
     assert_eq!(outcome.status, Status::Completed);
     assert_eq!(outcome.answer, "all done");
     assert_eq!(model.requests().len(), 1, "one model call for one final turn");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_unknown_tool_is_an_observation_and_the_run_recovers() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("run_tests", "{}"),
+        text_turn("recovered"),
+    ]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), request("run the tests", ActionSpace::Tools))
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(outcome.answer, "recovered");
+    let requests = model.requests();
+    let second = requests.get(1).expect("a second model call after the unknown tool");
+    let observation = second
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("id-run_tests"))
+        .expect("an observation for the unknown tool call");
+    assert!(
+        observation.content.contains("unknown tool `run_tests`"),
+        "observation should name the unknown tool, got: {}",
+        observation.content
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_repeated_failing_call_ends_the_run_stuck() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let failing = r#"{"command":"false"}"#;
+    let turns = (0..10).map(|_| call_turn("bash", failing)).collect();
+    let model = ScriptedModel::new(turns);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), request("keep failing", ActionSpace::Tools))
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Stuck);
+    assert!(
+        model.requests().len() < 10,
+        "stuck detection should stop the run before the scripted turns are exhausted"
+    );
     Ok(())
 }

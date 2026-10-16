@@ -111,8 +111,9 @@ impl BashSession {
 
     /// Run `script` (bash semantics) and capture its stdout and stderr.
     pub async fn run(&mut self, script: &str) -> Result<ScriptOutput, String> {
-        let stdout = CaptureFile::new();
-        let stderr = CaptureFile::new();
+        let dir = self.shell.working_dir().to_path_buf();
+        let stdout = CaptureFile::new(&dir);
+        let stderr = CaptureFile::new(&dir);
         let mut params = ExecutionParameters::default();
         params.set_fd(brush_core::openfiles::OpenFiles::STDIN_FD, empty_stdin()?);
         params.set_fd(brush_core::openfiles::OpenFiles::STDOUT_FD, stdout.open()?.into());
@@ -219,12 +220,11 @@ struct CaptureFile {
 }
 
 impl CaptureFile {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "molecule-capture-{}-{}",
-            std::process::id(),
-            next_capture_id()
-        ));
+    /// Lives under `dir` (the shell's working dir). `std::env::temp_dir()` and
+    /// `std::process::id()` both panic on wasm32-wasip2, so names come from
+    /// the guest-local counter only.
+    fn new(dir: &Path) -> Self {
+        let path = dir.join(format!(".molecule-capture-{}", next_capture_id()));
         Self { path }
     }
 
