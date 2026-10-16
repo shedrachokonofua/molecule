@@ -116,6 +116,15 @@ fn identity(author_date: &str, committer_date: &str) -> Vec<(String, String)> {
 }
 
 fn run_native(dir: &Path, home: &Path, args: &[&str], dates: (&str, &str)) -> CommandOutput {
+    run_native_with_env(dir, home, args, &identity(dates.0, dates.1))
+}
+
+fn run_native_with_env(
+    dir: &Path,
+    home: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+) -> CommandOutput {
     let out = StdCommand::new("git")
         .current_dir(dir)
         .args(["-c", "init.defaultBranch=master"])
@@ -125,7 +134,7 @@ fn run_native(dir: &Path, home: &Path, args: &[&str], dates: (&str, &str)) -> Co
         .env("HOME", home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .envs(identity(dates.0, dates.1))
+        .envs(env.iter().cloned())
         .output()
         .expect("run native git");
     CommandOutput {
@@ -308,5 +317,129 @@ async fn git_component_init_honours_directory_and_reinit_like_native() -> anyhow
     }
     assert!(comp_ws.root().join("proj/.git").is_dir());
     assert!(comp_ws.root().join("quiet/.git").is_dir());
+    Ok(())
+}
+
+/// Each state native git reports differently from a naive port: an unborn branch, a
+/// staged rename, identical author and committer, and the log count spellings. Every
+/// step compares stdout, stderr and the exit code.
+const EDGE_SCRIPT: &[Step] = &[
+    git(&["init"]),
+    Step::Edit {
+        path: "a.txt",
+        contents: "one\n",
+    },
+    git(&["status"]),
+    git(&["commit", "-m", "x"]),
+    git(&["add", "a.txt"]),
+    git(&["commit", "-m", "first"]),
+    Step::Edit {
+        path: "old.txt",
+        contents: "two\n",
+    },
+    git(&["add", "old.txt"]),
+    git(&["commit", "-m", "second"]),
+    Step::Remove { path: "old.txt" },
+    Step::Edit {
+        path: "new.txt",
+        contents: "two\n",
+    },
+    git(&["add", "old.txt", "new.txt"]),
+    git(&["diff", "--cached"]),
+    git(&["status", "--porcelain"]),
+    git(&["commit", "-m", "renamed"]),
+    Step::Edit {
+        path: "empty.txt",
+        contents: "",
+    },
+    git(&["add", "empty.txt"]),
+    git(&["commit", "-m", "same-ident"]),
+    git(&["log", "-2n", "--oneline"]),
+    git(&["log", "--max-count", "2", "--oneline"]),
+    git(&["log", "-n", "-1", "--oneline"]),
+];
+
+/// The committer ident matches the author for this commit, so native omits the `Author:`
+/// line from the commit output; every other commit uses the distinct test identities.
+fn same_ident_identity(date: &str) -> Vec<(String, String)> {
+    let mut env = identity(date, date);
+    for (k, v) in &mut env {
+        match k.as_str() {
+            "GIT_COMMITTER_NAME" => *v = "Molecule Test".into(),
+            "GIT_COMMITTER_EMAIL" => *v = "test@molecule.invalid".into(),
+            _ => {}
+        }
+    }
+    env
+}
+
+#[tokio::test]
+async fn git_component_edge_states_match_native_git() -> anyhow::Result<()> {
+    if StdCommand::new("git").arg("--version").output().is_err() {
+        eprintln!("skipping: native git is not installed");
+        return Ok(());
+    }
+    if require_component("git").is_none() {
+        eprintln!("skipping: git component is not built");
+        return Ok(());
+    }
+    let registry = Registry::load(&components_dir().expect("components dir"))?;
+    let (_comp_root, comp_ws) = temp_workspace();
+    let (_native_root, native_ws) = temp_workspace();
+    let native_dir = native_ws.root().to_path_buf();
+    let native_home = tempfile::tempdir()?;
+    let mut commits = 0;
+
+    for step in EDGE_SCRIPT {
+        match step {
+            Step::Edit { path, contents } => {
+                for file in [comp_ws.root().join(path), native_dir.join(path)] {
+                    if let Some(parent) = file.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(file, contents)?;
+                }
+            }
+            Step::Remove { path } => {
+                std::fs::remove_file(comp_ws.root().join(path))?;
+                std::fs::remove_file(native_dir.join(path))?;
+            }
+            Step::Git { args, .. } => {
+                let same = args.first() == Some(&"commit") && args.get(2) == Some(&"same-ident");
+                if args.first() == Some(&"commit") {
+                    commits += 1;
+                }
+                let date = format!("2024-01-0{commits} 03:00:00 +0000");
+                let env = if same {
+                    same_ident_identity(&date)
+                } else {
+                    identity(&date, &date)
+                };
+                let spec = CommandSpec {
+                    name: "git".into(),
+                    args: args.iter().map(|s| s.to_string()).collect(),
+                    env: env.clone(),
+                    cwd: "/work".into(),
+                    stdin: vec![],
+                };
+                let comp = run_command(&registry, &comp_ws, &spec)
+                    .await
+                    .expect("run git component");
+                let native = run_native_with_env(&native_dir, native_home.path(), args, &env);
+                let repo = native_dir.display().to_string();
+                assert_eq!(
+                    normalise(&comp.stdout, "/work"),
+                    normalise(&native.stdout, &repo),
+                    "stdout diverged for {args:?}"
+                );
+                assert_eq!(
+                    normalise(&comp.stderr, "/work"),
+                    normalise(&native.stderr, &repo),
+                    "stderr diverged for {args:?}"
+                );
+                assert_eq!(comp.code, native.code, "exit code diverged for {args:?}");
+            }
+        }
+    }
     Ok(())
 }
