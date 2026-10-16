@@ -321,3 +321,49 @@ async fn test_concurrent_runs_do_not_see_each_others_files() -> anyhow::Result<(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_repo_fix_edits_the_source_and_the_test_passes() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("src.sh"), "greet() {\n  echo hello\n}\n")?;
+    std::fs::write(
+        dir.path().join("test.sh"),
+        "source ./src.sh\n[ \"$(greet)\" = \"hello world\" ] && echo PASS || echo FAIL\n",
+    )?;
+    let model = ScriptedModel::new(vec![
+        call_turn("read_file", r#"{"path":"test.sh"}"#),
+        call_turn("read_file", r#"{"path":"src.sh"}"#),
+        call_turn(
+            "edit_file",
+            r#"{"path":"src.sh","old":"echo hello","new":"echo hello world"}"#,
+        ),
+        call_turn("bash", r#"{"command":"source ./test.sh"}"#),
+        text_turn("fixed"),
+    ]);
+    let host = host_with(model.clone())?;
+
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), request("fix the greeting", ActionSpace::Tools))
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(outcome.answer, "fixed");
+    let src = std::fs::read_to_string(dir.path().join("src.sh"))?;
+    assert!(src.contains("echo hello world"), "src.sh was not edited: {src}");
+    let requests = model.requests();
+    let test_run = requests[4]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("id-bash"))
+        .expect("an observation for the test run");
+    assert!(
+        test_run.content.contains("PASS"),
+        "the test must pass after the edit, got: {}",
+        test_run.content
+    );
+    Ok(())
+}
