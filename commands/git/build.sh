@@ -96,9 +96,13 @@ export PKG_CONFIG_PATH="$LG2_PREFIX/lib/pkgconfig"
 export PKG_CONFIG_ALLOW_CROSS=1
 export CC_wasm32_wasip2="$WASI_SDK/bin/clang"
 export AR_wasm32_wasip2="$WASI_SDK/bin/llvm-ar"
-# Rust's self-contained wasip2 crt references __wasi_init_tp, which wasi-sdk 27's
-# libc does not define; linking with wasi-sdk's own crt and libc avoids it.
-export RUSTFLAGS="-L $WASI_SDK/share/wasi-sysroot/lib/wasm32-wasip2 -C link-self-contained=no -C linker=$WASI_SDK/bin/clang -C link-arg=--target=wasm32-wasip2 -C link-arg=-lwasi-emulated-mman -C link-arg=-lwasi-emulated-getpid -C link-arg=-lwasi-emulated-signal -C link-arg=-lwasi-emulated-process-clocks -C link-arg=-Wl,-z,stack-size=8388608 -C link-arg=-Wl,--export=cabi_realloc"
+# The final link uses rustc's default wasm32-wasip2 linker: wasi-sdk's clang links
+# wasi:sockets imports into every stdio user, which the molecule host does not link.
+# wasi-sdk only supplies the emulated libc archives that libgit2 needs.
+EMULIB="$TARGET/emulib"
+mkdir -p "$EMULIB"
+cp "$WASI_SDK/share/wasi-sysroot/lib/wasm32-wasip2"/libwasi-emulated-*.a "$EMULIB/"
+export RUSTFLAGS="-L $EMULIB -C link-arg=-lwasi-emulated-mman -C link-arg=-lwasi-emulated-getpid -C link-arg=-lwasi-emulated-signal -C link-arg=-lwasi-emulated-process-clocks -C link-arg=-z -C link-arg=stack-size=8388608"
 
 cargo build --manifest-path "$HERE/Cargo.toml" --release --target wasm32-wasip2
 
