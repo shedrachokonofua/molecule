@@ -83,6 +83,64 @@ impl Drop for ActiveHostGuard {
     }
 }
 
+#[cfg(target_family = "wasm")]
+struct NotFoundChild {
+    stderr: Vec<u8>,
+    offset: usize,
+}
+
+#[cfg(target_family = "wasm")]
+impl brush_core::sys::process::ExternalChild for NotFoundChild {
+    fn write_stdin(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        Ok(data.len())
+    }
+
+    fn close_stdin(&mut self) {}
+
+    fn read_stdout(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+
+    fn read_stderr(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rest = &self.stderr[self.offset..];
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.offset += n;
+        Ok(n)
+    }
+
+    fn wait(&mut self) -> std::io::Result<i32> {
+        Ok(127)
+    }
+}
+
+#[cfg(target_family = "wasm")]
+fn not_found_spawn(
+    name: &str,
+    _args: &[String],
+    _env: Vec<(String, String)>,
+    _cwd: &str,
+) -> brush_core::sys::process::SpawnResult {
+    if name.contains(['/', '\\']) {
+        return Err(brush_core::sys::process::SpawnError::NotFound(name.into()));
+    }
+    Ok(Box::new(NotFoundChild {
+        stderr: format!("{name}: command not found\n").into_bytes(),
+        offset: 0,
+    }))
+}
+
+#[cfg(target_family = "wasm")]
+fn install_not_found_spawn_handler() {
+    thread_local! {
+        static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if INSTALLED.with(|installed| installed.replace(true)) {
+        return;
+    }
+    brush_core::sys::process::set_spawn_handler(Box::new(not_found_spawn));
+}
+
 /// A brush shell whose working dir and exported env persist across `run` calls.
 pub struct BashSession {
     shell: Shell<ShellExt>,
@@ -106,6 +164,11 @@ impl BashSession {
             .build()
             .await
             .map_err(|e| format!("failed to build shell: {e}"))?;
+        // The wasm stub of brush's executable check accepts any bare name, so an
+        // unregistered name would fail with 126 instead of 127. Brush consults the
+        // spawn handler before its PATH search, so it answers those names first.
+        #[cfg(target_family = "wasm")]
+        install_not_found_spawn_handler();
         Ok(Self { shell, host })
     }
 
