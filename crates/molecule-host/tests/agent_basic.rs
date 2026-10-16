@@ -6,13 +6,14 @@
 //! `bash agents/molecule-agent/build.sh`.
 
 use molecule_host::hooks::{
-    ActionSpace, AgentConfig, AgentLimits, HostConfig, RunRequest, Status, ToolCall,
+    ActionSpace, AgentConfig, AgentLimits, HostConfig, ModelDelta, RunRequest, Status, ToolCall,
 };
 use molecule_host::limits::Limits;
 use molecule_host::registry::Registry;
 use molecule_host::run::Host;
 use molecule_host::testing::{ScriptedModel, ScriptedTurn, require_component};
 use molecule_host::workspace::{Workspace, WorkspaceMode};
+use molecule_host::bindings::molecule::agent::types::Event;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -245,6 +246,78 @@ async fn test_unknown_command_exits_127_as_an_observation() -> anyhow::Result<()
         observation.content.contains("definitely_not_a_command_xyz: command not found"),
         "got: {}",
         observation.content
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_deltas_stream_and_are_delivered_before_the_run_finishes() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let streamed = ScriptedTurn {
+        deltas: vec![ModelDelta {
+            block: 0,
+            kind: molecule_host::bindings::molecule::model::chat::DeltaKind::Text,
+            text: "streamed".into(),
+        }],
+        tool_calls: Vec::new(),
+        text: "streamed".into(),
+    };
+    let model = ScriptedModel::new(vec![streamed]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+
+    let handle = host.run_agent(&bytes, workspace_in(dir.path()), request("stream", ActionSpace::Tools));
+    let mut events = handle.events();
+    let outcome = handle.join().await?;
+    assert_eq!(outcome.status, Status::Completed);
+
+    let mut seen = Vec::new();
+    while let Some(event) = events.next().await {
+        seen.push(event);
+    }
+    assert!(
+        seen.iter().any(|e| matches!(e, Event::Delta(d) if d.text == "streamed")),
+        "the streamed delta must be delivered"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_concurrent_runs_do_not_see_each_others_files() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model_a = ScriptedModel::new(vec![
+        call_turn("bash", r#"{"command":"echo run-a > mine.txt && cat mine.txt"}"#),
+        text_turn("a done"),
+    ]);
+    let model_b = ScriptedModel::new(vec![
+        call_turn("bash", r#"{"command":"cat mine.txt || echo absent"}"#),
+        text_turn("b done"),
+    ]);
+    let host_a = host_with(model_a.clone())?;
+    let host_b = host_with(model_b.clone())?;
+    let dir_a = tempfile::tempdir()?;
+    let dir_b = tempfile::tempdir()?;
+
+    let handle_a = host_a.run_agent(&bytes, workspace_in(dir_a.path()), request("a", ActionSpace::Tools));
+    let handle_b = host_b.run_agent(&bytes, workspace_in(dir_b.path()), request("b", ActionSpace::Tools));
+    let (out_a, out_b) = tokio::join!(handle_a.join(), handle_b.join());
+
+    assert_eq!(out_a?.status, Status::Completed);
+    assert_eq!(out_b?.status, Status::Completed);
+    let observation = model_b.requests()[1]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("id-bash"))
+        .expect("run b observed its bash call")
+        .content
+        .clone();
+    assert!(
+        observation.contains("absent") && !observation.contains("run-a"),
+        "run b must not see run a's file, got: {observation}"
     );
     Ok(())
 }
