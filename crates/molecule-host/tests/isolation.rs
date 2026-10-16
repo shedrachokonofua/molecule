@@ -103,24 +103,24 @@ async fn concurrent_runs_cannot_see_each_others_files() -> anyhow::Result<()> {
     let b_dir = ws_b.root().to_path_buf();
 
     let a_lists_b = tokio::spawn({
-        let (registry, ws) = (registry.clone(), ws_a.clone());
+        let ws = ws_a.clone();
         let target = path_str(&b_dir).to_owned();
-        async move { run(&registry, &ws, "ls", &[&target]).await }
+        async move { run(registry, &ws, "ls", &[&target]).await }
     });
     let b_lists_a = tokio::spawn({
-        let (registry, ws) = (registry.clone(), ws_b.clone());
+        let ws = ws_b.clone();
         let target = path_str(&a_dir).to_owned();
-        async move { run(&registry, &ws, "ls", &[&target]).await }
+        async move { run(registry, &ws, "ls", &[&target]).await }
     });
     let a_reads_b = tokio::spawn({
-        let (registry, ws) = (registry.clone(), ws_a.clone());
+        let ws = ws_a.clone();
         let target = path_str(&b_secret).to_owned();
-        async move { run(&registry, &ws, "cat", &[&target]).await }
+        async move { run(registry, &ws, "cat", &[&target]).await }
     });
     let b_reads_a = tokio::spawn({
-        let (registry, ws) = (registry.clone(), ws_b.clone());
+        let ws = ws_b.clone();
         let target = path_str(&a_secret).to_owned();
-        async move { run(&registry, &ws, "cat", &[&target]).await }
+        async move { run(registry, &ws, "cat", &[&target]).await }
     });
     let a_list = run(registry, &ws_a, "ls", &["/work"]).await?;
     let b_list = run(registry, &ws_b, "ls", &["/work"]).await?;
