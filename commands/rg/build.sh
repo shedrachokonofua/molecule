@@ -14,3 +14,4 @@ cargo install ripgrep \
 
 mkdir -p "$REPO_ROOT/target/components"
 cp "$INSTALL_ROOT/bin/rg.wasm" "$REPO_ROOT/target/components/rg.wasm"
+rm -f "$REPO_ROOT/target/components/rg.cwasm"
