@@ -51,7 +51,14 @@ mod component {
                 system: req.config.system_prompt.clone(),
                 tools: tool_specs(req.config.action_space),
             };
-            let mut tools = WitTools;
+            let mut tools = WitTools {
+                builtins: if matches!(req.config.action_space, ActionSpace::Bash) {
+                    ::molecule::tools::Builtins::bash_only(workspace(), std::sync::Arc::new(WitHost))
+                } else {
+                    ::molecule::tools::Builtins::new(workspace(), std::sync::Arc::new(WitHost))
+                },
+                embedder: tool_call::list().into_iter().map(|t| t.name).collect(),
+            };
             let mut policy = WitPolicy;
             let mut sink = WitSink;
             let mut clock = MonotonicClock::default();
@@ -228,11 +235,61 @@ mod component {
         }
     }
 
-    struct WitTools;
+    /// Forwards `molecule:process` to the SDK's shell: `commands()` names become
+    /// forwarding builtins, and `spawn` runs a command with its output drained.
+    struct WitHost;
+
+    impl ::molecule::bash::CommandHost for WitHost {
+        fn commands(&self) -> Vec<String> {
+            self::molecule::process::spawn::commands()
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            name: &'a str,
+            args: Vec<String>,
+            env: Vec<(String, String)>,
+            cwd: String,
+            stdin: Vec<u8>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<::molecule::bash::SpawnOutput, String>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let child = self::molecule::process::spawn::spawn(&self::molecule::process::spawn::SpawnRequest {
+                    name: name.to_string(),
+                    args,
+                    env,
+                    cwd,
+                    stdin,
+                })?;
+                let mut out = ::molecule::bash::SpawnOutput::default();
+                while let Some(chunk) = child.read() {
+                    match chunk {
+                        self::molecule::process::spawn::OutputChunk::Stdout(bytes) => out.stdout.extend(bytes),
+                        self::molecule::process::spawn::OutputChunk::Stderr(bytes) => out.stderr.extend(bytes),
+                    }
+                }
+                out.exit_code = child.wait();
+                Ok(out)
+            })
+        }
+    }
+
+    /// Built-in tools run in the SDK; every other name is an embedder tool and
+    /// goes to `molecule:tools/call`.
+    struct WitTools {
+        builtins: ::molecule::tools::Builtins,
+        embedder: Vec<String>,
+    }
 
     impl ToolHost for WitTools {
         fn specs(&self) -> Vec<String> {
-            tool_specs(ActionSpace::Tools).into_iter().map(|t| t.name).collect()
+            let mut names: Vec<String> = ::molecule::tools::builtin_names(self.bash_only())
+                .iter()
+                .map(|n| n.to_string())
+                .collect();
+            names.extend(self.embedder.iter().cloned());
+            names
         }
 
         fn is_read_only(&self, name: &str) -> bool {
@@ -240,8 +297,23 @@ mod component {
         }
 
         fn invoke(&mut self, call: &ToolCall) -> Result<String, String> {
-            tool_call::invoke(&call.name, &call.args_json)
+            if self.builtins.handles(&call.name) {
+                self.builtins.invoke(&call.name, &call.args_json)
+            } else {
+                tool_call::invoke(&call.name, &call.args_json)
+            }
         }
+    }
+
+    impl WitTools {
+        fn bash_only(&self) -> bool {
+            self.builtins.is_bash_only()
+        }
+    }
+
+    /// The run's workspace, preopened by the host as `/work`.
+    fn workspace() -> ::molecule::tools::Workspace {
+        ::molecule::tools::Workspace::new("/work")
     }
 
     struct WitPolicy;

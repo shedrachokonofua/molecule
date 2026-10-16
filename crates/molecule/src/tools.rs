@@ -411,3 +411,198 @@ mod tests {
         assert!(err.contains("matches 2 places"));
     }
 }
+
+/// Executes the built-in tools: the file tools against one `Workspace` and
+/// `bash` against one shell session that keeps its cwd and env across calls.
+pub struct Builtins {
+    files: Workspace,
+    host: std::sync::Arc<dyn crate::bash::CommandHost>,
+    shell: Option<crate::bash::BashSession>,
+    runtime: tokio::runtime::Runtime,
+    bash_only: bool,
+}
+
+impl Builtins {
+    /// Dispatcher for the `tools` action space.
+    pub fn new(files: Workspace, host: std::sync::Arc<dyn crate::bash::CommandHost>) -> Self {
+        Self::with_space(files, host, false)
+    }
+
+    /// Dispatcher for the `bash` action space: only `bash` is exposed, and
+    /// file operations are done by the shell.
+    pub fn bash_only(files: Workspace, host: std::sync::Arc<dyn crate::bash::CommandHost>) -> Self {
+        Self::with_space(files, host, true)
+    }
+
+    fn with_space(
+        files: Workspace,
+        host: std::sync::Arc<dyn crate::bash::CommandHost>,
+        bash_only: bool,
+    ) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        Self { files, host, shell: None, runtime, bash_only }
+    }
+
+    pub fn is_bash_only(&self) -> bool {
+        self.bash_only
+    }
+
+    /// Whether `name` is a built-in tool exposed in this action space.
+    pub fn handles(&self, name: &str) -> bool {
+        builtin_names(self.bash_only).contains(&name)
+    }
+
+    /// Runs built-in `name` with JSON `args_json`. The `Ok` text is the
+    /// observation; `Err` is an error observation the caller reports to the model.
+    pub fn invoke(&mut self, name: &str, args_json: &str) -> Result<String, String> {
+        if !self.handles(name) {
+            return Err(format!("{name}: not a built-in tool in this action space"));
+        }
+        let args: serde_json::Value = serde_json::from_str(args_json)
+            .map_err(|e| format!("{name}: arguments are not valid JSON: {e}"))?;
+        let arg = |key: &str| -> Result<String, String> {
+            args.get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("{name}: missing string argument `{key}`"))
+        };
+        match name {
+            BASH => self.run_bash(&arg("command")?),
+            READ_FILE => self.files.read_file(&arg("path")?),
+            WRITE_FILE => self.files.write_file(&arg("path")?, &arg("content")?),
+            EDIT_FILE => self.files.edit_file(&arg("path")?, &arg("old")?, &arg("new")?),
+            GLOB => self.files.glob(&arg("pattern")?),
+            GREP => {
+                let path = args.get("path").and_then(serde_json::Value::as_str);
+                self.files.grep(&arg("pattern")?, path)
+            }
+            other => Err(format!("{other}: not a built-in tool")),
+        }
+    }
+
+    fn run_bash(&mut self, command: &str) -> Result<String, String> {
+        if self.shell.is_none() {
+            let root = self.files.root().to_path_buf();
+            let host = self.host.clone();
+            let session = self
+                .runtime
+                .block_on(crate::bash::BashSession::new(host, &root))?;
+            self.shell = Some(session);
+        }
+        let shell = self.shell.as_mut().expect("shell initialized above");
+        let out = self.runtime.block_on(shell.run(command))?;
+        let text = format!("{}{}", out.stdout, out.stderr);
+        if out.exit_code == 0 {
+            Ok(text)
+        } else {
+            Err(format!("exit code {}\n{text}", out.exit_code))
+        }
+    }
+}
+
+#[cfg(test)]
+mod builtin_dispatch_tests {
+    use super::*;
+    use crate::bash::{CommandHost, SpawnOutput};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    struct NoCommands;
+
+    impl CommandHost for NoCommands {
+        fn commands(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            _name: &'a str,
+            _args: Vec<String>,
+            _env: Vec<(String, String)>,
+            _cwd: String,
+            _stdin: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<SpawnOutput, String>> + Send + 'a>> {
+            Box::pin(async { Ok(SpawnOutput::default()) })
+        }
+    }
+
+    fn builtins_in(dir: &std::path::Path) -> Builtins {
+        Builtins::new(Workspace::new(dir), Arc::new(NoCommands))
+    }
+
+    #[test]
+    fn test_bash_runs_a_script_in_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hi\n").unwrap();
+        let mut b = builtins_in(dir.path());
+        let out = b.invoke(BASH, r#"{"command":"cat note.txt"}"#).unwrap();
+        assert_eq!(out, "hi\n");
+    }
+
+    #[test]
+    fn test_bash_nonzero_exit_is_an_error_observation_with_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = builtins_in(dir.path());
+        let err = b.invoke(BASH, r#"{"command":"exit 4"}"#).unwrap_err();
+        assert!(err.contains("exit code 4"), "got: {err}");
+    }
+
+    #[test]
+    fn test_read_file_routes_to_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "content").unwrap();
+        let mut b = builtins_in(dir.path());
+        assert_eq!(b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).unwrap(), "content");
+    }
+
+    #[test]
+    fn test_edit_file_after_read_routes_through_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "old").unwrap();
+        let mut b = builtins_in(dir.path());
+        b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).unwrap();
+        b.invoke(EDIT_FILE, r#"{"path":"a.txt","old":"old","new":"new"}"#).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "new");
+    }
+
+    #[test]
+    fn test_unknown_name_is_not_a_builtin() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = builtins_in(dir.path());
+        assert!(!b.handles("run_tests"));
+        assert!(b.handles(BASH));
+        assert!(b.handles(GREP));
+    }
+
+    #[test]
+    fn test_bash_only_space_refuses_native_file_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "content").unwrap();
+        let mut b = Builtins::bash_only(Workspace::new(dir.path()), std::sync::Arc::new(NoCommands));
+        assert!(b.handles(BASH));
+        assert!(!b.handles(READ_FILE));
+        assert!(!b.handles(GREP));
+        assert!(b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).is_err());
+    }
+
+    #[test]
+    fn test_bash_only_space_translates_read_file_to_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "content\n").unwrap();
+        let mut b = Builtins::bash_only(Workspace::new(dir.path()), std::sync::Arc::new(NoCommands));
+        let out = b.invoke(BASH, r#"{"command":"cat a.txt"}"#).unwrap();
+        assert_eq!(out, "content\n");
+    }
+
+    #[test]
+    fn test_malformed_arguments_are_an_error_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = builtins_in(dir.path());
+        let err = b.invoke(READ_FILE, "not json").unwrap_err();
+        assert!(err.contains("read_file"), "got: {err}");
+    }
+}
