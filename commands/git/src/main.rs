@@ -15,6 +15,9 @@ use std::process::ExitCode;
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
 fn main() -> ExitCode {
+    if let Some(cwd) = wasi::cli::environment::initial_cwd() {
+        let _ = env::set_current_dir(cwd);
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     let mut out = Vec::new();
     match run(&args, &mut out) {
@@ -50,7 +53,7 @@ fn run(args: &[String], out: &mut Vec<u8>) -> Result<()> {
 }
 
 fn open() -> Result<Repository> {
-    Ok(Repository::open(".")?)
+    Ok(Repository::discover(".")?)
 }
 
 fn cmd_init(out: &mut Vec<u8>) -> Result<()> {
@@ -317,7 +320,7 @@ fn format_date(when: &Time) -> String {
     let sign = if offset_min < 0 { '-' } else { '+' };
     let abs = offset_min.abs();
     format!(
-        "{} {} {:>2} {:02}:{:02}:{:02} {} {}{:02}{:02}",
+        "{} {} {} {:02}:{:02}:{:02} {} {}{:02}{:02}",
         WD[wday as usize],
         MO[(month - 1) as usize],
         day,
@@ -379,6 +382,7 @@ fn cmd_commit(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     };
     let parent_refs: Vec<&Commit> = parents.iter().collect();
 
+    let message = git2::message_prettify(&message, None)?;
     let oid: Oid = repo.commit(
         Some("HEAD"),
         &author,
@@ -421,8 +425,12 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Parses the `<unix-seconds> <+|-HHMM>` form that git accepts for `GIT_*_DATE`.
+/// Parses the `<unix-seconds> <+|-HHMM>` and ISO 8601 `YYYY-MM-DDTHH:MM:SS+HH:MM` forms
+/// that git accepts for `GIT_*_DATE`.
 fn parse_git_date(s: &str) -> Result<Time> {
+    if s.contains('T') {
+        return parse_iso_date(s);
+    }
     let mut parts = s.split_whitespace();
     let secs: i64 = parts
         .next()
@@ -446,6 +454,57 @@ fn parse_git_date(s: &str) -> Result<Time> {
         }
     };
     Ok(Time::new(secs, offset))
+}
+
+fn parse_iso_date(s: &str) -> Result<Time> {
+    let invalid = || format!("invalid date '{s}'");
+    let (date, rest) = s.split_once('T').ok_or_else(invalid)?;
+    let (clock, zone) = rest.split_at_checked(8).ok_or_else(invalid)?;
+    let [year, month, day] = parse_fields::<3>(date, '-').ok_or_else(invalid)?;
+    let [hour, min, sec] = parse_fields::<3>(clock, ':').ok_or_else(invalid)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(invalid().into());
+    }
+    let offset = match zone.as_bytes() {
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let digits = [*h1, *h2, *m1, *m2].map(|b| b.wrapping_sub(b'0'));
+            if digits.iter().any(|&d| d > 9) {
+                return Err(invalid().into());
+            }
+            let hours = i64::from(digits[0] * 10 + digits[1]);
+            let mins = i64::from(digits[2] * 10 + digits[3]);
+            let sign = if *sign == b'-' { -1 } else { 1 };
+            sign * (hours * 60 + mins)
+        }
+        _ => return Err(invalid().into()),
+    };
+    let local = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + min * 60 + sec;
+    Ok(Time::new(local - offset * 60, offset as i32))
+}
+
+/// Splits `s` on `sep` into exactly `N` unsigned integers, or `None` if any field is not one.
+fn parse_fields<const N: usize>(s: &str, sep: char) -> Option<[i64; N]> {
+    let mut out = [0i64; N];
+    let mut parts = s.split(sep);
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date; inverse of `civil_from_unix`.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 fn cmd_branch(args: &[String], out: &mut Vec<u8>) -> Result<()> {
