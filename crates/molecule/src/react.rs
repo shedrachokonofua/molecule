@@ -55,6 +55,24 @@ pub enum Message {
     Nudge(String),
 }
 
+/// The chat role a history entry is sent under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+    Tool,
+}
+
+impl Message {
+    pub fn role(&self) -> Role {
+        match self {
+            Message::User(_) | Message::Nudge(_) => Role::User,
+            Message::Assistant { .. } => Role::Assistant,
+            Message::Observation { .. } => Role::Tool,
+        }
+    }
+}
+
 /// Model boundary. `respond` returns the assistant's turn, with deltas already
 /// pushed to `sink`.
 pub trait ModelClient {
@@ -449,6 +467,20 @@ mod tests {
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].len(), MAX_PARALLEL_READ_ONLY);
         assert_eq!(batches[1].len(), 2);
+    }
+
+    #[test]
+    fn test_each_history_entry_maps_to_its_chat_role() {
+        assert_eq!(Message::User("q".into()).role(), Role::User);
+        assert_eq!(Message::Nudge("n".into()).role(), Role::User);
+        assert_eq!(
+            Message::Assistant { text: String::new(), tool_calls: Vec::new() }.role(),
+            Role::Assistant,
+        );
+        assert_eq!(
+            Message::Observation { call_id: "c".into(), output: String::new(), is_error: false }.role(),
+            Role::Tool,
+        );
     }
 
     #[test]

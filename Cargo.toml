@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "agents/molecule-agent"]
 exclude = ["commands", "spikes"]
 
 [workspace.package]
