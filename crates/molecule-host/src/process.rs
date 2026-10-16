@@ -17,8 +17,11 @@ use crate::workspace::Workspace;
 // Re-export WIT OutputChunk
 pub use crate::bindings::molecule::process::spawn::OutputChunk;
 
-/// Bytes of stdout or stderr a direct-path command buffers before further output is refused.
-const OUTPUT_CAP_BYTES: usize = 10 * 1024 * 1024;
+/// Bytes of stdout and of stderr that `run_command` and `run_command_with_limits` buffer.
+///
+/// A guest write past this cap fails the command with exit code `-1`, and the output
+/// buffered so far is still returned in the `CommandOutput`.
+pub const OUTPUT_CAP_BYTES: usize = 10 * 1024 * 1024;
 
 /// Specification for a command execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
