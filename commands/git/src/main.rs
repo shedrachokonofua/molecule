@@ -544,8 +544,12 @@ fn parse_count(args: &[String]) -> Result<Option<usize>> {
             Some(v)
         } else if let Some(v) = a.strip_prefix("-n") {
             Some(v)
-        } else if a.len() > 1 && a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()) {
-            Some(&a[1..])
+        } else if a.len() > 1 && a.starts_with('-') && a.as_bytes()[1].is_ascii_digit() {
+            let digits = &a[1..];
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("'{digits}': not a non-negative integer").into());
+            }
+            Some(digits)
         } else {
             None
         };
