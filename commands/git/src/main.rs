@@ -93,7 +93,50 @@ fn report(e: &(dyn std::error::Error + 'static)) -> u8 {
     128
 }
 
+/// Splits bundled short options (`-qm msg` → `-q -m msg`) the way git's parser does.
+/// A bundle is expanded only when every letter is a known flag, so paths and messages
+/// that merely start with `-` pass through. A value-taking flag (`m`, `n`) ends the
+/// bundle: the rest of the token is its value, as in `-mmsg`.
+fn expand_short_bundles(args: &[String]) -> Vec<String> {
+    const FLAGS: &str = "qsbn";
+    const VALUE_FLAGS: &str = "mn";
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let letters = match arg.strip_prefix('-') {
+            Some(l) if !l.is_empty() && !l.starts_with('-') => l,
+            _ => {
+                out.push(arg.clone());
+                continue;
+            }
+        };
+        let known = letters
+            .chars()
+            .all(|c| FLAGS.contains(c) || VALUE_FLAGS.contains(c));
+        if !known || letters.len() < 2 {
+            out.push(arg.clone());
+            continue;
+        }
+        for (i, c) in letters.char_indices() {
+            out.push(format!("-{c}"));
+            if VALUE_FLAGS.contains(c) {
+                let value = &letters[i + c.len_utf8()..];
+                if value.is_empty() {
+                    if let Some(next) = iter.next() {
+                        out.push(next.clone());
+                    }
+                } else {
+                    out.push(value.to_string());
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn run(args: &[String], out: &mut Vec<u8>) -> Result<()> {
+    let args = expand_short_bundles(args);
     let (cmd, rest) = match args.split_first() {
         Some((c, r)) => (c.as_str(), r),
         None => return Err("no subcommand given".into()),

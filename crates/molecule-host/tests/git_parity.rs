@@ -95,6 +95,10 @@ const SCRIPT: &[Step] = &[
     },
     git(&["checkout", "feature"]),
     git(&["status", "--porcelain"]),
+    git(&["checkout", "-qb", "bundled"]),
+    git(&["status", "--porcelain"]),
+    git(&["commit", "-qm", "-qm"]),
+    git(&["log", "--oneline", "-n", "1"]),
 ];
 
 fn identity(author_date: &str, committer_date: &str) -> Vec<(String, String)> {
