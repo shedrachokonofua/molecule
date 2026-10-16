@@ -41,6 +41,7 @@ const SCRIPT: &[Step] = &[
     git(&["add", "a.txt"]),
     git(&["commit", "-m", "first"]),
     git(&["branch", "feature"]),
+    git(&["checkout", "-q", "feature"]),
     git(&["checkout", "-b", "topic"]),
     Step::Edit {
         path: "a.txt",

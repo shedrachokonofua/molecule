@@ -830,10 +830,20 @@ fn cmd_branch(args: &[String], out: &mut Vec<u8>) -> Result<()> {
 
 fn cmd_checkout(args: &[String]) -> Result<()> {
     let repo = open()?;
-    let (create, name) = match args {
-        [flag, name] if flag == "-b" => (true, name.as_str()),
+    let quiet = args.iter().any(|a| a == "-q" || a == "--quiet");
+    let args: Vec<&String> = args
+        .iter()
+        .filter(|a| *a != "-q" && *a != "--quiet")
+        .collect();
+    let (create, name) = match args.as_slice() {
+        [flag, name] if flag.as_str() == "-b" => (true, name.as_str()),
         [name] => (false, name.as_str()),
         _ => return Err("usage: checkout [-b] <branch>".into()),
+    };
+    let say = |msg: String| {
+        if !quiet {
+            eprintln!("{msg}");
+        }
     };
     let refname = format!("refs/heads/{name}");
     let current = repo
@@ -848,7 +858,7 @@ fn cmd_checkout(args: &[String]) -> Result<()> {
     let target = match (create, head_commit) {
         (true, None) => {
             repo.reference_symbolic("HEAD", &refname, true, "checkout: create unborn branch")?;
-            eprintln!("Switched to a new branch '{name}'");
+            say(format!("Switched to a new branch '{name}'"));
             return Ok(());
         }
         (true, Some(commit)) => commit,
@@ -876,13 +886,13 @@ fn cmd_checkout(args: &[String]) -> Result<()> {
     if create {
         repo.branch(name, &target, false)?;
         repo.set_head(&refname)?;
-        eprintln!("Switched to a new branch '{name}'");
+        say(format!("Switched to a new branch '{name}'"));
     } else {
         repo.set_head(&refname)?;
         if current.as_deref() == Some(name) {
-            eprintln!("Already on '{name}'");
+            say(format!("Already on '{name}'"));
         } else {
-            eprintln!("Switched to branch '{name}'");
+            say(format!("Switched to branch '{name}'"));
         }
     }
     Ok(())
