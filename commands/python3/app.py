@@ -12,7 +12,7 @@ import sys
 import traceback
 
 from wit_world import exports
-from wit_world.imports import environment
+from wit_world.imports import environment, exit as wasi_exit
 
 
 # Importing these prints or opens a browser at build time.
@@ -74,4 +74,4 @@ class Run(exports.Run):
         sys.stdout.flush()
         sys.stderr.flush()
         if code:
-            raise SystemExit(code)
+            wasi_exit.exit_with_code(code & 0xFF)

@@ -83,6 +83,80 @@ with open("/work/note.txt") as f:
 }
 
 #[tokio::test]
+async fn python3_propagates_system_exit_code() -> anyhow::Result<()> {
+    let Some(registry) = PYTHON3.as_ref() else {
+        return Ok(());
+    };
+    let (_ws_dir, workspace) = temp_workspace();
+
+    let out = run_command(
+        registry,
+        &workspace,
+        &python3(&["-c", "import sys; sys.exit(7)"]),
+    )
+    .await?;
+
+    assert_eq!(out.code, 7);
+    Ok(())
+}
+
+#[tokio::test]
+async fn python3_maps_string_system_exit_to_stderr_and_code_one() -> anyhow::Result<()> {
+    let Some(registry) = PYTHON3.as_ref() else {
+        return Ok(());
+    };
+    let (_ws_dir, workspace) = temp_workspace();
+
+    let out = run_command(
+        registry,
+        &workspace,
+        &python3(&["-c", "import sys; sys.exit('boom')"]),
+    )
+    .await?;
+
+    assert_eq!(out.code, 1);
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "boom\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn python3_dash_c_without_code_fails() -> anyhow::Result<()> {
+    let Some(registry) = PYTHON3.as_ref() else {
+        return Ok(());
+    };
+    let (_ws_dir, workspace) = temp_workspace();
+
+    let out = run_command(registry, &workspace, &python3(&["-c"])).await?;
+
+    assert_ne!(out.code, 0);
+    assert!(out.stdout.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn python3_runs_script_path_from_workspace() -> anyhow::Result<()> {
+    let Some(registry) = PYTHON3.as_ref() else {
+        return Ok(());
+    };
+    let (ws_dir, workspace) = temp_workspace();
+    std::fs::write(
+        ws_dir.path().join("hello.py"),
+        "import sys\nprint('script', sys.argv[1:])\nsys.exit(3)\n",
+    )?;
+
+    let out = run_command(
+        registry,
+        &workspace,
+        &python3(&["/work/hello.py", "alpha"]),
+    )
+    .await?;
+
+    assert_eq!(out.code, 3);
+    assert_eq!(out.stdout, b"script ['alpha']\n");
+    Ok(())
+}
+
+#[tokio::test]
 async fn python3_runs_script_from_stdin() -> anyhow::Result<()> {
     let Some(registry) = PYTHON3.as_ref() else {
         return Ok(());
