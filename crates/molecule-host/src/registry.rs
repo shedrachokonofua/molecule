@@ -183,6 +183,17 @@ mod tests {
     }
 
     #[test]
+    fn test_new_rejects_engine_without_epoch_interruption() {
+        let err = Registry::new(engine_without_epochs())
+            .err()
+            .expect("engine without epoch interruption must be rejected");
+        assert!(
+            format!("{err:#}").contains("epoch_interruption"),
+            "got: {err:#}"
+        );
+    }
+
+    #[test]
     fn test_load_with_engine_rejects_engine_without_epoch_interruption() {
         let dir = tempfile::tempdir().expect("tempdir");
         let err = Registry::load_with_engine(dir.path(), engine_without_epochs())
