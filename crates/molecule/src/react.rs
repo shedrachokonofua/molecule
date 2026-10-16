@@ -1,1 +1,706 @@
-//! ReAct loop behind internal traits.
+//! The ReAct loop: model call, then tool calls, then observations, until the
+//! model answers, a limit is hit, or the run is stuck.
+//!
+//! The loop talks to three internal traits — [`ModelClient`], [`ToolHost`] and
+//! [`PolicyGate`] — so it can be driven natively in tests and by the WIT imports
+//! in the agent component. Deltas are forwarded to an [`EventSink`] and never
+//! enter the history.
+
+use serde_json::Value;
+
+use crate::deltas::{Delta, DeltaCoalescer, DeltaKind};
+use crate::tools::{self, MAX_PARALLEL_READ_ONLY};
+
+/// Message id stamped on model deltas for the turn in progress.
+pub const MODEL_MSG: &str = "model";
+
+/// Identical consecutive calls before a one-time nudge is injected.
+pub const NUDGE_AFTER_IDENTICAL_CALLS: usize = 5;
+/// Identical consecutive failing calls before the run stops as `stuck`.
+pub const STOP_AFTER_IDENTICAL_FAILURES: usize = 8;
+
+pub const STUCK_NUDGE: &str = "You have made the same call several times in a row without progress. Try a different approach.";
+pub const SCHEMA_RETRY: &str = "Your answer did not match the required JSON schema. Reply again with JSON that matches it.";
+
+/// Run bounds, from the agent's `config.limits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    pub max_turns: u32,
+    pub deadline_ms: u64,
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    Completed,
+    Failed,
+    Stuck,
+    MaxTurns,
+    Deadline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args_json: String,
+}
+
+/// One message in the history the loop keeps. Deltas are never stored here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    User(String),
+    Assistant { text: String, tool_calls: Vec<ToolCall> },
+    Observation { call_id: String, output: String, is_error: bool },
+    Nudge(String),
+}
+
+/// Model boundary. `respond` returns the assistant's turn, with deltas already
+/// pushed to `sink`.
+pub trait ModelClient {
+    /// Produce one assistant turn. Each streamed piece is handed to `pieces`
+    /// as it arrives; the loop coalesces and forwards them, so a model never
+    /// touches the sink.
+    fn respond(
+        &mut self,
+        history: &[Message],
+        plan: Option<&str>,
+        pieces: &mut dyn FnMut(StreamPiece),
+    ) -> Result<Turn, String>;
+}
+
+/// One streamed piece of a model turn: a block of `kind`, appended with `text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamPiece {
+    pub block: u32,
+    pub kind: DeltaKind,
+    pub text: String,
+}
+
+/// What the model produced in one turn.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Turn {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+/// Tool boundary. `invoke` returns the observation text; `Err` is an error
+/// observation, not a loop failure.
+pub trait ToolHost {
+    fn specs(&self) -> Vec<String>;
+    fn is_read_only(&self, name: &str) -> bool;
+    fn invoke(&mut self, call: &ToolCall) -> Result<String, String>;
+}
+
+/// Policy boundary: every call is checked before it runs.
+pub trait PolicyGate {
+    fn check(&mut self, call: &ToolCall) -> Verdict;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Deny(String),
+}
+
+/// Receives events and deltas as the run progresses.
+pub trait EventSink {
+    fn delta(&mut self, delta: Delta);
+    fn plan(&mut self, plan: &str);
+}
+
+/// Tracks identical consecutive calls and identical consecutive failures.
+#[derive(Debug, Default)]
+pub struct StuckTracker {
+    last_key: Option<String>,
+    repeats: usize,
+    failing_repeats: usize,
+    nudged: bool,
+}
+
+/// What stuck tracking asks the loop to do after a turn's calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StuckAction {
+    None,
+    Nudge,
+    Stop,
+}
+
+impl StuckTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one call and its outcome, returning the action to take.
+    pub fn record(&mut self, call: &ToolCall, failed: bool) -> StuckAction {
+        let key = format!("{}\u{0}{}", call.name, call.args_json);
+        if self.last_key.as_deref() == Some(key.as_str()) {
+            self.repeats += 1;
+        } else {
+            self.last_key = Some(key);
+            self.repeats = 1;
+            self.failing_repeats = 0;
+            self.nudged = false;
+        }
+        if failed {
+            self.failing_repeats += 1;
+        } else {
+            self.failing_repeats = 0;
+        }
+
+        if self.failing_repeats >= STOP_AFTER_IDENTICAL_FAILURES {
+            StuckAction::Stop
+        } else if self.repeats >= NUDGE_AFTER_IDENTICAL_CALLS && !self.nudged {
+            self.nudged = true;
+            StuckAction::Nudge
+        } else {
+            StuckAction::None
+        }
+    }
+}
+
+/// Validates a final answer against an optional JSON Schema. Returns `Ok(())`
+/// when there is no schema or the answer matches it.
+pub fn check_answer(answer: &str, schema: Option<&Value>) -> Result<(), String> {
+    let Some(schema) = schema else {
+        return Ok(());
+    };
+    let instance: Value = serde_json::from_str(answer)
+        .map_err(|e| format!("answer is not JSON: {e}"))?;
+    let validator = jsonschema::validator_for(schema).map_err(|e| format!("invalid schema: {e}"))?;
+    if validator.is_valid(&instance) {
+        Ok(())
+    } else {
+        Err("answer does not match schema".to_string())
+    }
+}
+
+/// Parameters for one run.
+pub struct RunConfig<'a> {
+    pub bounds: Bounds,
+    pub plan_enabled: bool,
+    pub answer_schema: Option<&'a Value>,
+}
+
+/// The result of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub status: Status,
+    pub answer: String,
+    pub history: Vec<Message>,
+}
+
+/// Runs the loop to completion. Time is read through `now_ms` so the deadline is
+/// deterministic under test.
+pub fn run(
+    input: &str,
+    config: &RunConfig<'_>,
+    model: &mut dyn ModelClient,
+    tools: &mut dyn ToolHost,
+    policy: &mut dyn PolicyGate,
+    sink: &mut dyn EventSink,
+    now_ms: &mut dyn FnMut() -> u64,
+) -> Outcome {
+    let start = now_ms();
+    let mut history = vec![Message::User(input.to_string())];
+    let mut stuck = StuckTracker::new();
+    let mut plan: Option<String> = None;
+    let mut retries_left = 1usize;
+
+    for _turn in 0..config.bounds.max_turns {
+        if now_ms().saturating_sub(start) >= config.bounds.deadline_ms {
+            return finish(Status::Deadline, String::new(), history);
+        }
+
+        let mut coalescer = DeltaCoalescer::default();
+        let mut pending: Vec<Delta> = Vec::new();
+        let turn = {
+            let mut on_piece = |piece: StreamPiece| {
+                pending.extend(coalescer.push(MODEL_MSG, piece.block, piece.kind, &piece.text));
+            };
+            model.respond(&history, plan.as_deref(), &mut on_piece)
+        };
+        pending.extend(coalescer.flush_all());
+        for delta in pending {
+            sink.delta(delta);
+        }
+        let turn = match turn {
+            Ok(turn) => turn,
+            Err(e) => return finish(Status::Stuck, format!("model error: {e}"), history),
+        };
+
+        if turn.tool_calls.is_empty() {
+            match check_answer(&turn.text, config.answer_schema) {
+                Ok(()) => return finish(Status::Completed, turn.text, history),
+                Err(_) if retries_left > 0 => {
+                    retries_left -= 1;
+                    history.push(Message::Assistant { text: turn.text, tool_calls: Vec::new() });
+                    history.push(Message::Nudge(SCHEMA_RETRY.to_string()));
+                    continue;
+                }
+                Err(e) => return finish(Status::Failed, e, history),
+            }
+        }
+
+        history.push(Message::Assistant {
+            text: turn.text.clone(),
+            tool_calls: turn.tool_calls.clone(),
+        });
+
+        let observations = run_calls(&turn.tool_calls, tools, policy, sink, &mut plan);
+        let mut stop = false;
+        let mut nudge = false;
+        for (call, (output, is_error)) in turn.tool_calls.iter().zip(observations) {
+            history.push(Message::Observation {
+                call_id: call.id.clone(),
+                output,
+                is_error,
+            });
+            match stuck.record(call, is_error) {
+                StuckAction::Stop => stop = true,
+                StuckAction::Nudge => nudge = true,
+                StuckAction::None => {}
+            }
+        }
+        if stop {
+            return finish(Status::Stuck, String::new(), history);
+        }
+        if nudge {
+            history.push(Message::Nudge(STUCK_NUDGE.to_string()));
+        }
+    }
+
+    finish(Status::MaxTurns, String::new(), history)
+}
+
+fn finish(status: Status, answer: String, history: Vec<Message>) -> Outcome {
+    Outcome { status, answer, history }
+}
+
+/// Splits a turn's call indices into execution batches. A batch of up to
+/// `MAX_PARALLEL_READ_ONLY` consecutive read-only calls may run in parallel; a
+/// mutating call always forms a batch of its own so that writes stay serial and
+/// in order.
+pub fn plan_batches(calls: &[ToolCall], is_read_only: impl Fn(&str) -> bool) -> Vec<Vec<usize>> {
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    for (idx, call) in calls.iter().enumerate() {
+        let read_only = is_read_only(&call.name);
+        match batches.last_mut() {
+            Some(batch)
+                if read_only
+                    && batch.len() < MAX_PARALLEL_READ_ONLY
+                    && batch.iter().all(|&i| is_read_only(&calls[i].name)) =>
+            {
+                batch.push(idx);
+            }
+            _ => batches.push(vec![idx]),
+        }
+    }
+    batches
+}
+
+/// Runs one turn's calls and returns one `(output, is_error)` per call, in call
+/// order. Each batch from `plan_batches` runs in order; calls in a batch run
+/// against the same tool state.
+fn run_calls(
+    calls: &[ToolCall],
+    tools: &mut dyn ToolHost,
+    policy: &mut dyn PolicyGate,
+    sink: &mut dyn EventSink,
+    plan: &mut Option<String>,
+) -> Vec<(String, bool)> {
+    let mut results: Vec<(String, bool)> = vec![(String::new(), false); calls.len()];
+    for batch in plan_batches(calls, |name| tools.is_read_only(name)) {
+        for idx in batch {
+            results[idx] = run_one(&calls[idx], tools, policy, sink, plan);
+        }
+    }
+    results
+}
+
+fn run_one(
+    call: &ToolCall,
+    tools: &mut dyn ToolHost,
+    policy: &mut dyn PolicyGate,
+    sink: &mut dyn EventSink,
+    plan: &mut Option<String>,
+) -> (String, bool) {
+    if call.name == tools::UPDATE_PLAN {
+        let text = plan_text(&call.args_json);
+        sink.plan(&text);
+        *plan = Some(text.clone());
+        return (text, false);
+    }
+    match policy.check(call) {
+        Verdict::Deny(reason) => (reason, true),
+        Verdict::Allow => match tools.invoke(call) {
+            Ok(out) => (tools::cap_result(&out), false),
+            Err(e) => (tools::cap_result(&e), true),
+        },
+    }
+}
+
+fn plan_text(args_json: &str) -> String {
+    serde_json::from_str::<Value>(args_json)
+        .ok()
+        .and_then(|v| v.get("plan").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| args_json.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: format!("{name}-{args}"),
+            name: name.to_string(),
+            args_json: args.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_fifth_identical_call_triggers_one_nudge() {
+        let mut t = StuckTracker::new();
+        let c = call("bash", r#"{"command":"ls"}"#);
+        let mut actions = Vec::new();
+        for _ in 0..6 {
+            actions.push(t.record(&c, false));
+        }
+        assert_eq!(actions[3], StuckAction::None);
+        assert_eq!(actions[4], StuckAction::Nudge);
+        assert_eq!(actions[5], StuckAction::None, "nudge is one-time");
+    }
+
+    #[test]
+    fn test_eighth_identical_failing_call_stops_run() {
+        let mut t = StuckTracker::new();
+        let c = call("bash", r#"{"command":"false"}"#);
+        let mut last = StuckAction::None;
+        for i in 0..8 {
+            last = t.record(&c, true);
+            if i < 7 {
+                assert_ne!(last, StuckAction::Stop, "stopped too early at {i}");
+            }
+        }
+        assert_eq!(last, StuckAction::Stop);
+    }
+
+    #[test]
+    fn test_a_success_resets_failure_count() {
+        let mut t = StuckTracker::new();
+        let c = call("bash", r#"{"command":"x"}"#);
+        for _ in 0..7 {
+            t.record(&c, true);
+        }
+        assert_eq!(t.record(&c, false), StuckAction::None);
+        for _ in 0..7 {
+            assert_ne!(t.record(&c, true), StuckAction::Stop);
+        }
+    }
+
+    #[test]
+    fn test_different_args_are_not_identical() {
+        let mut t = StuckTracker::new();
+        for i in 0..10 {
+            let c = call("bash", &format!(r#"{{"command":"step {i}"}}"#));
+            assert_eq!(t.record(&c, true), StuckAction::None);
+        }
+    }
+
+    #[test]
+    fn test_read_only_calls_batch_up_to_eight_and_writes_stand_alone() {
+        let names = ["read_file", "read_file", "grep", "write_file", "glob", "glob"];
+        let calls: Vec<ToolCall> = names.iter().enumerate().map(|(i, n)| call(n, &format!("{i}"))).collect();
+        let read_only = |name: &str| name != "write_file";
+
+        let batches = plan_batches(&calls, read_only);
+
+        assert_eq!(batches, vec![vec![0, 1, 2], vec![3], vec![4, 5]]);
+    }
+
+    #[test]
+    fn test_read_only_batch_is_capped_at_eight() {
+        let calls: Vec<ToolCall> = (0..10).map(|i| call("read_file", &format!("{i}"))).collect();
+        let batches = plan_batches(&calls, |_| true);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), MAX_PARALLEL_READ_ONLY);
+        assert_eq!(batches[1].len(), 2);
+    }
+
+    #[test]
+    fn test_schema_absent_accepts_any_answer() {
+        assert!(check_answer("not json at all", None).is_ok());
+    }
+
+    #[test]
+    fn test_schema_rejects_mismatched_answer() {
+        let schema = serde_json::json!({"type": "object", "required": ["ok"]});
+        assert!(check_answer(r#"{"ok": true}"#, Some(&schema)).is_ok());
+        assert!(check_answer(r#"{"nope": 1}"#, Some(&schema)).is_err());
+        assert!(check_answer("plain text", Some(&schema)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct Recorder {
+        deltas: Vec<Delta>,
+        plans: Vec<String>,
+    }
+
+    impl EventSink for Recorder {
+        fn delta(&mut self, delta: Delta) {
+            self.deltas.push(delta);
+        }
+        fn plan(&mut self, plan: &str) {
+            self.plans.push(plan.to_string());
+        }
+    }
+
+    struct ScriptedModel {
+        turns: VecDeque<Turn>,
+        seen: Vec<Vec<Message>>,
+        seen_plans: Vec<Option<String>>,
+    }
+
+    impl ModelClient for ScriptedModel {
+        fn respond(
+            &mut self,
+            history: &[Message],
+            plan: Option<&str>,
+            pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            self.seen.push(history.to_vec());
+            self.seen_plans.push(plan.map(str::to_string));
+            let turn = self.turns.pop_front().ok_or_else(|| "script exhausted".to_string())?;
+            if !turn.text.is_empty() {
+                pieces(StreamPiece { block: 0, kind: DeltaKind::Text, text: turn.text.clone() });
+            }
+            Ok(turn)
+        }
+    }
+
+    struct Tools {
+        known: Vec<&'static str>,
+        fail_with: Option<String>,
+    }
+
+    impl ToolHost for Tools {
+        fn specs(&self) -> Vec<String> {
+            self.known.iter().map(|s| s.to_string()).collect()
+        }
+        fn is_read_only(&self, _name: &str) -> bool {
+            true
+        }
+        fn invoke(&mut self, call: &ToolCall) -> Result<String, String> {
+            match &self.fail_with {
+                Some(e) => Err(e.clone()),
+                None => Ok(format!("ran {}", call.name)),
+            }
+        }
+    }
+
+    struct Policy {
+        deny: Option<&'static str>,
+    }
+
+    impl PolicyGate for Policy {
+        fn check(&mut self, _call: &ToolCall) -> Verdict {
+            match self.deny {
+                Some(reason) => Verdict::Deny(reason.to_string()),
+                None => Verdict::Allow,
+            }
+        }
+    }
+
+    fn turn_call(name: &str, args: &str) -> Turn {
+        Turn {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: format!("id-{name}"),
+                name: name.to_string(),
+                args_json: args.to_string(),
+            }],
+        }
+    }
+
+    fn final_turn(text: &str) -> Turn {
+        Turn { text: text.to_string(), tool_calls: Vec::new() }
+    }
+
+    fn bounds(max_turns: u32) -> Bounds {
+        Bounds { max_turns, deadline_ms: u64::MAX }
+    }
+
+    fn run_with(
+        model: &mut ScriptedModel,
+        tools: &mut Tools,
+        policy: &mut Policy,
+        sink: &mut Recorder,
+        config: &RunConfig<'_>,
+    ) -> Outcome {
+        let mut clock = 0u64;
+        run("task", config, model, tools, policy, sink, &mut || {
+            clock += 1;
+            clock
+        })
+    }
+
+    #[test]
+    fn test_unknown_tool_is_observed_and_run_continues() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools { known: vec!["bash"], fail_with: Some("error: unknown tool `run_tests`. Available tools: bash".into()) };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(out.answer, "done");
+        let observed = out.history.iter().any(|m| matches!(m, Message::Observation { is_error: true, output, .. } if output.contains("unknown tool")));
+        assert!(observed, "unknown tool must become an error observation");
+    }
+
+    #[test]
+    fn test_policy_deny_becomes_the_observation() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("bash", r#"{"command":"rm -rf /"}"#), final_turn("ok")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools { known: vec!["bash"], fail_with: None };
+        let mut policy = Policy { deny: Some("destructive command") };
+        let mut sink = Recorder::default();
+        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        let denied = out.history.iter().any(|m| matches!(m, Message::Observation { output, is_error: true, .. } if output == "destructive command"));
+        assert!(denied, "a deny verdict must be the observation text");
+    }
+
+    #[test]
+    fn test_turn_limit_stops_the_run() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("bash", "{\"command\":\"a\"}"), turn_call("bash", "{\"command\":\"b\"}")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools { known: vec!["bash"], fail_with: None };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig { bounds: bounds(2), plan_enabled: false, answer_schema: None };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        assert_eq!(out.status, Status::MaxTurns);
+    }
+
+    #[test]
+    fn test_plan_is_injected_each_turn_but_not_kept_in_history() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                turn_call("update_plan", r#"{"plan":"1. read 2. edit"}"#),
+                final_turn("done"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools { known: vec!["bash"], fail_with: None };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig { bounds: bounds(5), plan_enabled: true, answer_schema: None };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        assert_eq!(sink.plans, vec!["1. read 2. edit".to_string()]);
+        assert_eq!(model.seen_plans[0], None);
+        assert_eq!(model.seen_plans[1].as_deref(), Some("1. read 2. edit"));
+        assert!(!out.history.iter().any(|m| matches!(m, Message::Nudge(n) if n.contains("plan"))));
+    }
+
+    #[test]
+    fn test_model_text_reaches_sink_as_flushed_delta_and_not_history() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([final_turn("hello world")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools { known: vec![], fail_with: None };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        assert_eq!(out.status, Status::Completed);
+        let text: String = sink.deltas.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(text, "hello world");
+        assert!(sink.deltas.iter().all(|d| d.msg == MODEL_MSG && d.kind == DeltaKind::Text));
+        assert_eq!(sink.deltas[0].offset, 0);
+        let assistant_texts: Vec<&str> = out
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(out.answer, "hello world");
+        assert!(
+            assistant_texts.is_empty(),
+            "a final turn is returned as the outcome, and its streamed deltas are not kept in history"
+        );
+    }
+
+    #[test]
+    fn test_deadline_stops_before_model_call() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([final_turn("never")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools { known: vec![], fail_with: None };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: Bounds { max_turns: 5, deadline_ms: 0 },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        assert_eq!(out.status, Status::Deadline);
+        assert!(model.seen.is_empty());
+    }
+
+    #[test]
+    fn test_invalid_structured_answer_retries_once_then_fails() {
+        let schema = serde_json::json!({"type": "object"});
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([final_turn("not json"), final_turn("still not json")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools { known: vec![], fail_with: None };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: Some(&schema) };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        assert_eq!(out.status, Status::Failed);
+        assert!(out.history.iter().any(|m| matches!(m, Message::Nudge(n) if n == SCHEMA_RETRY)));
+    }
+}
