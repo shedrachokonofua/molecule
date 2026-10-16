@@ -719,6 +719,49 @@ async fn test_cancel_isolation_two_runs() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A looping agent on a single-threaded runtime must not starve the cancel grace timer.
+#[tokio::test(flavor = "current_thread")]
+async fn test_looping_agent_yields_so_cancel_grace_fires_promptly() -> anyhow::Result<()> {
+    let temp_reg = tempfile::tempdir()?;
+    let registry = Registry::load(temp_reg.path())?;
+    let component_bytes = wat::parse_str(LOOPING_AGENT_WAT)?;
+
+    let host = Host::new(HostConfig::new(registry).limits(Limits {
+        epoch_deadline: Duration::from_secs(10),
+        memory_bytes: 512 * 1024 * 1024,
+    }));
+    let temp_ws = tempfile::tempdir()?;
+    let ws = Workspace::new(temp_ws.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let mut handle = host.run_agent(&component_bytes, ws, dummy_run_request());
+    handle.set_grace_period(Duration::from_millis(50));
+
+    // Let the agent enter its Wasm loop before cancelling.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let (fired_tx, fired_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = fired_tx.send(start.elapsed());
+    });
+    handle.cancel("cancel loop");
+
+    let elapsed = fired_rx.await?;
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "timer fired after {elapsed:?}: agent loop starved the runtime"
+    );
+
+    let err = tokio::time::timeout(Duration::from_secs(5), handle.join())
+        .await
+        .expect("canceled run must be killed by the grace timer within 5 s")
+        .expect_err("canceled run must fail");
+    assert!(format!("{err:#}").contains("run canceled"), "got: {err:#}");
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_stream_output_is_bounded_without_reader() -> anyhow::Result<()> {
     let temp_build = tempfile::tempdir()?;
