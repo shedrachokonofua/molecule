@@ -6,8 +6,8 @@
 
 use git2::{
     BranchType, CheckoutNotificationType, Commit, Delta, DiffFormat, DiffOptions, ErrorCode,
-    IndexAddOption, Oid, Repository,
-    RepositoryInitOptions, Signature, Sort, Status, StatusOptions, Time,
+    IndexAddOption, Oid, Repository, RepositoryInitOptions, Signature, Sort, Status, StatusOptions,
+    Time,
 };
 use std::env;
 use std::io::{self, Write};
@@ -16,28 +16,37 @@ use std::process::ExitCode;
 
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
-/// A checkout that native git refuses because local changes would be overwritten. Native
-/// reports it as an error (exit 1) rather than a fatal (exit 128).
+/// A command native git refuses with exit 1 rather than a fatal (exit 128). The message is
+/// printed to stderr without a `fatal:` prefix; `Silent` exits 1 with nothing on stderr,
+/// for refusals whose explanation is already on stdout.
 #[derive(Debug)]
-struct CheckoutConflict(Vec<String>);
+enum Refusal {
+    Message(String),
+    Silent,
+}
 
-impl std::fmt::Display for CheckoutConflict {
+impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(
-            f,
-            "error: Your local changes to the following files would be overwritten by checkout:"
-        )?;
-        for path in &self.0 {
-            writeln!(f, "\t{path}")?;
+        match self {
+            Refusal::Message(msg) => f.write_str(msg),
+            Refusal::Silent => Ok(()),
         }
-        write!(
-            f,
-            "Please commit your changes or stash them before you switch branches.\nAborting"
-        )
     }
 }
 
-impl std::error::Error for CheckoutConflict {}
+impl std::error::Error for Refusal {}
+
+fn checkout_conflict(paths: &[String]) -> Refusal {
+    use std::fmt::Write as _;
+    let mut msg = String::from(
+        "error: Your local changes to the following files would be overwritten by checkout:\n",
+    );
+    for path in paths {
+        let _ = writeln!(msg, "\t{path}");
+    }
+    msg.push_str("Please commit your changes or stash them before you switch branches.\nAborting");
+    Refusal::Message(msg)
+}
 
 fn main() -> ExitCode {
     if let Some(cwd) = wasi::cli::environment::initial_cwd() {
@@ -52,8 +61,10 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             let _ = io::stdout().write_all(&out);
-            if e.is::<CheckoutConflict>() {
-                eprintln!("{e}");
+            if let Some(refusal) = e.downcast_ref::<Refusal>() {
+                if let Refusal::Message(_) = refusal {
+                    eprintln!("{refusal}");
+                }
                 return ExitCode::from(1);
             }
             eprintln!("fatal: {e}");
@@ -180,11 +191,16 @@ fn write_long_status(
     entries: &[(String, Status)],
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    let unborn = matches!(&repo.head(), Err(e) if e.code() == ErrorCode::UnbornBranch);
     let branch = match repo.head() {
         Ok(h) => h.shorthand().unwrap_or("HEAD").to_string(),
         Err(_) => "master".to_string(),
     };
     writeln!(out, "On branch {branch}")?;
+    if unborn {
+        writeln!(out)?;
+        writeln!(out, "No commits yet")?;
+    }
 
     let staged: Vec<_> = entries
         .iter()
@@ -197,13 +213,25 @@ fn write_long_status(
     let untracked: Vec<_> = entries.iter().filter(|(_, s)| s.is_wt_new()).collect();
 
     if entries.is_empty() {
-        writeln!(out, "nothing to commit, working tree clean")?;
+        writeln!(out)?;
+        if unborn {
+            writeln!(
+                out,
+                "nothing to commit (create/copy files and use \"git add\" to track)"
+            )?;
+        } else {
+            writeln!(out, "nothing to commit, working tree clean")?;
+        }
         return Ok(());
     }
 
     if !staged.is_empty() {
         writeln!(out, "Changes to be committed:")?;
-        writeln!(out, "  (use \"git restore --staged <file>...\" to unstage)")?;
+        if unborn {
+            writeln!(out, "  (use \"git rm --cached <file>...\" to unstage)")?;
+        } else {
+            writeln!(out, "  (use \"git restore --staged <file>...\" to unstage)")?;
+        }
         for (path, st) in &staged {
             writeln!(out, "\t{}:   {}", index_label(*st), path)?;
         }
@@ -235,11 +263,18 @@ fn write_long_status(
         }
         writeln!(out)?;
     }
-    if staged.is_empty() && (!unstaged.is_empty() || !untracked.is_empty()) {
-        writeln!(
-            out,
-            "no changes added to commit (use \"git add\" and/or \"git commit -a\")"
-        )?;
+    if staged.is_empty() {
+        if !unstaged.is_empty() {
+            writeln!(
+                out,
+                "no changes added to commit (use \"git add\" and/or \"git commit -a\")"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "nothing added to commit but untracked files present (use \"git add\" to track)"
+            )?;
+        }
     }
     Ok(())
 }
@@ -441,8 +476,15 @@ fn cmd_commit(args: &[String], out: &mut Vec<u8>) -> Result<()> {
 
     let parent_tree = parents.first().map(Commit::tree).transpose()?;
     let stats = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+    if stats.deltas().len() == 0 {
+        write_long_status(&repo, &status_entries(&repo)?, out)?;
+        return Err(Refusal::Silent.into());
+    }
 
     let message = git2::message_prettify(&message, None)?;
+    if message.is_empty() {
+        return Err(Refusal::Message("Aborting commit due to empty commit message.".into()).into());
+    }
     let oid: Oid = repo.commit(
         Some("HEAD"),
         &author,
@@ -651,22 +693,24 @@ fn cmd_checkout(args: &[String]) -> Result<()> {
         _ => return Err("usage: checkout [-b] <branch>".into()),
     };
     let refname = format!("refs/heads/{name}");
-    let current = repo.head().ok().and_then(|h| h.shorthand().map(str::to_string));
-    if create {
-        match repo.head() {
-            Ok(head) => {
-                let commit = head.peel_to_commit()?;
-                repo.branch(name, &commit, false)?;
-            }
-            Err(e) if e.code() == ErrorCode::UnbornBranch => {
-                repo.reference_symbolic("HEAD", &refname, true, "checkout: create unborn branch")?;
-                eprintln!("Switched to a new branch '{name}'");
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
+    let current = repo
+        .head()
+        .ok()
+        .and_then(|h| h.shorthand().map(str::to_string));
+    let head_commit = match repo.head() {
+        Ok(head) => Some(head.peel_to_commit()?),
+        Err(e) if e.code() == ErrorCode::UnbornBranch => None,
+        Err(e) => return Err(e.into()),
+    };
+    let target = match (create, head_commit) {
+        (true, None) => {
+            repo.reference_symbolic("HEAD", &refname, true, "checkout: create unborn branch")?;
+            eprintln!("Switched to a new branch '{name}'");
+            return Ok(());
         }
-    }
-    let target = repo.find_reference(&refname)?.peel_to_commit()?;
+        (true, Some(commit)) => commit,
+        (false, _) => repo.find_reference(&refname)?.peel_to_commit()?,
+    };
     let conflicts = std::cell::RefCell::new(Vec::new());
     let checked_out = {
         let mut co = git2::build::CheckoutBuilder::new();
@@ -682,16 +726,21 @@ fn cmd_checkout(args: &[String]) -> Result<()> {
     };
     let conflicts = conflicts.into_inner();
     if !conflicts.is_empty() {
-        return Err(CheckoutConflict(conflicts).into());
+        return Err(checkout_conflict(&conflicts).into());
     }
     checked_out?;
-    repo.set_head(&refname)?;
+
     if create {
+        repo.branch(name, &target, false)?;
+        repo.set_head(&refname)?;
         eprintln!("Switched to a new branch '{name}'");
-    } else if current.as_deref() == Some(name) {
-        eprintln!("Already on '{name}'");
     } else {
-        eprintln!("Switched to branch '{name}'");
+        repo.set_head(&refname)?;
+        if current.as_deref() == Some(name) {
+            eprintln!("Already on '{name}'");
+        } else {
+            eprintln!("Switched to branch '{name}'");
+        }
     }
     Ok(())
 }

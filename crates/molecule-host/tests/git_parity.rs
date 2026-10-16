@@ -64,6 +64,17 @@ const SCRIPT: &[Step] = &[
         args: &["status", "--porcelain"],
         in_sub: true,
     },
+    git(&["commit", "-m", "second"]),
+    git(&["commit", "-m", ""]),
+    git(&["commit", "-m", "nothing new"]),
+    git(&["checkout", "feature"]),
+    git(&["checkout", "topic"]),
+    Step::Edit {
+        path: "a.txt",
+        contents: "dirty\n",
+    },
+    git(&["checkout", "feature"]),
+    git(&["status", "--porcelain"]),
 ];
 
 fn identity() -> Vec<(String, String)> {
@@ -169,6 +180,11 @@ async fn git_component_matches_native_git_byte_for_byte() -> anyhow::Result<()> 
                     normalise(&comp.stdout, "/work"),
                     normalise(&native.stdout, &native_dir.display().to_string()),
                     "stdout diverged for {args:?}"
+                );
+                assert_eq!(
+                    normalise(&comp.stderr, "/work"),
+                    normalise(&native.stderr, &native_dir.display().to_string()),
+                    "stderr diverged for {args:?}"
                 );
                 assert_eq!(comp.code, native.code, "exit code diverged for {args:?}");
             }
