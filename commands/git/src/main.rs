@@ -411,10 +411,7 @@ fn cmd_commit(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     };
     let parent_refs: Vec<&Commit> = parents.iter().collect();
 
-    let parent_tree = match parents.first() {
-        Some(parent) => Some(parent.tree()?),
-        None => None,
-    };
+    let parent_tree = parents.first().map(Commit::tree).transpose()?;
     let stats = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
 
     let message = git2::message_prettify(&message, None)?;
