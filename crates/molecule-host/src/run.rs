@@ -365,7 +365,10 @@ impl Host {
                     if std::time::Instant::now() >= deadline_at {
                         return Err(wasmtime::Error::msg("epoch deadline exceeded"));
                     }
-                    Ok(UpdateDeadline::Yield(1))
+                    Ok(UpdateDeadline::YieldCustom(
+                        1,
+                        Box::pin(tokio::task::yield_now()),
+                    ))
                 });
 
                 let agent =
