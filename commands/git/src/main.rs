@@ -12,7 +12,6 @@ use git2::{
 use std::env;
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::ExitCode;
 
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
@@ -36,6 +35,19 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+/// A bad option argument that native git reports as `error:` with exit 128, where a
+/// `fatal:` would print the prefix instead.
+#[derive(Debug)]
+struct OptionError(String);
+
+impl std::fmt::Display for OptionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OptionError {}
+
 fn checkout_conflict(paths: &[String]) -> Refusal {
     use std::fmt::Write as _;
     let mut msg = String::from(
@@ -48,29 +60,37 @@ fn checkout_conflict(paths: &[String]) -> Refusal {
     Refusal::Message(msg)
 }
 
-fn main() -> ExitCode {
+fn main() {
     if let Some(cwd) = wasi::cli::environment::initial_cwd() {
         let _ = env::set_current_dir(cwd);
     }
     let args: Vec<String> = env::args().skip(1).collect();
     let mut out = Vec::new();
-    match run(&args, &mut out) {
-        Ok(()) => {
-            let _ = io::stdout().write_all(&out);
-            ExitCode::SUCCESS
+    let code = match run(&args, &mut out) {
+        Ok(()) => 0,
+        Err(e) => report(e.as_ref()),
+    };
+    let _ = io::stdout().write_all(&out);
+    let _ = io::stdout().flush();
+    // `exit_with_code` is the only way to return a code other than 0 or 1 from a
+    // wasi:cli/run guest: returning `ExitCode` collapses every failure to 1.
+    wasi::cli::exit::exit_with_code(code);
+}
+
+/// Prints the error the way native git does and returns its exit code.
+fn report(e: &(dyn std::error::Error + 'static)) -> u8 {
+    if let Some(refusal) = e.downcast_ref::<Refusal>() {
+        if let Refusal::Message(_) = refusal {
+            eprintln!("{refusal}");
         }
-        Err(e) => {
-            let _ = io::stdout().write_all(&out);
-            if let Some(refusal) = e.downcast_ref::<Refusal>() {
-                if let Refusal::Message(_) = refusal {
-                    eprintln!("{refusal}");
-                }
-                return ExitCode::from(1);
-            }
-            eprintln!("fatal: {e}");
-            ExitCode::from(128)
-        }
+        return 1;
     }
+    if e.is::<OptionError>() {
+        eprintln!("error: {e}");
+        return 128;
+    }
+    eprintln!("fatal: {e}");
+    128
 }
 
 fn run(args: &[String], out: &mut Vec<u8>) -> Result<()> {
@@ -362,15 +382,37 @@ fn cmd_log(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// The commit limit native git's `log` takes from `-n <n>`, `-n<n>`, `-<n>` or
+/// `--max-count=<n>`. The last one wins. A value that is not a non-negative count shows
+/// nothing (`-n foo`, `-n 0`), and a negative one means no limit (`-n -1`).
 fn parse_count(args: &[String]) -> Result<Option<usize>> {
+    let mut limit: Option<usize> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a == "-n" {
-            let v = it.next().ok_or("switch `n' requires a value")?;
-            return Ok(Some(v.parse()?));
+        let value = if a == "-n" || a == "--max-count" {
+            Some(
+                it.next()
+                    .ok_or_else(|| OptionError("-n requires an argument".into()))?
+                    .as_str(),
+            )
+        } else if let Some(v) = a.strip_prefix("--max-count=") {
+            Some(v)
+        } else if let Some(v) = a.strip_prefix("-n") {
+            Some(v)
+        } else if a.len() > 1 && a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()) {
+            Some(&a[1..])
+        } else {
+            None
+        };
+        if let Some(v) = value {
+            limit = match v.parse::<i64>() {
+                Ok(n) if n < 0 => None,
+                Ok(n) => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+                Err(_) => Some(0),
+            };
         }
     }
-    Ok(None)
+    Ok(limit)
 }
 
 fn write_oneline(commit: &Commit, out: &mut Vec<u8>) -> Result<()> {
@@ -574,7 +616,7 @@ fn now_unix() -> i64 {
 /// Parses the `<unix-seconds> <+|-HHMM>` and ISO 8601 `YYYY-MM-DDTHH:MM:SS+HH:MM` forms
 /// that git accepts for `GIT_*_DATE`.
 fn parse_git_date(s: &str) -> Result<Time> {
-    if s.contains('T') {
+    if s.as_bytes().get(4) == Some(&b'-') {
         return parse_iso_date(s);
     }
     let mut parts = s.split_whitespace();
@@ -602,30 +644,44 @@ fn parse_git_date(s: &str) -> Result<Time> {
     Ok(Time::new(secs, offset))
 }
 
+/// Parses `YYYY-MM-DD`, then `T` or a space, then `HH:MM:SS`, then a zone of `Z`, `+HH:MM`,
+/// `-HHMM` and the like. The zone's offset is kept on the returned time, so the commit
+/// records the same local time and offset native git writes.
 fn parse_iso_date(s: &str) -> Result<Time> {
     let invalid = || format!("invalid date '{s}'");
-    let (date, rest) = s.split_once('T').ok_or_else(invalid)?;
+    let (date, rest) = s.split_once(['T', ' ']).ok_or_else(invalid)?;
     let (clock, zone) = rest.split_at_checked(8).ok_or_else(invalid)?;
     let [year, month, day] = parse_fields::<3>(date, '-').ok_or_else(invalid)?;
     let [hour, min, sec] = parse_fields::<3>(clock, ':').ok_or_else(invalid)?;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return Err(invalid().into());
     }
-    let offset = match zone.as_bytes() {
-        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
-            let digits = [*h1, *h2, *m1, *m2].map(|b| b.wrapping_sub(b'0'));
-            if digits.iter().any(|&d| d > 9) {
-                return Err(invalid().into());
-            }
-            let hours = i64::from(digits[0] * 10 + digits[1]);
-            let mins = i64::from(digits[2] * 10 + digits[3]);
-            let sign = if *sign == b'-' { -1 } else { 1 };
-            sign * (hours * 60 + mins)
-        }
-        _ => return Err(invalid().into()),
-    };
+    let offset = parse_zone_minutes(zone.trim_start()).ok_or_else(invalid)?;
     let local = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + min * 60 + sec;
     Ok(Time::new(local - offset * 60, offset as i32))
+}
+
+/// Offset in minutes for `Z`, `+HH:MM`, `-HHMM` and the like; `None` if malformed.
+fn parse_zone_minutes(zone: &str) -> Option<i64> {
+    if zone == "Z" {
+        return Some(0);
+    }
+    let (sign, digits) = match zone.as_bytes() {
+        [b'+', rest @ ..] => (1, rest),
+        [b'-', rest @ ..] => (-1, rest),
+        _ => return None,
+    };
+    let (hh, mm) = match digits {
+        [h1, h2, b':', m1, m2] | [h1, h2, m1, m2]
+            if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) =>
+        {
+            ([*h1, *h2], [*m1, *m2])
+        }
+        _ => return None,
+    };
+    let hours = std::str::from_utf8(&hh).ok()?.parse::<i64>().ok()?;
+    let mins = std::str::from_utf8(&mm).ok()?.parse::<i64>().ok()?;
+    Some(sign * (hours * 60 + mins))
 }
 
 /// Splits `s` on `sep` into exactly `N` unsigned integers, or `None` if any field is not one.

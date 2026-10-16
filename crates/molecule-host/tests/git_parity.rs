@@ -55,6 +55,14 @@ const SCRIPT: &[Step] = &[
     git(&["log"]),
     git(&["log", "--oneline"]),
     git(&["log", "-n", "1"]),
+    git(&["log", "-n1", "--oneline"]),
+    git(&["log", "-1", "--oneline"]),
+    git(&["log", "-n", "-1", "--oneline"]),
+    git(&["log", "--max-count=1", "--oneline"]),
+    git(&["log", "-n", "foo"]),
+    git(&["log", "-n=1", "--oneline"]),
+    git(&["log", "-n", "1", "-n", "2", "--oneline"]),
+    git(&["log", "-n"]),
     git(&["show", "HEAD"]),
     Step::Edit {
         path: "sub/d.txt",
@@ -77,21 +85,21 @@ const SCRIPT: &[Step] = &[
     git(&["status", "--porcelain"]),
 ];
 
-fn identity() -> Vec<(String, String)> {
+fn identity(author_date: &str, committer_date: &str) -> Vec<(String, String)> {
     [
         ("GIT_AUTHOR_NAME", "Molecule Test"),
         ("GIT_AUTHOR_EMAIL", "test@molecule.invalid"),
-        ("GIT_AUTHOR_DATE", AUTHOR_DATE),
+        ("GIT_AUTHOR_DATE", author_date),
         ("GIT_COMMITTER_NAME", "Molecule Committer"),
         ("GIT_COMMITTER_EMAIL", "committer@molecule.invalid"),
-        ("GIT_COMMITTER_DATE", COMMITTER_DATE),
+        ("GIT_COMMITTER_DATE", committer_date),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect()
 }
 
-fn run_native(dir: &Path, home: &Path, args: &[&str]) -> CommandOutput {
+fn run_native(dir: &Path, home: &Path, args: &[&str], dates: (&str, &str)) -> CommandOutput {
     let out = StdCommand::new("git")
         .current_dir(dir)
         .args(["-c", "init.defaultBranch=master"])
@@ -101,7 +109,7 @@ fn run_native(dir: &Path, home: &Path, args: &[&str]) -> CommandOutput {
         .env("HOME", home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .envs(identity())
+        .envs(identity(dates.0, dates.1))
         .output()
         .expect("run native git");
     CommandOutput {
@@ -116,11 +124,12 @@ async fn run_component(
     workspace: &Workspace,
     cwd: &str,
     args: &[&str],
+    dates: (&str, &str),
 ) -> CommandOutput {
     let spec = CommandSpec {
         name: "git".into(),
         args: args.iter().map(|s| s.to_string()).collect(),
-        env: identity(),
+        env: identity(dates.0, dates.1),
         cwd: cwd.into(),
         stdin: vec![],
     };
@@ -174,8 +183,9 @@ async fn git_component_matches_native_git_byte_for_byte() -> anyhow::Result<()> 
                 } else {
                     ("/work".to_string(), native_dir.clone())
                 };
-                let comp = run_component(&registry, &comp_ws, &comp_cwd, args).await;
-                let native = run_native(&native_cwd, native_home.path(), args);
+                let dates = (AUTHOR_DATE, COMMITTER_DATE);
+                let comp = run_component(&registry, &comp_ws, &comp_cwd, args, dates).await;
+                let native = run_native(&native_cwd, native_home.path(), args, dates);
                 assert_eq!(
                     normalise(&comp.stdout, "/work"),
                     normalise(&native.stdout, &native_dir.display().to_string()),
@@ -188,6 +198,53 @@ async fn git_component_matches_native_git_byte_for_byte() -> anyhow::Result<()> 
                 );
                 assert_eq!(comp.code, native.code, "exit code diverged for {args:?}");
             }
+        }
+    }
+    Ok(())
+}
+
+/// Every `GIT_*_DATE` form native git accepts must yield the same commit hash as native.
+const DATE_FORMS: &[&str] = &[
+    "2024-01-02T03:04:05+00:00",
+    "2024-01-02T03:04:05Z",
+    "2024-01-02 03:04:05 +0000",
+    "2024-01-02 03:04:05 +0530",
+    "2024-01-02T03:04:05-0700",
+    "1704164645 +0000",
+    "@1704164645 -0130",
+    "1704164645",
+];
+
+#[tokio::test]
+async fn git_component_commit_hashes_match_native_for_each_date_form() -> anyhow::Result<()> {
+    if StdCommand::new("git").arg("--version").output().is_err() {
+        eprintln!("skipping: native git is not installed");
+        return Ok(());
+    }
+    if require_component("git").is_none() {
+        eprintln!("skipping: git component is not built");
+        return Ok(());
+    }
+    let registry = Registry::load(&components_dir().expect("components dir"))?;
+    let native_home = tempfile::tempdir()?;
+
+    for date in DATE_FORMS {
+        let dates = (*date, *date);
+        let (_comp_root, comp_ws) = temp_workspace();
+        let (_native_root, native_ws) = temp_workspace();
+        let native_dir = native_ws.root().to_path_buf();
+        std::fs::write(comp_ws.root().join("a.txt"), "one\n")?;
+        std::fs::write(native_dir.join("a.txt"), "one\n")?;
+
+        for args in [&["init"][..], &["add", "a.txt"], &["commit", "-m", "dated"]] {
+            let comp = run_component(&registry, &comp_ws, "/work", args, dates).await;
+            let native = run_native(&native_dir, native_home.path(), args, dates);
+            assert_eq!(
+                normalise(&comp.stdout, "/work"),
+                normalise(&native.stdout, &native_dir.display().to_string()),
+                "stdout diverged for {args:?} with date {date:?}"
+            );
+            assert_eq!(comp.code, native.code, "exit code diverged for {args:?} with date {date:?}");
         }
     }
     Ok(())
