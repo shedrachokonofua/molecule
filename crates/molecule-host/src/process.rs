@@ -1,13 +1,13 @@
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::AsyncWrite;
 use wasmtime::Store;
 use wasmtime::component::{Linker, ResourceTable};
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
-use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
+use wasmtime_wasi::p2::pipe::MemoryInputPipe;
 use wasmtime_wasi::{I32Exit, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::limits::{Limits, MemoryLimiter};
@@ -17,10 +17,10 @@ use crate::workspace::Workspace;
 // Re-export WIT OutputChunk
 pub use crate::bindings::molecule::process::spawn::OutputChunk;
 
-/// Bytes of stdout and of stderr that `run_command` and `run_command_with_limits` buffer.
-///
-/// A guest write past this cap fails the command with exit code `-1`, and the output
-/// buffered so far is still returned in the `CommandOutput`.
+/// Bytes each of stdout and stderr may buffer for the direct command entry points
+/// (`run_command`, `run_command_with_limits`, `run_command_with_options`). The cap is per
+/// stream. A guest write past it fails the command with exit code `-1`; the bytes up to
+/// the cap are still returned in the `CommandOutput`.
 pub const OUTPUT_CAP_BYTES: usize = 10 * 1024 * 1024;
 
 /// Specification for a command execution.
@@ -87,6 +87,8 @@ impl WasiView for CommandStoreState {
 }
 
 /// Run a command using default limits.
+///
+/// Output is capped at [`OUTPUT_CAP_BYTES`] per stream; a command that exceeds it exits with `-1`.
 pub async fn run_command(
     registry: &Registry,
     workspace: &Workspace,
@@ -96,6 +98,8 @@ pub async fn run_command(
 }
 
 /// Run a command using explicit limits.
+///
+/// Output is capped at [`OUTPUT_CAP_BYTES`] per stream; a command that exceeds it exits with `-1`.
 pub async fn run_command_with_limits(
     registry: &Registry,
     workspace: &Workspace,
@@ -106,12 +110,33 @@ pub async fn run_command_with_limits(
 }
 
 /// Run a command with explicit limits and optional skills dir preopen.
+///
+/// Output is capped at [`OUTPUT_CAP_BYTES`] per stream; a command that exceeds it exits with `-1`.
 pub async fn run_command_with_options(
     registry: &Registry,
     workspace: &Workspace,
     spec: &CommandSpec,
     limits: &Limits,
     skills_dir: Option<&Path>,
+) -> anyhow::Result<CommandOutput> {
+    run_command_capped(
+        registry,
+        workspace,
+        spec,
+        limits,
+        skills_dir,
+        OUTPUT_CAP_BYTES,
+    )
+    .await
+}
+
+async fn run_command_capped(
+    registry: &Registry,
+    workspace: &Workspace,
+    spec: &CommandSpec,
+    limits: &Limits,
+    skills_dir: Option<&Path>,
+    output_cap: usize,
 ) -> anyhow::Result<CommandOutput> {
     let component = match registry.get(&spec.name) {
         Some(c) => c,
@@ -141,8 +166,8 @@ pub async fn run_command_with_options(
     builder.stdin(MemoryInputPipe::new(spec.stdin.clone()));
 
     // Configure stdout & stderr
-    let stdout_pipe = MemoryOutputPipe::new(OUTPUT_CAP_BYTES);
-    let stderr_pipe = MemoryOutputPipe::new(OUTPUT_CAP_BYTES);
+    let stdout_pipe = CapturePipe::new(output_cap);
+    let stderr_pipe = CapturePipe::new(output_cap);
     builder.stdout(stdout_pipe.clone());
     builder.stderr(stderr_pipe.clone());
 
@@ -172,31 +197,95 @@ pub async fn run_command_with_options(
             .await?;
     let run_res = command.wasi_cli_run().call_run(&mut store).await;
 
+    let overflowed = stdout_pipe.refused() || stderr_pipe.refused();
     let code = match run_res {
+        _ if overflowed => -1,
         Ok(Ok(())) => 0,
         Ok(Err(())) => 1,
-        Err(err) => {
-            if let Some(exit) = err.downcast_ref::<I32Exit>() {
-                exit.0
-            } else if output_overflowed(&stdout_pipe) || output_overflowed(&stderr_pipe) {
-                -1
-            } else {
-                return Err(err.into());
-            }
-        }
+        Err(err) => match err.downcast_ref::<I32Exit>() {
+            Some(exit) => exit.0,
+            None => return Err(err.into()),
+        },
     };
 
     Ok(CommandOutput {
-        stdout: stdout_pipe.contents().to_vec(),
-        stderr: stderr_pipe.contents().to_vec(),
+        stdout: stdout_pipe.contents(),
+        stderr: stderr_pipe.contents(),
         code,
     })
 }
 
-/// A guest write past the cap traps inside the pipe, which surfaces as an ordinary
-/// trap from `call_run`. A full buffer identifies that case without matching error text.
-fn output_overflowed(pipe: &MemoryOutputPipe) -> bool {
-    pipe.contents().len() >= OUTPUT_CAP_BYTES
+/// Stdout or stderr of a direct command: keeps the first `cap` bytes and refuses the rest.
+///
+/// The refusal is recorded because a guest that ignores the error still exits normally,
+/// and its truncated output must not be reported as a success.
+#[derive(Clone)]
+struct CapturePipe(Arc<CaptureBuffer>);
+
+struct CaptureBuffer {
+    cap: usize,
+    bytes: Mutex<Vec<u8>>,
+    refused: AtomicBool,
+}
+
+impl CapturePipe {
+    fn new(cap: usize) -> Self {
+        Self(Arc::new(CaptureBuffer {
+            cap,
+            bytes: Mutex::new(Vec::new()),
+            refused: AtomicBool::new(false),
+        }))
+    }
+
+    fn contents(&self) -> Vec<u8> {
+        self.0.bytes.lock().expect("capture buffer lock").clone()
+    }
+
+    fn refused(&self) -> bool {
+        self.0.refused.load(Ordering::Relaxed)
+    }
+}
+
+impl AsyncWrite for CapturePipe {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let mut bytes = self.0.bytes.lock().expect("capture buffer lock");
+        let n = buf.len().min(self.0.cap - bytes.len());
+        bytes.extend_from_slice(&buf[..n]);
+        if n < buf.len() {
+            self.0.refused.store(true, Ordering::Relaxed);
+        }
+        if n == 0 {
+            return Poll::Ready(Err(std::io::Error::other("command output cap exceeded")));
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl IsTerminal for CapturePipe {
+    fn is_terminal(&self) -> bool {
+        false
+    }
+}
+
+impl StdoutStream for CapturePipe {
+    fn async_stream(&self) -> Box<dyn AsyncWrite + Send + Sync> {
+        Box::new(self.clone())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -640,10 +729,25 @@ mod tests {
 use std::io::Write;
 
 fn main() {
-    let chunk = [b'x'; 64 * 1024];
-    let mut out = std::io::stdout().lock();
-    for _ in 0..(11 * 1024 / 64) {
-        out.write_all(&chunk).expect("write");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let to_stderr = args.iter().any(|a| a == "stderr");
+    let chunk_len: usize = args
+        .iter()
+        .find_map(|a| a.strip_prefix("chunk="))
+        .map_or(64 * 1024, |n| n.parse().expect("chunk size"));
+    let mut offset = 0usize;
+    while offset < 11 * 1024 * 1024 {
+        let chunk: Vec<u8> = (offset..offset + chunk_len).map(|i| i as u8).collect();
+        // A refused write is ignored so the guest reaches the exit below.
+        let _ = if to_stderr {
+            std::io::stderr().write_all(&chunk)
+        } else {
+            std::io::stdout().write_all(&chunk)
+        };
+        offset += chunk_len;
+    }
+    if args.iter().any(|a| a == "exit") {
+        std::process::exit(0);
     }
 }
 "#,
@@ -665,21 +769,81 @@ fn main() {
         (temp, registry)
     }
 
+    /// The flood guest writes byte `p as u8` at stream offset `p`, so a retained prefix is checkable.
+    fn flood_prefix(len: usize) -> Vec<u8> {
+        (0..len).map(|p| p as u8).collect()
+    }
+
+    fn flood_workspace(dir: &std::path::Path) -> Workspace {
+        Workspace::new(
+            dir.to_path_buf(),
+            crate::workspace::WorkspaceMode::ReadWrite,
+        )
+    }
+
     #[tokio::test]
     async fn test_direct_command_keeps_output_past_cap() {
         let (_temp, registry) = flood_registry();
         let work = tempfile::tempdir().expect("tempdir");
-        let workspace = Workspace::new(
-            work.path().to_path_buf(),
-            crate::workspace::WorkspaceMode::ReadWrite,
-        );
+        let workspace = flood_workspace(work.path());
         let spec = CommandSpec::new("flood", Vec::<String>::new());
 
         let output = run_command(&registry, &workspace, &spec)
             .await
             .expect("output past the cap must not fail the whole command");
-        assert_eq!(output.stdout.len(), OUTPUT_CAP_BYTES);
-        assert_ne!(output.code, 0, "truncated output must not report success");
+        assert_eq!(output.code, -1, "output past the cap must fail the command");
+        assert_eq!(output.stdout, flood_prefix(OUTPUT_CAP_BYTES));
+        assert!(output.stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_direct_command_straddling_write_keeps_fitting_prefix() {
+        let (_temp, registry) = flood_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let workspace = flood_workspace(work.path());
+        // The fourth 300-byte write (900..1200) straddles the 1000-byte cap.
+        let spec = CommandSpec::new("flood", ["chunk=300"]);
+
+        let output =
+            run_command_capped(&registry, &workspace, &spec, &Limits::default(), None, 1000)
+                .await
+                .expect("a straddling write past the cap must not fail the whole command");
+        assert_eq!(output.code, -1);
+        assert_eq!(output.stdout, flood_prefix(1000));
+    }
+
+    #[tokio::test]
+    async fn test_direct_command_ignored_refusal_still_fails() {
+        let (_temp, registry) = flood_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let workspace = flood_workspace(work.path());
+        // The guest swallows refused writes and exits 0, so only the overflow flag can fail it.
+        let spec = CommandSpec::new("flood", ["chunk=300", "exit"]);
+
+        let output =
+            run_command_capped(&registry, &workspace, &spec, &Limits::default(), None, 1000)
+                .await
+                .expect("a refused write must not fail the whole command");
+        assert_eq!(
+            output.code, -1,
+            "a silently truncated run must not report success"
+        );
+        assert_eq!(output.stdout, flood_prefix(1000));
+    }
+
+    #[tokio::test]
+    async fn test_direct_command_stderr_overflow_fails() {
+        let (_temp, registry) = flood_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let workspace = flood_workspace(work.path());
+        let spec = CommandSpec::new("flood", ["stderr"]);
+
+        let output = run_command(&registry, &workspace, &spec)
+            .await
+            .expect("stderr past the cap must not fail the whole command");
+        assert_eq!(output.code, -1);
+        assert_eq!(output.stderr, flood_prefix(OUTPUT_CAP_BYTES));
+        assert!(output.stdout.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
