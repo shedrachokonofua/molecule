@@ -1,9 +1,9 @@
 """CPython as a wasi:cli/command component, pre-initialised by componentize-py.
 
 componentize-py snapshots the interpreter after the imports below, and only
-modules imported by then are available at run time, so every reachable module
-is imported here. Modules that cannot load on WASI are skipped, and `__main__`
-modules are skipped because importing them runs their entry point.
+modules imported by then are available at run time. The frozen stdlib is walked
+and every module imported here, so `import` works for all of it at run time.
+`__main__` modules are skipped because importing them runs their entry point.
 """
 import importlib
 import pkgutil

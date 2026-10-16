@@ -1,7 +1,8 @@
 //! Satisfies every `wasi:sockets` import of a component with access-denied stubs.
 //!
-//! No constructor here ever yields a socket resource, so no guest can hold one and
-//! the `subscribe` methods, which need a live resource, are unreachable.
+//! The only resource handed out is `network`, which grants no connectivity on its own.
+//! Every constructor of a socket, stream or resolver returns access-denied, so no guest
+//! can hold one, and their `subscribe` methods are unreachable.
 
 wit_bindgen::generate!({
     path: "wit",
