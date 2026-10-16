@@ -1,0 +1,5 @@
+package molecule:python3;
+
+world python3 {
+    include molecule:agent/command@0.1.0;
+}
