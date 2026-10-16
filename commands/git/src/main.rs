@@ -5,7 +5,8 @@
 //! not execute them, and nothing here calls one.
 
 use git2::{
-    BranchType, Commit, Delta, DiffFormat, DiffOptions, ErrorCode, IndexAddOption, Oid, Repository,
+    BranchType, CheckoutNotificationType, Commit, Delta, DiffFormat, DiffOptions, ErrorCode,
+    IndexAddOption, Oid, Repository,
     RepositoryInitOptions, Signature, Sort, Status, StatusOptions, Time,
 };
 use std::env;
@@ -14,6 +15,29 @@ use std::path::Path;
 use std::process::ExitCode;
 
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
+
+/// A checkout that native git refuses because local changes would be overwritten. Native
+/// reports it as an error (exit 1) rather than a fatal (exit 128).
+#[derive(Debug)]
+struct CheckoutConflict(Vec<String>);
+
+impl std::fmt::Display for CheckoutConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "error: Your local changes to the following files would be overwritten by checkout:"
+        )?;
+        for path in &self.0 {
+            writeln!(f, "\t{path}")?;
+        }
+        write!(
+            f,
+            "Please commit your changes or stash them before you switch branches.\nAborting"
+        )
+    }
+}
+
+impl std::error::Error for CheckoutConflict {}
 
 fn main() -> ExitCode {
     if let Some(cwd) = wasi::cli::environment::initial_cwd() {
@@ -28,6 +52,10 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             let _ = io::stdout().write_all(&out);
+            if e.is::<CheckoutConflict>() {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
             eprintln!("fatal: {e}");
             ExitCode::from(128)
         }
@@ -622,18 +650,49 @@ fn cmd_checkout(args: &[String]) -> Result<()> {
         [name] => (false, name.as_str()),
         _ => return Err("usage: checkout [-b] <branch>".into()),
     };
+    let refname = format!("refs/heads/{name}");
+    let current = repo.head().ok().and_then(|h| h.shorthand().map(str::to_string));
     if create {
-        let head = repo.head()?.peel_to_commit()?;
-        repo.branch(name, &head, false)?;
+        match repo.head() {
+            Ok(head) => {
+                let commit = head.peel_to_commit()?;
+                repo.branch(name, &commit, false)?;
+            }
+            Err(e) if e.code() == ErrorCode::UnbornBranch => {
+                repo.reference_symbolic("HEAD", &refname, true, "checkout: create unborn branch")?;
+                eprintln!("Switched to a new branch '{name}'");
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let target = repo.find_reference(&refname)?.peel_to_commit()?;
+    let conflicts = std::cell::RefCell::new(Vec::new());
+    let checked_out = {
+        let mut co = git2::build::CheckoutBuilder::new();
+        co.safe()
+            .notify_on(CheckoutNotificationType::CONFLICT)
+            .notify(|_, path, _, _, _| {
+                conflicts
+                    .borrow_mut()
+                    .extend(path.map(|p| p.display().to_string()));
+                false
+            });
+        repo.checkout_tree(target.as_object(), Some(&mut co))
+    };
+    let conflicts = conflicts.into_inner();
+    if !conflicts.is_empty() {
+        return Err(CheckoutConflict(conflicts).into());
+    }
+    checked_out?;
+    repo.set_head(&refname)?;
+    if create {
         eprintln!("Switched to a new branch '{name}'");
+    } else if current.as_deref() == Some(name) {
+        eprintln!("Already on '{name}'");
     } else {
         eprintln!("Switched to branch '{name}'");
     }
-    let refname = format!("refs/heads/{name}");
-    repo.set_head(&refname)?;
-    let mut co = git2::build::CheckoutBuilder::new();
-    co.safe();
-    repo.checkout_head(Some(&mut co))?;
     Ok(())
 }
 
