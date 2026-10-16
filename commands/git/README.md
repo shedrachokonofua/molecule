@@ -27,7 +27,8 @@ dates in unix-seconds or ISO 8601 form. Hooks never run.
    each sha256 in `pins.env`;
 2. applies `patches/git2-wasi.patch` to git2 and `apply.sh` to libgit2;
 3. builds libgit2 with wasi-sdk 27 (via `tools/fetch-tool.sh`) into a prefix;
-4. builds the component with rustc's default `wasm32-wasip2` linker.
+4. builds the component with rustc's default `wasm32-wasip2` linker, then fails if
+   the artifact imports `wasi:sockets`.
 
 wasi-sdk only compiles libgit2 and supplies the `libwasi-emulated-*.a`
 archives. Its clang is not the final linker: it links `wasi:sockets` imports

@@ -109,4 +109,13 @@ cargo build --manifest-path "$HERE/Cargo.toml" --release --target wasm32-wasip2
 COMPONENTS="$REPO_ROOT/target/components"
 mkdir -p "$COMPONENTS"
 cp "$TARGET/wasm32-wasip2/release/git.wasm" "$COMPONENTS/git.wasm"
+
+# The molecule host links no wasi:sockets. Component import names are stored as plain
+# UTF-8, so a byte search finds one; the artifact must exist for the search to mean anything.
+[[ -s "$COMPONENTS/git.wasm" ]] || { echo "git.wasm missing or empty" >&2; exit 1; }
+if grep -aq "wasi:sockets" "$COMPONENTS/git.wasm"; then
+  echo "git.wasm imports wasi:sockets; the molecule host cannot link it" >&2
+  exit 1
+fi
+
 echo "built $COMPONENTS/git.wasm ($(wc -c < "$COMPONENTS/git.wasm") bytes)"
