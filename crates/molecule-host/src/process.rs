@@ -197,6 +197,8 @@ async fn run_command_capped(
             .await?;
     let run_res = command.wasi_cli_run().call_run(&mut store).await;
 
+    // Checked first: a guest may swallow a refused write and still exit 0 or I32Exit(0),
+    // and a trap after the cap is also a truncated run. Neither may report success.
     let overflowed = stdout_pipe.refused() || stderr_pipe.refused();
     let code = match run_res {
         _ if overflowed => -1,
