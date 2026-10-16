@@ -26,7 +26,11 @@ type ShellExt = ShellExtensionsImpl<CommandErrorFormatter>;
 pub struct CommandErrorFormatter;
 
 impl ErrorFormatter for CommandErrorFormatter {
-    fn format_error(&self, error: &Error, shell: &Shell<impl brush_core::extensions::ShellExtensions>) -> String {
+    fn format_error(
+        &self,
+        error: &Error,
+        shell: &Shell<impl brush_core::extensions::ShellExtensions>,
+    ) -> String {
         let _ = shell;
         match error.kind() {
             ErrorKind::CommandNotFound(name) => format!("{name}: command not found\n"),
@@ -151,7 +155,8 @@ impl BashSession {
     /// Build a shell rooted at `working_dir`, with every host command
     /// registered as a forwarding builtin.
     pub async fn new(host: Arc<dyn CommandHost>, working_dir: &Path) -> Result<Self, String> {
-        let mut builtins = brush_builtins::default_builtins::<ShellExt>(brush_builtins::BuiltinSet::BashMode);
+        let mut builtins =
+            brush_builtins::default_builtins::<ShellExt>(brush_builtins::BuiltinSet::BashMode);
         for name in host.commands() {
             if is_reserved(&name) || builtins.contains_key(&name) {
                 continue;
@@ -178,9 +183,18 @@ impl BashSession {
         let stdout = CaptureFile::new(&dir);
         let stderr = CaptureFile::new(&dir);
         let mut params = ExecutionParameters::default();
-        params.set_fd(brush_core::openfiles::OpenFiles::STDIN_FD, empty_stdin(&dir)?);
-        params.set_fd(brush_core::openfiles::OpenFiles::STDOUT_FD, stdout.open()?.into());
-        params.set_fd(brush_core::openfiles::OpenFiles::STDERR_FD, stderr.open()?.into());
+        params.set_fd(
+            brush_core::openfiles::OpenFiles::STDIN_FD,
+            empty_stdin(&dir)?,
+        );
+        params.set_fd(
+            brush_core::openfiles::OpenFiles::STDOUT_FD,
+            stdout.open()?.into(),
+        );
+        params.set_fd(
+            brush_core::openfiles::OpenFiles::STDERR_FD,
+            stderr.open()?.into(),
+        );
 
         ACTIVE_HOST.with(|h| *h.borrow_mut() = Some(self.host.clone()));
         let _guard = ActiveHostGuard;
@@ -258,13 +272,17 @@ fn forward_command(
             .collect();
 
         let stdin = read_all(context.stdin());
-        let host = ACTIVE_HOST
-            .with(|h| h.borrow().clone())
-            .ok_or_else(|| brush_core::error::Error::from(brush_core::ErrorKind::CommandNotFound(name.clone())))?;
+        let host = ACTIVE_HOST.with(|h| h.borrow().clone()).ok_or_else(|| {
+            brush_core::error::Error::from(brush_core::ErrorKind::CommandNotFound(name.clone()))
+        })?;
         let output = host
             .spawn(&name, argv, env, cwd, stdin)
             .await
-            .map_err(|e| brush_core::error::Error::from(brush_core::ErrorKind::CommandNotFound(format!("{name}: {e}"))))?;
+            .map_err(|e| {
+                brush_core::error::Error::from(brush_core::ErrorKind::CommandNotFound(format!(
+                    "{name}: {e}"
+                )))
+            })?;
 
         let mut out = context.stdout();
         std::io::Write::write_all(&mut out, &output.stdout)?;
@@ -382,7 +400,9 @@ mod tests {
                 )]),
                 ..Default::default()
             });
-            let mut session = BashSession::new(host.clone(), Path::new("/tmp")).await.unwrap();
+            let mut session = BashSession::new(host.clone(), Path::new("/tmp"))
+                .await
+                .unwrap();
             let out = session.run("cd /var && tool a b").await.unwrap();
             assert_eq!(out.stdout, "from tool\n");
             assert_eq!(out.exit_code, 3);
@@ -401,7 +421,10 @@ mod tests {
             let mut session = BashSession::new(host, Path::new("/tmp")).await.unwrap();
             let out = session.run("definitely_not_a_command_xyz").await.unwrap();
             assert_eq!(out.exit_code, 127);
-            assert!(out.stderr.contains("definitely_not_a_command_xyz: command not found"));
+            assert!(
+                out.stderr
+                    .contains("definitely_not_a_command_xyz: command not found")
+            );
         });
     }
 }
