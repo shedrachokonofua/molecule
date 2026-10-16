@@ -150,12 +150,10 @@ async fn run_component(
 }
 
 /// The init message names the absolute repository path, which differs between the twin
-/// directories (the component sees its guest `/work`, native git the host temp dir).
-/// Both spellings map to one token, and native's trailing slash is dropped.
+/// directories (the component sees its guest `/work`, native git the host temp dir), so
+/// that path becomes one token. Everything else, including the trailing slash, is compared.
 fn normalise(bytes: &[u8], repo_dir: &str) -> String {
-    String::from_utf8_lossy(bytes)
-        .replace("/.git/", "/.git")
-        .replace(repo_dir, "<REPO>")
+    String::from_utf8_lossy(bytes).replace(repo_dir, "<REPO>")
 }
 
 #[tokio::test]
