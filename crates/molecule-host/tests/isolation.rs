@@ -21,8 +21,8 @@ fn load_coreutils() -> Option<Registry> {
     Some(Registry::load(&dir).expect("load component registry"))
 }
 
-/// Runs `name args...` with the guest's working directory at `/work`, the workspace
-/// root the host preopens.
+/// Guest paths are absolute under `/work`: the guest's working directory stays at `/`
+/// because `CommandSpec::cwd` does not change it.
 async fn run(
     registry: &Registry,
     workspace: &Workspace,
@@ -35,10 +35,6 @@ async fn run(
         &CommandSpec::new(name, args.iter().copied()),
     )
     .await
-}
-
-fn guest_path(file: &str) -> String {
-    format!("/work/{file}")
 }
 
 fn path_str(path: &Path) -> &str {
@@ -92,7 +88,7 @@ async fn reads_outside_the_workspace_are_denied() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_runs_cannot_see_each_others_files() -> anyhow::Result<()> {
     let Some(registry) = COREUTILS.as_ref() else {
         return Ok(());
@@ -101,28 +97,40 @@ async fn concurrent_runs_cannot_see_each_others_files() -> anyhow::Result<()> {
     let (_dir_b, ws_b) = temp_workspace();
     std::fs::write(ws_a.root().join("a-secret.txt"), "alpha\n")?;
     std::fs::write(ws_b.root().join("b-secret.txt"), "bravo\n")?;
-    let a_secret_file = ws_a.root().join("a-secret.txt");
-    let b_secret_file = ws_b.root().join("b-secret.txt");
-    let a_host_secret = [path_str(&a_secret_file)];
-    let b_host_secret = [path_str(&b_secret_file)];
-    let a_host_dir = [path_str(ws_a.root())];
-    let b_host_dir = [path_str(ws_b.root())];
+    let a_secret = ws_a.root().join("a-secret.txt");
+    let b_secret = ws_b.root().join("b-secret.txt");
+    let a_dir = ws_a.root().to_path_buf();
+    let b_dir = ws_b.root().to_path_buf();
 
-    let (a_list, b_list, a_lists_b, b_lists_a, a_reads_b, b_reads_a) = tokio::join!(
-        run(registry, &ws_a, "ls", &["/work"]),
-        run(registry, &ws_b, "ls", &["/work"]),
-        run(registry, &ws_a, "ls", &b_host_dir),
-        run(registry, &ws_b, "ls", &a_host_dir),
-        run(registry, &ws_a, "cat", &b_host_secret),
-        run(registry, &ws_b, "cat", &a_host_secret),
-    );
+    let a_lists_b = tokio::spawn({
+        let (registry, ws) = (registry.clone(), ws_a.clone());
+        let target = path_str(&b_dir).to_owned();
+        async move { run(&registry, &ws, "ls", &[&target]).await }
+    });
+    let b_lists_a = tokio::spawn({
+        let (registry, ws) = (registry.clone(), ws_b.clone());
+        let target = path_str(&a_dir).to_owned();
+        async move { run(&registry, &ws, "ls", &[&target]).await }
+    });
+    let a_reads_b = tokio::spawn({
+        let (registry, ws) = (registry.clone(), ws_a.clone());
+        let target = path_str(&b_secret).to_owned();
+        async move { run(&registry, &ws, "cat", &[&target]).await }
+    });
+    let b_reads_a = tokio::spawn({
+        let (registry, ws) = (registry.clone(), ws_b.clone());
+        let target = path_str(&a_secret).to_owned();
+        async move { run(&registry, &ws, "cat", &[&target]).await }
+    });
+    let a_list = run(registry, &ws_a, "ls", &["/work"]).await?;
+    let b_list = run(registry, &ws_b, "ls", &["/work"]).await?;
 
-    assert_eq!(a_list?.stdout, b"a-secret.txt\n");
-    assert_eq!(b_list?.stdout, b"b-secret.txt\n");
-    assert_denied(&a_lists_b?, b"b-secret.txt");
-    assert_denied(&b_lists_a?, b"a-secret.txt");
-    assert_denied(&a_reads_b?, b"bravo");
-    assert_denied(&b_reads_a?, b"alpha");
+    assert_eq!(a_list.stdout, b"a-secret.txt\n");
+    assert_eq!(b_list.stdout, b"b-secret.txt\n");
+    assert_denied(&a_lists_b.await??, b"b-secret.txt");
+    assert_denied(&b_lists_a.await??, b"a-secret.txt");
+    assert_denied(&a_reads_b.await??, b"bravo");
+    assert_denied(&b_reads_a.await??, b"alpha");
     Ok(())
 }
 
@@ -166,14 +174,11 @@ async fn ls_and_cat_show_workspace_files() -> anyhow::Result<()> {
     let (_dir, ws) = temp_workspace();
     std::fs::write(ws.root().join("a.txt"), "alpha\n")?;
     std::fs::write(ws.root().join("b.txt"), "bravo\n")?;
-    let a = guest_path("a.txt");
-    let b = guest_path("b.txt");
-
     let listing = run(registry, &ws, "ls", &["/work"]).await?;
     assert_eq!(listing.code, 0);
     assert_eq!(listing.stdout, b"a.txt\nb.txt\n");
 
-    let contents = run(registry, &ws, "cat", &[&a, &b]).await?;
+    let contents = run(registry, &ws, "cat", &["/work/a.txt", "/work/b.txt"]).await?;
     assert_eq!(contents.code, 0);
     assert_eq!(contents.stdout, b"alpha\nbravo\n");
     Ok(())
