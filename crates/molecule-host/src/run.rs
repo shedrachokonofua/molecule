@@ -17,7 +17,7 @@ use crate::workspace::Workspace;
 /// Asynchronous stream of agent events.
 #[derive(Clone)]
 pub struct EventStream {
-    receiver: Arc<Mutex<mpsc::UnboundedReceiver<Event>>>,
+    receiver: Arc<Mutex<mpsc::Receiver<Event>>>,
 }
 
 impl EventStream {
@@ -30,17 +30,30 @@ impl EventStream {
     }
 }
 
+/// Events buffered for `RunHandle::events()` before the newest are dropped.
+///
+/// The guest's `emit` must never block or trap on an embedder that does not read,
+/// so a full queue drops the event instead. The external `EventSink` still receives it.
+const EVENT_QUEUE_CAPACITY: usize = 256;
+
 struct ForwardingEventSink {
-    tx: mpsc::UnboundedSender<Event>,
+    tx: mpsc::Sender<Event>,
     external: Arc<dyn EventSink>,
 }
 
 #[async_trait::async_trait]
 impl EventSink for ForwardingEventSink {
     async fn emit(&self, path: &str, event: Event) {
-        let _ = self.tx.send(event.clone());
+        let _ = self.tx.try_send(event.clone());
         self.external.emit(path, event).await;
     }
+}
+
+fn event_channel(
+    external: Arc<dyn EventSink>,
+) -> (Arc<ForwardingEventSink>, mpsc::Receiver<Event>) {
+    let (tx, rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+    (Arc::new(ForwardingEventSink { tx, external }), rx)
 }
 
 struct CombinedControlSource {
@@ -88,7 +101,7 @@ where
 pub struct RunHandle {
     control_tx: mpsc::UnboundedSender<Control>,
     control_rx: Arc<Mutex<mpsc::UnboundedReceiver<Control>>>,
-    event_rx: Arc<Mutex<mpsc::UnboundedReceiver<Event>>>,
+    event_rx: Arc<Mutex<mpsc::Receiver<Event>>>,
     cancel_flag: Arc<AtomicBool>,
     cancel_called: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
@@ -243,7 +256,6 @@ impl Host {
 
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let control_rx = Arc::new(Mutex::new(control_rx));
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
         let cancel_notify = Arc::new(Notify::new());
 
         let combined_control = Arc::new(CombinedControlSource {
@@ -251,10 +263,7 @@ impl Host {
             external: control,
         });
 
-        let event_sink = Arc::new(ForwardingEventSink {
-            tx: event_tx,
-            external: self.config.event_sink.clone(),
-        });
+        let (event_sink, event_rx) = event_channel(self.config.event_sink.clone());
 
         let mut run_state = RunState::from_config(&self.config, workspace.clone(), "root");
         run_state.control_source = combined_control;
@@ -362,6 +371,7 @@ mod tests {
     use super::*;
     use crate::hooks::{ApprovalPayload, Control, ControlSource, HostConfig, ToolProvider};
     use crate::registry::Registry;
+    use crate::workspace::WorkspaceMode;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Mutex;
 
@@ -488,6 +498,50 @@ mod tests {
         let mut expected = explicit;
         expected.push(Control::Steer("internal steer".to_string()));
         assert_control_sequence(&polled, &expected);
+    }
+
+    #[tokio::test]
+    async fn test_unconsumed_events_are_bounded_and_still_reach_sink() {
+        struct CountingSink(Arc<AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl EventSink for CountingSink {
+            async fn emit(&self, _path: &str, _event: Event) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let external_count = Arc::new(AtomicUsize::new(0));
+        let (sink, mut rx) = event_channel(Arc::new(CountingSink(external_count.clone())));
+        let temp_ws = tempfile::tempdir().expect("tempdir");
+        let mut run_state = RunState::new(
+            Workspace::new(temp_ws.path().to_path_buf(), WorkspaceMode::ReadWrite),
+            empty_registry(),
+            crate::limits::Limits::default(),
+            "root",
+        );
+        run_state.event_sink = sink;
+        let mut state = Arc::new(run_state);
+
+        let emitted = EVENT_QUEUE_CAPACITY * 4;
+        for _ in 0..emitted {
+            bindings::molecule::agent::events::Host::emit(&mut state, Event::Plan(String::new()))
+                .await;
+        }
+
+        assert_eq!(
+            external_count.load(Ordering::SeqCst),
+            emitted,
+            "external sink must receive every event"
+        );
+        let mut queued = 0;
+        while rx.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert!(
+            queued <= EVENT_QUEUE_CAPACITY,
+            "unread events must stay bounded: queued {queued} of {emitted}"
+        );
     }
 
     #[tokio::test]
