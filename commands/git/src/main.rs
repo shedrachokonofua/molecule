@@ -1,5 +1,520 @@
-fn main() {
-    let version = git2::Version::get();
-    let (major, minor, rev) = version.libgit2_version();
-    println!("libgit2 {major}.{minor}.{rev}");
+//! A git porcelain subset over libgit2, built as a WASI component.
+//!
+//! Output mirrors native git 2.39 for the supported subcommands so that the
+//! parity test can compare stdout byte-for-byte. Hooks never run: libgit2 does
+//! not execute them, and nothing here calls one.
+
+use git2::{
+    BranchType, Commit, DiffFormat, DiffOptions, ErrorCode, IndexAddOption, Oid, Repository,
+    RepositoryInitOptions, Signature, Sort, Status, StatusOptions, Time,
+};
+use std::env;
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut out = Vec::new();
+    match run(&args, &mut out) {
+        Ok(()) => {
+            let _ = io::stdout().write_all(&out);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let _ = io::stdout().write_all(&out);
+            eprintln!("fatal: {e}");
+            ExitCode::from(128)
+        }
+    }
+}
+
+fn run(args: &[String], out: &mut Vec<u8>) -> Result<()> {
+    let (cmd, rest) = match args.split_first() {
+        Some((c, r)) => (c.as_str(), r),
+        None => return Err("no subcommand given".into()),
+    };
+    match cmd {
+        "init" => cmd_init(out),
+        "add" => cmd_add(rest),
+        "status" => cmd_status(rest, out),
+        "diff" => cmd_diff(rest, out),
+        "log" => cmd_log(rest, out),
+        "commit" => cmd_commit(rest, out),
+        "branch" => cmd_branch(rest, out),
+        "checkout" => cmd_checkout(rest, out),
+        "show" => cmd_show(rest, out),
+        other => Err(format!("unsupported subcommand '{other}'").into()),
+    }
+}
+
+fn open() -> Result<Repository> {
+    Ok(Repository::open(".")?)
+}
+
+fn cmd_init(out: &mut Vec<u8>) -> Result<()> {
+    let mut opts = RepositoryInitOptions::new();
+    opts.initial_head("master");
+    let repo = Repository::init_opts(".", &opts)?;
+    let git_dir = repo.path().canonicalize().unwrap_or_else(|_| repo.path().to_path_buf());
+    writeln!(
+        out,
+        "Initialized empty Git repository in {}",
+        git_dir.display()
+    )?;
+    Ok(())
+}
+
+fn cmd_add(paths: &[String]) -> Result<()> {
+    let repo = open()?;
+    let mut index = repo.index()?;
+    if paths.is_empty() {
+        return Err("nothing specified, nothing added".into());
+    }
+    index.add_all(paths.iter(), IndexAddOption::DEFAULT, None)?;
+    index.write()?;
+    Ok(())
+}
+
+fn status_entries(repo: &Repository) -> Result<Vec<(String, Status)>> {
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true).recurse_untracked_dirs(true);
+    let statuses = repo.statuses(Some(&mut opts))?;
+    Ok(statuses
+        .iter()
+        .map(|e| (e.path().unwrap_or("").to_string(), e.status()))
+        .collect())
+}
+
+fn cmd_status(args: &[String], out: &mut Vec<u8>) -> Result<()> {
+    let short = args.iter().any(|a| a == "-s" || a == "--porcelain" || a == "--short");
+    let repo = open()?;
+    let entries = status_entries(&repo)?;
+    if short {
+        for (path, st) in &entries {
+            writeln!(out, "{}{} {}", index_code(*st), worktree_code(*st), path)?;
+        }
+        return Ok(());
+    }
+    write_long_status(&repo, &entries, out)
+}
+
+fn index_code(st: Status) -> char {
+    if st.is_index_new() {
+        'A'
+    } else if st.is_index_modified() {
+        'M'
+    } else if st.is_index_deleted() {
+        'D'
+    } else if st.is_index_renamed() {
+        'R'
+    } else if st.is_index_typechange() {
+        'T'
+    } else if st.is_wt_new() || st.is_ignored() {
+        if st.is_wt_new() { '?' } else { ' ' }
+    } else {
+        ' '
+    }
+}
+
+fn worktree_code(st: Status) -> char {
+    if st.is_wt_new() {
+        '?'
+    } else if st.is_wt_modified() {
+        'M'
+    } else if st.is_wt_deleted() {
+        'D'
+    } else if st.is_wt_renamed() {
+        'R'
+    } else if st.is_wt_typechange() {
+        'T'
+    } else {
+        ' '
+    }
+}
+
+fn write_long_status(repo: &Repository, entries: &[(String, Status)], out: &mut Vec<u8>) -> Result<()> {
+    let branch = match repo.head() {
+        Ok(h) => h.shorthand().unwrap_or("HEAD").to_string(),
+        Err(_) => "master".to_string(),
+    };
+    writeln!(out, "On branch {branch}")?;
+
+    let staged: Vec<_> = entries.iter().filter(|(_, s)| has_index_change(*s)).collect();
+    let unstaged: Vec<_> = entries
+        .iter()
+        .filter(|(_, s)| s.is_wt_modified() || s.is_wt_deleted() || s.is_wt_typechange())
+        .collect();
+    let untracked: Vec<_> = entries.iter().filter(|(_, s)| s.is_wt_new()).collect();
+
+    if entries.is_empty() {
+        writeln!(out, "nothing to commit, working tree clean")?;
+        return Ok(());
+    }
+
+    if !staged.is_empty() {
+        writeln!(out, "Changes to be committed:")?;
+        writeln!(out, "  (use \"git restore --staged <file>...\" to unstage)")?;
+        for (path, st) in &staged {
+            writeln!(out, "\t{}:   {}", index_label(*st), path)?;
+        }
+        writeln!(out)?;
+    }
+    if !unstaged.is_empty() {
+        writeln!(out, "Changes not staged for commit:")?;
+        writeln!(out, "  (use \"git add <file>...\" to update what will be committed)")?;
+        writeln!(out, "  (use \"git restore <file>...\" to discard changes in working directory)")?;
+        for (path, st) in &unstaged {
+            writeln!(out, "\t{}:   {}", worktree_label(*st), path)?;
+        }
+        writeln!(out)?;
+    }
+    if !untracked.is_empty() {
+        writeln!(out, "Untracked files:")?;
+        writeln!(out, "  (use \"git add <file>...\" to include in what will be committed)")?;
+        for (path, _) in &untracked {
+            writeln!(out, "\t{path}")?;
+        }
+        writeln!(out)?;
+    }
+    if staged.is_empty() {
+        if !unstaged.is_empty() || !untracked.is_empty() {
+            writeln!(out, "no changes added to commit (use \"git add\" and/or \"git commit -a\")")?;
+        }
+    }
+    Ok(())
+}
+
+fn has_index_change(st: Status) -> bool {
+    st.is_index_new()
+        || st.is_index_modified()
+        || st.is_index_deleted()
+        || st.is_index_renamed()
+        || st.is_index_typechange()
+}
+
+fn index_label(st: Status) -> &'static str {
+    if st.is_index_new() {
+        "new file"
+    } else if st.is_index_deleted() {
+        "deleted"
+    } else if st.is_index_renamed() {
+        "renamed"
+    } else if st.is_index_typechange() {
+        "typechange"
+    } else {
+        "modified"
+    }
+}
+
+fn worktree_label(st: Status) -> &'static str {
+    if st.is_wt_deleted() {
+        "deleted"
+    } else if st.is_wt_renamed() {
+        "renamed"
+    } else if st.is_wt_typechange() {
+        "typechange"
+    } else {
+        "modified"
+    }
+}
+
+fn cmd_diff(args: &[String], out: &mut Vec<u8>) -> Result<()> {
+    let cached = args.iter().any(|a| a == "--cached" || a == "--staged");
+    let repo = open()?;
+    let mut opts = DiffOptions::new();
+    let diff = if cached {
+        let head_tree = match repo.head() {
+            Ok(h) => Some(h.peel_to_tree()?),
+            Err(e) if e.code() == ErrorCode::UnbornBranch => None,
+            Err(e) => return Err(e.into()),
+        };
+        repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut opts))?
+    } else {
+        repo.diff_index_to_workdir(None, Some(&mut opts))?
+    };
+    diff.print(DiffFormat::Patch, |_, _, line| {
+        let origin = line.origin();
+        if matches!(origin, '+' | '-' | ' ') {
+            out.push(origin as u8);
+        }
+        out.extend_from_slice(line.content());
+        true
+    })?;
+    Ok(())
+}
+
+fn cmd_log(args: &[String], out: &mut Vec<u8>) -> Result<()> {
+    let oneline = args.iter().any(|a| a == "--oneline");
+    let limit = parse_count(args)?;
+    let repo = open()?;
+    let mut walk = repo.revwalk()?;
+    walk.set_sorting(Sort::TIME)?;
+    walk.push_head()?;
+    for (i, oid) in walk.enumerate() {
+        if limit.is_some_and(|n| i >= n) {
+            break;
+        }
+        let commit = repo.find_commit(oid?)?;
+        if oneline {
+            write_oneline(&commit, out)?;
+        } else {
+            write_full(&commit, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_count(args: &[String]) -> Result<Option<usize>> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "-n" {
+            let v = it.next().ok_or("switch `n' requires a value")?;
+            return Ok(Some(v.parse()?));
+        }
+    }
+    Ok(None)
+}
+
+fn write_oneline(commit: &Commit, out: &mut Vec<u8>) -> Result<()> {
+    let short = commit.as_object().short_id()?;
+    let summary = commit.summary().unwrap_or("");
+    writeln!(out, "{} {}", short.as_str().unwrap_or(""), summary)?;
+    Ok(())
+}
+
+fn write_full(commit: &Commit, out: &mut Vec<u8>) -> Result<()> {
+    writeln!(out, "commit {}", commit.id())?;
+    let author = commit.author();
+    writeln!(out, "Author: {}", format_ident(&author))?;
+    writeln!(out, "Date:   {}", format_date(&author.when()))?;
+    writeln!(out)?;
+    for line in commit.message().unwrap_or("").lines() {
+        writeln!(out, "    {line}")?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+fn format_ident(sig: &Signature) -> String {
+    format!(
+        "{} <{}>",
+        sig.name().unwrap_or(""),
+        sig.email().unwrap_or("")
+    )
+}
+
+/// Formats a timestamp the way git's default date format does: `Tue Nov 14 22:15:00 2023 +0000`.
+fn format_date(when: &Time) -> String {
+    let offset_min = when.offset_minutes();
+    let local = when.seconds() + i64::from(offset_min) * 60;
+    let (year, month, day, hour, min, sec, wday) = civil_from_unix(local);
+    const WD: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MO: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let sign = if offset_min < 0 { '-' } else { '+' };
+    let abs = offset_min.abs();
+    format!(
+        "{} {} {:>2} {:02}:{:02}:{:02} {} {}{:02}{:02}",
+        WD[wday as usize],
+        MO[(month - 1) as usize],
+        day,
+        hour,
+        min,
+        sec,
+        year,
+        sign,
+        abs / 60,
+        abs % 60
+    )
+}
+
+/// Returns (year, month 1-12, day, hour, minute, second, weekday 0=Sun) for a unix time.
+fn civil_from_unix(t: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    let wday = (days + 4).rem_euclid(7) as u32;
+    (
+        year,
+        m,
+        d,
+        (secs / 3600) as u32,
+        ((secs % 3600) / 60) as u32,
+        (secs % 60) as u32,
+        wday,
+    )
+}
+
+fn cmd_commit(args: &[String], out: &mut Vec<u8>) -> Result<()> {
+    let message = match args.iter().position(|a| a == "-m") {
+        Some(i) => args
+            .get(i + 1)
+            .ok_or("option '-m' requires a value")?
+            .clone(),
+        None => return Err("commit requires -m <message>".into()),
+    };
+    let repo = open()?;
+    let mut index = repo.index()?;
+    let tree_oid = index.write_tree()?;
+    let tree = repo.find_tree(tree_oid)?;
+    let author = signature_from_env("GIT_AUTHOR")?;
+    let committer = signature_from_env("GIT_COMMITTER")?;
+
+    let parents: Vec<Commit> = match repo.head() {
+        Ok(head) => vec![head.peel_to_commit()?],
+        Err(e) if e.code() == ErrorCode::UnbornBranch => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let parent_refs: Vec<&Commit> = parents.iter().collect();
+
+    let oid: Oid = repo.commit(
+        Some("HEAD"),
+        &author,
+        &committer,
+        &message,
+        &tree,
+        &parent_refs,
+    )?;
+
+    let root = if parents.is_empty() { " (root-commit)" } else { "" };
+    let branch = repo
+        .head()?
+        .shorthand()
+        .unwrap_or("HEAD")
+        .to_string();
+    let summary = message.lines().next().unwrap_or("");
+    writeln!(
+        out,
+        "[{branch}{root} {}] {summary}",
+        &oid.to_string()[..7]
+    )?;
+    Ok(())
+}
+
+/// Reads `<prefix>_NAME`, `<prefix>_EMAIL` and `<prefix>_DATE` from the environment.
+fn signature_from_env(prefix: &str) -> Result<Signature<'static>> {
+    let name = env::var(format!("{prefix}_NAME")).unwrap_or_default();
+    let email = env::var(format!("{prefix}_EMAIL")).unwrap_or_default();
+    let when = match env::var(format!("{prefix}_DATE")) {
+        Ok(d) => parse_git_date(&d)?,
+        Err(_) => Time::new(now_unix(), 0),
+    };
+    Ok(Signature::new(&name, &email, &when)?)
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Parses the `<unix-seconds> <+|-HHMM>` form that git accepts for `GIT_*_DATE`.
+fn parse_git_date(s: &str) -> Result<Time> {
+    let mut parts = s.split_whitespace();
+    let secs: i64 = parts
+        .next()
+        .ok_or("empty date")?
+        .trim_start_matches('@')
+        .parse()?;
+    let offset = match parts.next() {
+        None => 0,
+        Some(tz) => {
+            let (sign, digits) = match tz.as_bytes().first() {
+                Some(b'-') => (-1, &tz[1..]),
+                Some(b'+') => (1, &tz[1..]),
+                _ => return Err(format!("invalid date offset '{tz}'").into()),
+            };
+            if digits.len() != 4 {
+                return Err(format!("invalid date offset '{tz}'").into());
+            }
+            let hours: i32 = digits[..2].parse()?;
+            let mins: i32 = digits[2..].parse()?;
+            sign * (hours * 60 + mins)
+        }
+    };
+    Ok(Time::new(secs, offset))
+}
+
+fn cmd_branch(args: &[String], out: &mut Vec<u8>) -> Result<()> {
+    let repo = open()?;
+    match args.first() {
+        None => {
+            let current = repo.head().ok().and_then(|h| h.shorthand().map(str::to_string));
+            let mut names: Vec<String> = repo
+                .branches(Some(BranchType::Local))?
+                .filter_map(|b| b.ok())
+                .filter_map(|(b, _)| b.name().ok().flatten().map(str::to_string))
+                .collect();
+            names.sort();
+            for name in names {
+                let marker = if current.as_deref() == Some(name.as_str()) { "* " } else { "  " };
+                writeln!(out, "{marker}{name}")?;
+            }
+            Ok(())
+        }
+        Some(name) => {
+            let head = repo.head()?.peel_to_commit()?;
+            repo.branch(name, &head, false)?;
+            Ok(())
+        }
+    }
+}
+
+fn cmd_checkout(args: &[String], out: &mut Vec<u8>) -> Result<()> {
+    let repo = open()?;
+    let (create, name) = match args {
+        [flag, name] if flag == "-b" => (true, name.as_str()),
+        [name] => (false, name.as_str()),
+        _ => return Err("usage: checkout [-b] <branch>".into()),
+    };
+    if create {
+        let head = repo.head()?.peel_to_commit()?;
+        repo.branch(name, &head, false)?;
+        writeln!(out, "Switched to a new branch '{name}'")?;
+    } else {
+        writeln!(out, "Switched to branch '{name}'")?;
+    }
+    let refname = format!("refs/heads/{name}");
+    repo.set_head(&refname)?;
+    let mut co = git2::build::CheckoutBuilder::new();
+    co.safe();
+    repo.checkout_head(Some(&mut co))?;
+    Ok(())
+}
+
+fn cmd_show(args: &[String], out: &mut Vec<u8>) -> Result<()> {
+    let rev = args.first().map(String::as_str).unwrap_or("HEAD");
+    let repo = open()?;
+    let object = repo.revparse_single(rev)?;
+    let commit = object.peel_to_commit()?;
+    write_full(&commit, out)?;
+
+    let tree = commit.tree()?;
+    let parent_tree = match commit.parent_count() {
+        0 => None,
+        _ => Some(commit.parent(0)?.tree()?),
+    };
+    let diff = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+    diff.print(DiffFormat::Patch, |_, _, line| {
+        let origin = line.origin();
+        if matches!(origin, '+' | '-' | ' ') {
+            out.push(origin as u8);
+        }
+        out.extend_from_slice(line.content());
+        true
+    })?;
+    Ok(())
 }

@@ -98,7 +98,7 @@ export CC_wasm32_wasip2="$WASI_SDK/bin/clang"
 export AR_wasm32_wasip2="$WASI_SDK/bin/llvm-ar"
 # Rust's self-contained wasip2 crt references __wasi_init_tp, which wasi-sdk 27's
 # libc does not define; linking with wasi-sdk's own crt and libc avoids it.
-export RUSTFLAGS="-L $WASI_SDK/share/wasi-sysroot/lib/wasm32-wasip2 -C link-self-contained=no -C linker=$WASI_SDK/bin/clang -C link-arg=--target=wasm32-wasip2 -C link-arg=-lwasi-emulated-mman -C link-arg=-lwasi-emulated-getpid -C link-arg=-lwasi-emulated-signal -C link-arg=-lwasi-emulated-process-clocks -C link-arg=-Wl,-z,stack-size=8388608"
+export RUSTFLAGS="-L $WASI_SDK/share/wasi-sysroot/lib/wasm32-wasip2 -C link-self-contained=no -C linker=$WASI_SDK/bin/clang -C link-arg=--target=wasm32-wasip2 -C link-arg=-lwasi-emulated-mman -C link-arg=-lwasi-emulated-getpid -C link-arg=-lwasi-emulated-signal -C link-arg=-lwasi-emulated-process-clocks -C link-arg=-Wl,-z,stack-size=8388608 -C link-arg=-Wl,--export=cabi_realloc"
 
 cargo build --manifest-path "$HERE/Cargo.toml" --release --target wasm32-wasip2
 
