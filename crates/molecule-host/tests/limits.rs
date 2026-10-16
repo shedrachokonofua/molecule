@@ -798,9 +798,7 @@ fn main() {
 
 #[tokio::test]
 async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> {
-    use molecule_host::bindings::molecule::model::chat::{
-        Host as ChatHost, HostCompletionStream,
-    };
+    use molecule_host::bindings::molecule::model::chat::{Host as ChatHost, HostCompletionStream};
     use molecule_host::bindings::molecule::process::spawn::{
         Host as ProcessHost, HostChild as ProcessHostChild, SpawnRequest,
     };
@@ -892,12 +890,12 @@ async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> 
         }
     }
 
-    let mut state_with_streams = Arc::new(
-        RunState::new(ws, registry, Limits::default(), "root")
-            .with_max_streams(2),
-    );
+    let mut state_with_streams =
+        Arc::new(RunState::new(ws, registry, Limits::default(), "root").with_max_streams(2));
     // Set mock model provider directly
-    Arc::get_mut(&mut state_with_streams).unwrap().model_provider = Some(Arc::new(MockProvider));
+    Arc::get_mut(&mut state_with_streams)
+        .unwrap()
+        .model_provider = Some(Arc::new(MockProvider));
 
     let dummy_chat_req = ChatRequest {
         messages: vec![],
@@ -936,4 +934,3 @@ async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> 
 
     Ok(())
 }
-
