@@ -5,8 +5,8 @@
 //! not execute them, and nothing here calls one.
 
 use git2::{
-    BranchType, Commit, Delta, DiffFormat, DiffOptions, ErrorCode, IndexAddOption, Oid,
-    Repository, RepositoryInitOptions, Signature, Sort, Status, StatusOptions, Time,
+    BranchType, Commit, Delta, DiffFormat, DiffOptions, ErrorCode, IndexAddOption, Oid, Repository,
+    RepositoryInitOptions, Signature, Sort, Status, StatusOptions, Time,
 };
 use std::env;
 use std::io::{self, Write};
@@ -47,7 +47,7 @@ fn run(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         "log" => cmd_log(rest, out),
         "commit" => cmd_commit(rest, out),
         "branch" => cmd_branch(rest, out),
-        "checkout" => cmd_checkout(rest, out),
+        "checkout" => cmd_checkout(rest),
         "show" => cmd_show(rest, out),
         other => Err(format!("unsupported subcommand '{other}'").into()),
     }
@@ -61,7 +61,10 @@ fn cmd_init(out: &mut Vec<u8>) -> Result<()> {
     let mut opts = RepositoryInitOptions::new();
     opts.initial_head("master");
     let repo = Repository::init_opts(".", &opts)?;
-    let git_dir = repo.path().canonicalize().unwrap_or_else(|_| repo.path().to_path_buf());
+    let git_dir = repo
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| repo.path().to_path_buf());
     writeln!(
         out,
         "Initialized empty Git repository in {}",
@@ -92,7 +95,9 @@ fn status_entries(repo: &Repository) -> Result<Vec<(String, Status)>> {
 }
 
 fn cmd_status(args: &[String], out: &mut Vec<u8>) -> Result<()> {
-    let short = args.iter().any(|a| a == "-s" || a == "--porcelain" || a == "--short");
+    let short = args
+        .iter()
+        .any(|a| a == "-s" || a == "--porcelain" || a == "--short");
     let repo = open()?;
     let entries = status_entries(&repo)?;
     if short {
@@ -116,7 +121,11 @@ fn index_code(st: Status) -> char {
     } else if st.is_index_typechange() {
         'T'
     } else if st.is_wt_new() || st.is_ignored() {
-        if st.is_wt_new() { '?' } else { ' ' }
+        if st.is_wt_new() {
+            '?'
+        } else {
+            ' '
+        }
     } else {
         ' '
     }
@@ -138,14 +147,21 @@ fn worktree_code(st: Status) -> char {
     }
 }
 
-fn write_long_status(repo: &Repository, entries: &[(String, Status)], out: &mut Vec<u8>) -> Result<()> {
+fn write_long_status(
+    repo: &Repository,
+    entries: &[(String, Status)],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let branch = match repo.head() {
         Ok(h) => h.shorthand().unwrap_or("HEAD").to_string(),
         Err(_) => "master".to_string(),
     };
     writeln!(out, "On branch {branch}")?;
 
-    let staged: Vec<_> = entries.iter().filter(|(_, s)| has_index_change(*s)).collect();
+    let staged: Vec<_> = entries
+        .iter()
+        .filter(|(_, s)| has_index_change(*s))
+        .collect();
     let unstaged: Vec<_> = entries
         .iter()
         .filter(|(_, s)| s.is_wt_modified() || s.is_wt_deleted() || s.is_wt_typechange())
@@ -167,8 +183,14 @@ fn write_long_status(repo: &Repository, entries: &[(String, Status)], out: &mut 
     }
     if !unstaged.is_empty() {
         writeln!(out, "Changes not staged for commit:")?;
-        writeln!(out, "  (use \"git add <file>...\" to update what will be committed)")?;
-        writeln!(out, "  (use \"git restore <file>...\" to discard changes in working directory)")?;
+        writeln!(
+            out,
+            "  (use \"git add <file>...\" to update what will be committed)"
+        )?;
+        writeln!(
+            out,
+            "  (use \"git restore <file>...\" to discard changes in working directory)"
+        )?;
         for (path, st) in &unstaged {
             writeln!(out, "\t{}:   {}", worktree_label(*st), path)?;
         }
@@ -176,16 +198,20 @@ fn write_long_status(repo: &Repository, entries: &[(String, Status)], out: &mut 
     }
     if !untracked.is_empty() {
         writeln!(out, "Untracked files:")?;
-        writeln!(out, "  (use \"git add <file>...\" to include in what will be committed)")?;
+        writeln!(
+            out,
+            "  (use \"git add <file>...\" to include in what will be committed)"
+        )?;
         for (path, _) in &untracked {
             writeln!(out, "\t{path}")?;
         }
         writeln!(out)?;
     }
-    if staged.is_empty() {
-        if !unstaged.is_empty() || !untracked.is_empty() {
-            writeln!(out, "no changes added to commit (use \"git add\" and/or \"git commit -a\")")?;
-        }
+    if staged.is_empty() && (!unstaged.is_empty() || !untracked.is_empty()) {
+        writeln!(
+            out,
+            "no changes added to commit (use \"git add\" and/or \"git commit -a\")"
+        )?;
     }
     Ok(())
 }
@@ -389,8 +415,7 @@ fn cmd_commit(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         Some(parent) => Some(parent.tree()?),
         None => None,
     };
-    let stats = repo
-        .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+    let stats = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
 
     let message = git2::message_prettify(&message, None)?;
     let oid: Oid = repo.commit(
@@ -402,18 +427,14 @@ fn cmd_commit(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         &parent_refs,
     )?;
 
-    let root = if parents.is_empty() { " (root-commit)" } else { "" };
-    let branch = repo
-        .head()?
-        .shorthand()
-        .unwrap_or("HEAD")
-        .to_string();
+    let root = if parents.is_empty() {
+        " (root-commit)"
+    } else {
+        ""
+    };
+    let branch = repo.head()?.shorthand().unwrap_or("HEAD").to_string();
     let summary = message.lines().next().unwrap_or("");
-    writeln!(
-        out,
-        "[{branch}{root} {}] {summary}",
-        &oid.to_string()[..7]
-    )?;
+    writeln!(out, "[{branch}{root} {}] {summary}", &oid.to_string()[..7])?;
     writeln!(out, " Author: {}", format_ident(&author))?;
     write_commit_stat(&stats, out)?;
     Ok(())
@@ -439,9 +460,16 @@ fn write_commit_stat(diff: &git2::Diff, out: &mut Vec<u8>) -> Result<()> {
             Delta::Deleted => "delete",
             _ => continue,
         };
-        let file = if kind == "create" { delta.new_file() } else { delta.old_file() };
+        let file = if kind == "create" {
+            delta.new_file()
+        } else {
+            delta.old_file()
+        };
         let path = file.path().unwrap_or(Path::new("")).display().to_string();
-        modes.push(format!(" {kind} mode {:06o} {path}\n", u32::from(file.mode())));
+        modes.push(format!(
+            " {kind} mode {:06o} {path}\n",
+            u32::from(file.mode())
+        ));
     }
     modes.sort();
     for line in modes {
@@ -562,7 +590,10 @@ fn cmd_branch(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     let repo = open()?;
     match args.first() {
         None => {
-            let current = repo.head().ok().and_then(|h| h.shorthand().map(str::to_string));
+            let current = repo
+                .head()
+                .ok()
+                .and_then(|h| h.shorthand().map(str::to_string));
             let mut names: Vec<String> = repo
                 .branches(Some(BranchType::Local))?
                 .filter_map(|b| b.ok())
@@ -570,7 +601,11 @@ fn cmd_branch(args: &[String], out: &mut Vec<u8>) -> Result<()> {
                 .collect();
             names.sort();
             for name in names {
-                let marker = if current.as_deref() == Some(name.as_str()) { "* " } else { "  " };
+                let marker = if current.as_deref() == Some(name.as_str()) {
+                    "* "
+                } else {
+                    "  "
+                };
                 writeln!(out, "{marker}{name}")?;
             }
             Ok(())
@@ -583,7 +618,7 @@ fn cmd_branch(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     }
 }
 
-fn cmd_checkout(args: &[String], out: &mut Vec<u8>) -> Result<()> {
+fn cmd_checkout(args: &[String]) -> Result<()> {
     let repo = open()?;
     let (create, name) = match args {
         [flag, name] if flag == "-b" => (true, name.as_str()),
