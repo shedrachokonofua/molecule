@@ -280,7 +280,7 @@ fn cmd_status(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         }
         return Ok(());
     }
-    write_long_status(&repo, &entries, out)
+    write_long_status(&repo, &entries, "No commits yet", out)
 }
 
 fn index_code(st: Status) -> char {
@@ -321,7 +321,12 @@ fn worktree_code(st: Status) -> char {
     }
 }
 
-fn write_long_status(repo: &Repository, entries: &[StatusEntry], out: &mut Vec<u8>) -> Result<()> {
+fn write_long_status(
+    repo: &Repository,
+    entries: &[StatusEntry],
+    unborn_heading: &str,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let unborn = matches!(&repo.head(), Err(e) if e.code() == ErrorCode::UnbornBranch);
     let branch = match repo.find_reference("HEAD") {
         Ok(head) => head
@@ -334,7 +339,7 @@ fn write_long_status(repo: &Repository, entries: &[StatusEntry], out: &mut Vec<u
     writeln!(out, "On branch {branch}")?;
     if unborn {
         writeln!(out)?;
-        writeln!(out, "No commits yet")?;
+        writeln!(out, "{unborn_heading}")?;
         writeln!(out)?;
     }
 
@@ -657,9 +662,10 @@ fn cmd_commit(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     let parent_refs: Vec<&Commit> = parents.iter().collect();
 
     let parent_tree = parents.first().map(Commit::tree).transpose()?;
-    let stats = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+    let mut stats = repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)?;
+    find_renames(&mut stats)?;
     if stats.deltas().len() == 0 {
-        write_long_status(&repo, &status_entries(&repo)?, out)?;
+        write_long_status(&repo, &status_entries(&repo)?, "Initial commit", out)?;
         return Err(Refusal::Silent.into());
     }
 
@@ -684,7 +690,9 @@ fn cmd_commit(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     let branch = repo.head()?.shorthand().unwrap_or("HEAD").to_string();
     let summary = message.lines().next().unwrap_or("");
     writeln!(out, "[{branch}{root} {}] {summary}", &oid.to_string()[..7])?;
-    writeln!(out, " Author: {}", format_ident(&author))?;
+    if author.name() != committer.name() || author.email() != committer.email() {
+        writeln!(out, " Author: {}", format_ident(&author))?;
+    }
     write_commit_stat(&stats, out)?;
     Ok(())
 }
@@ -694,16 +702,25 @@ fn cmd_commit(args: &[String], out: &mut Vec<u8>) -> Result<()> {
 fn write_commit_stat(diff: &git2::Diff, out: &mut Vec<u8>) -> Result<()> {
     let stats = diff.stats()?;
     write!(out, " {} changed", plural(stats.files_changed(), "file"))?;
-    if stats.insertions() > 0 {
-        write!(out, ", {}(+)", plural(stats.insertions(), "insertion"))?;
+    let (ins, del) = (stats.insertions(), stats.deletions());
+    if ins > 0 || del == 0 {
+        write!(out, ", {}(+)", plural(ins, "insertion"))?;
     }
-    if stats.deletions() > 0 {
-        write!(out, ", {}(-)", plural(stats.deletions(), "deletion"))?;
+    if del > 0 || ins == 0 {
+        write!(out, ", {}(-)", plural(del, "deletion"))?;
     }
     writeln!(out)?;
 
     let mut modes = Vec::new();
     for delta in diff.deltas() {
+        // libgit2 does not expose the similarity score, so only identical blobs (100%) are
+        // reported as renames; a partial rename is left out of the stat.
+        if delta.status() == Delta::Renamed && delta.old_file().id() == delta.new_file().id() {
+            let old = delta.old_file().path().unwrap_or(Path::new("")).display();
+            let new = delta.new_file().path().unwrap_or(Path::new("")).display();
+            modes.push(format!(" rename {old} => {new} (100%)\n"));
+            continue;
+        }
         let kind = match delta.status() {
             Delta::Added => "create",
             Delta::Deleted => "delete",
