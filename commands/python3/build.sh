@@ -117,6 +117,7 @@ main() {
 
   mkdir -p "$(dirname "$OUT_WASM")"
   cp "$TARGET_DIR/python3.wasm" "$OUT_WASM"
+  rm -f "${OUT_WASM%.wasm}.cwasm"
   echo "wrote $OUT_WASM"
 }
 

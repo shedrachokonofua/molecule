@@ -1,43 +1,30 @@
 use molecule_host::process::{CommandSpec, run_command};
 use molecule_host::registry::Registry;
-use molecule_host::testing::{require_component, temp_workspace};
-use wasmtime::component::Component;
-use wasmtime::{Config, Engine};
+use molecule_host::testing::{components_dir, require_component, temp_workspace};
+use std::sync::LazyLock;
 
-fn python3_registry(wasm: &[u8]) -> (tempfile::TempDir, Registry) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("python3.wasm"), wasm).expect("write python3.wasm");
-    let registry = Registry::load(dir.path()).expect("load registry");
-    (dir, registry)
-}
+/// Shared across tests: precompiling the 40 MB CPython component dominates a single
+/// test, so the registry is loaded once per test binary from the components directory.
+static PYTHON3: LazyLock<Option<Registry>> = LazyLock::new(|| {
+    let dir = components_dir()?;
+    require_component("python3")?;
+    Some(Registry::load(&dir).expect("load registry"))
+});
 
-fn python3_component_bytes() -> Option<Vec<u8>> {
-    require_component("python3")
-}
-
-fn command(args: &[&str]) -> CommandSpec {
-    CommandSpec {
-        name: "python3".to_string(),
-        args: args.iter().map(|s| s.to_string()).collect(),
-        env: Vec::new(),
-        cwd: "/work".to_string(),
-        stdin: Vec::new(),
-    }
+fn python3(args: &[&str]) -> CommandSpec {
+    CommandSpec::new("python3", args.iter().copied())
 }
 
 #[test]
 fn python3_component_imports_no_sockets_or_http() {
-    let Some(wasm) = python3_component_bytes() else {
+    let Some(registry) = PYTHON3.as_ref() else {
         return;
     };
-    let mut config = Config::new();
-    config.wasm_component_model(true);
-    let engine = Engine::new(&config).expect("engine");
-    let component = Component::from_binary(&engine, &wasm).expect("component");
+    let component = registry.get("python3").expect("python3 is registered");
 
     let offending: Vec<String> = component
         .component_type()
-        .imports(&engine)
+        .imports(registry.engine())
         .map(|(name, _)| name.to_string())
         .filter(|name| name.starts_with("wasi:sockets") || name.starts_with("wasi:http"))
         .collect();
@@ -49,13 +36,12 @@ fn python3_component_imports_no_sockets_or_http() {
 
 #[tokio::test]
 async fn python3_component_instantiates_under_host() -> anyhow::Result<()> {
-    let Some(wasm) = python3_component_bytes() else {
+    let Some(registry) = PYTHON3.as_ref() else {
         return Ok(());
     };
-    let (_reg_dir, registry) = python3_registry(&wasm);
     let (_ws_dir, workspace) = temp_workspace();
 
-    let out = run_command(&registry, &workspace, &command(&["-c", "print('ready')"])).await?;
+    let out = run_command(registry, &workspace, &python3(&["-c", "print('ready')"])).await?;
 
     assert_eq!(out.code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.stdout, b"ready\n");
@@ -64,10 +50,9 @@ async fn python3_component_instantiates_under_host() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn python3_runs_zlib_json_and_workspace_file_io() -> anyhow::Result<()> {
-    let Some(wasm) = python3_component_bytes() else {
+    let Some(registry) = PYTHON3.as_ref() else {
         return Ok(());
     };
-    let (_reg_dir, registry) = python3_registry(&wasm);
     let (_ws_dir, workspace) = temp_workspace();
 
     let script = r#"
@@ -80,7 +65,7 @@ with open("/work/note.txt", "w") as f:
 with open("/work/note.txt") as f:
     print(json.loads(f.read())["ok"])
 "#;
-    let out = run_command(&registry, &workspace, &command(&["-c", script])).await?;
+    let out = run_command(registry, &workspace, &python3(&["-c", script])).await?;
 
     assert_eq!(out.code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.stdout, b"True\n");
@@ -89,15 +74,14 @@ with open("/work/note.txt") as f:
 
 #[tokio::test]
 async fn python3_runs_script_from_stdin() -> anyhow::Result<()> {
-    let Some(wasm) = python3_component_bytes() else {
+    let Some(registry) = PYTHON3.as_ref() else {
         return Ok(());
     };
-    let (_reg_dir, registry) = python3_registry(&wasm);
     let (_ws_dir, workspace) = temp_workspace();
 
-    let mut spec = command(&[]);
+    let mut spec = python3(&[]);
     spec.stdin = b"print(sum(range(5)))\n".to_vec();
-    let out = run_command(&registry, &workspace, &spec).await?;
+    let out = run_command(registry, &workspace, &spec).await?;
 
     assert_eq!(out.code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.stdout, b"10\n");
