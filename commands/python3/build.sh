@@ -78,17 +78,17 @@ assemble_wit() {
   done
 }
 
-# Prints every WIT line naming a wasi:sockets or wasi:http package (import, package
-# header or use). Matching the package name rather than the import statement catches
-# every spelling. A wasm-tools failure exits here, and the caller's `$(...)` assignment
-# then aborts the build; an empty result must mean no sockets, never a failed scan.
+# Prints every WIT line naming a wasi:sockets or wasi:http package, not only `import`
+# lines, so package-level references are caught too. A wasm-tools failure exits 1 and
+# the caller's `$(...)` assignment aborts the build; empty output must mean no sockets,
+# never a failed scan. Only grep's no-match status (1) counts as empty.
 socket_imports() {
   local wit
   if ! wit="$("$WASM_TOOLS" component wit "$1")"; then
     echo "wasm-tools could not read the WIT of $1" >&2
     exit 1
   fi
-  grep -E 'wasi:(sockets|http)' <<<"$wit" || true
+  grep -E 'wasi:(sockets|http)' <<<"$wit" || [[ $? -eq 1 ]]
 }
 
 build_component() {
