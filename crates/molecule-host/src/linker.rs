@@ -19,6 +19,9 @@ use crate::process::{ChildProcess, CommandSpec};
 use crate::registry::Registry;
 use crate::workspace::Workspace;
 
+pub const DEFAULT_MAX_CHILDREN: usize = 16;
+pub const DEFAULT_MAX_STREAMS: usize = 16;
+
 /// Internal storage for host-managed resources in a run.
 #[derive(Default)]
 struct RunResources {
@@ -51,6 +54,8 @@ pub struct RunState {
     pub git_remote: Arc<dyn GitRemote>,
     pub session_store: Arc<dyn SessionStore>,
     pub spawn_policy: SpawnPolicy,
+    pub max_children: usize,
+    pub max_streams: usize,
     resources: tokio::sync::Mutex<RunResources>,
 }
 
@@ -74,6 +79,8 @@ impl RunState {
             git_remote: Arc::new(DefaultGitRemote),
             session_store: Arc::new(MemorySessionStore::default()),
             spawn_policy: SpawnPolicy::default(),
+            max_children: DEFAULT_MAX_CHILDREN,
+            max_streams: DEFAULT_MAX_STREAMS,
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
@@ -89,6 +96,12 @@ impl RunState {
             workspace
         };
 
+        let max_children = if config.spawn_policy.max_concurrency > 0 {
+            config.spawn_policy.max_concurrency as usize
+        } else {
+            DEFAULT_MAX_CHILDREN
+        };
+
         Self {
             workspace: ws,
             registry: config.registry.clone(),
@@ -102,8 +115,20 @@ impl RunState {
             git_remote: config.git_remote.clone(),
             session_store: config.session_store.clone(),
             spawn_policy: config.spawn_policy,
+            max_children,
+            max_streams: DEFAULT_MAX_STREAMS,
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
+    }
+
+    pub fn with_max_children(mut self, max: usize) -> Self {
+        self.max_children = max;
+        self
+    }
+
+    pub fn with_max_streams(mut self, max: usize) -> Self {
+        self.max_streams = max;
+        self
     }
 
     /// Terminate every child command this run spawned and wait until each has stopped.
@@ -233,9 +258,25 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
             None => return Err("model provider not configured".to_string()),
         };
 
+        {
+            let guard = self.resources.lock().await;
+            if guard.streams.len() >= self.max_streams {
+                return Err(format!(
+                    "maximum concurrent completion streams ({}) exceeded",
+                    self.max_streams
+                ));
+            }
+        }
+
         match provider.complete(req).await {
             Ok(stream) => {
                 let mut guard = self.resources.lock().await;
+                if guard.streams.len() >= self.max_streams {
+                    return Err(format!(
+                        "maximum concurrent completion streams ({}) exceeded",
+                        self.max_streams
+                    ));
+                }
                 let id = guard.alloc_id();
                 guard
                     .streams
@@ -297,6 +338,14 @@ impl bindings::molecule::process::spawn::Host for Arc<RunState> {
         &mut self,
         req: bindings::molecule::process::spawn::SpawnRequest,
     ) -> Result<Resource<bindings::molecule::process::spawn::Child>, String> {
+        let mut guard = self.resources.lock().await;
+        if guard.children.len() >= self.max_children {
+            return Err(format!(
+                "maximum concurrent child processes ({}) exceeded",
+                self.max_children
+            ));
+        }
+
         let spec = CommandSpec {
             name: req.name,
             args: req.args,
@@ -313,7 +362,6 @@ impl bindings::molecule::process::spawn::Host for Arc<RunState> {
             self.workspace.skills_dir(),
         );
 
-        let mut guard = self.resources.lock().await;
         let id = guard.alloc_id();
         guard
             .children

@@ -795,3 +795,145 @@ fn main() {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> {
+    use molecule_host::bindings::molecule::model::chat::{
+        Host as ChatHost, HostCompletionStream,
+    };
+    use molecule_host::bindings::molecule::process::spawn::{
+        Host as ProcessHost, HostChild as ProcessHostChild, SpawnRequest,
+    };
+    use molecule_host::hooks::{
+        ChatRequest, Completion, ModelCompletionStream, ModelDelta, ModelProvider, SpawnPolicy,
+    };
+
+    let temp_reg = tempfile::tempdir()?;
+    let registry = Registry::load(temp_reg.path())?;
+    let temp_work = tempfile::tempdir()?;
+    let ws = Workspace::new(temp_work.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    // 1. Child process cap enforcement
+    let config = HostConfig::new(registry.clone()).spawn_policy(SpawnPolicy {
+        max_depth: 0,
+        max_concurrency: 2,
+    });
+    let mut state = Arc::new(RunState::from_config(&config, ws.clone(), "root"));
+
+    let spawn_req = |name: &str| SpawnRequest {
+        name: name.to_string(),
+        args: vec![],
+        env: vec![],
+        cwd: "/work".to_string(),
+        stdin: vec![],
+    };
+
+    let child1 = ProcessHost::spawn(&mut state, spawn_req("cmd1"))
+        .await
+        .expect("child1 should spawn");
+    let child2 = ProcessHost::spawn(&mut state, spawn_req("cmd2"))
+        .await
+        .expect("child2 should spawn");
+
+    // Third spawn exceeds cap of 2
+    let child3_err = ProcessHost::spawn(&mut state, spawn_req("cmd3"))
+        .await
+        .expect_err("child3 should exceed cap");
+    assert!(
+        child3_err.contains("maximum concurrent child processes (2) exceeded"),
+        "expected cap error, got: {child3_err}"
+    );
+
+    // Drop child1 to release capacity
+    ProcessHostChild::drop(&mut state, child1).await?;
+
+    // Now child3 can spawn successfully
+    let child3 = ProcessHost::spawn(&mut state, spawn_req("cmd3"))
+        .await
+        .expect("child3 should spawn after capacity released");
+
+    // Clean up
+    ProcessHostChild::drop(&mut state, child2).await?;
+    ProcessHostChild::drop(&mut state, child3).await?;
+
+    // 2. Completion stream cap enforcement
+    struct MockStream;
+    #[async_trait::async_trait]
+    impl ModelCompletionStream for MockStream {
+        async fn next_delta(&mut self) -> anyhow::Result<Option<ModelDelta>> {
+            Ok(None)
+        }
+        async fn finish(&mut self) -> anyhow::Result<Completion> {
+            Ok(Completion {
+                id: "c1".to_string(),
+                message: molecule_host::hooks::Message {
+                    role: molecule_host::hooks::Role::Assistant,
+                    content: "done".to_string(),
+                    reasoning: None,
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                },
+                usage: molecule_host::hooks::Usage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+            })
+        }
+    }
+
+    struct MockProvider;
+    #[async_trait::async_trait]
+    impl ModelProvider for MockProvider {
+        async fn complete(
+            &self,
+            _request: ChatRequest,
+        ) -> anyhow::Result<Box<dyn ModelCompletionStream>> {
+            Ok(Box::new(MockStream))
+        }
+    }
+
+    let mut state_with_streams = Arc::new(
+        RunState::new(ws, registry, Limits::default(), "root")
+            .with_max_streams(2),
+    );
+    // Set mock model provider directly
+    Arc::get_mut(&mut state_with_streams).unwrap().model_provider = Some(Arc::new(MockProvider));
+
+    let dummy_chat_req = ChatRequest {
+        messages: vec![],
+        tools: vec![],
+        max_tokens: None,
+        tool_choice: molecule_host::hooks::ToolChoice::Auto,
+    };
+
+    let stream1 = ChatHost::complete(&mut state_with_streams, dummy_chat_req.clone())
+        .await
+        .expect("stream1 should succeed");
+    let stream2 = ChatHost::complete(&mut state_with_streams, dummy_chat_req.clone())
+        .await
+        .expect("stream2 should succeed");
+
+    // Third complete exceeds cap of 2
+    let stream3_err = ChatHost::complete(&mut state_with_streams, dummy_chat_req.clone())
+        .await
+        .expect_err("stream3 should exceed cap");
+    assert!(
+        stream3_err.contains("maximum concurrent completion streams (2) exceeded"),
+        "expected cap error, got: {stream3_err}"
+    );
+
+    // Drop stream1 to release capacity
+    HostCompletionStream::drop(&mut state_with_streams, stream1).await?;
+
+    // Now stream3 can be created successfully
+    let stream3 = ChatHost::complete(&mut state_with_streams, dummy_chat_req)
+        .await
+        .expect("stream3 should succeed after capacity released");
+
+    // Clean up
+    HostCompletionStream::drop(&mut state_with_streams, stream2).await?;
+    HostCompletionStream::drop(&mut state_with_streams, stream3).await?;
+
+    Ok(())
+}
+

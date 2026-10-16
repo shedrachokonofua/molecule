@@ -30,6 +30,9 @@ impl Registry {
 
     /// Precompiles every `<name>.wasm` in `dir` and caches it as `<name>.cwasm`.
     /// Also reads optional `<name>.names` file for alias names (one per line).
+    ///
+    /// Note: If a `<name>.cwasm` precompiled file already exists, it is loaded directly.
+    /// Operators must remove `<name>.cwasm` when updating or replacing `<name>.wasm` components.
     pub fn load(dir: &Path) -> anyhow::Result<Self> {
         let mut config = wasmtime::Config::new();
         config.wasm_component_model(true);

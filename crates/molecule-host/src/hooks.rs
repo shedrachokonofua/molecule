@@ -240,16 +240,28 @@ impl HostConfig {
         self
     }
 
+    /// Sets the GitRemote hook.
+    ///
+    /// Note: Reserved for future agent/git integration; currently stored in `RunState`
+    /// but not read by current linker implementations.
     pub fn git_remote(mut self, remote: Arc<dyn GitRemote>) -> Self {
         self.git_remote = remote;
         self
     }
 
+    /// Sets the SpawnPolicy.
+    ///
+    /// `spawn_policy.max_concurrency` configures the maximum concurrent child processes;
+    /// `max_depth` is reserved for future subagent hierarchy enforcement.
     pub fn spawn_policy(mut self, policy: SpawnPolicy) -> Self {
         self.spawn_policy = policy;
         self
     }
 
+    /// Sets the SessionStore.
+    ///
+    /// Note: Reserved for future conversation/session persistence; currently stored in
+    /// `RunState` but not read by current linker implementations.
     pub fn session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
         self.session_store = store;
         self

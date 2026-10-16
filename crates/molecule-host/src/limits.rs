@@ -4,6 +4,9 @@ use std::time::Duration;
 use wasmtime::{Error, ResourceLimiter};
 
 /// Configuration for execution limits: wall-clock epoch deadline and linear memory cap.
+///
+/// NOTE: `memory_bytes` bounds Wasm linear memory growth across the run. Table element
+/// growth is not constrained by this cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub epoch_deadline: Duration,
@@ -85,6 +88,7 @@ impl ResourceLimiter for MemoryLimiter {
         Ok(())
     }
 
+    /// Note: Table growth is not constrained by `max_bytes`, which caps only linear memory.
     fn table_growing(
         &mut self,
         _current: usize,

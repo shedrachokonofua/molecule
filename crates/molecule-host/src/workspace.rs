@@ -15,6 +15,7 @@ pub struct Workspace {
     root: PathBuf,
     mode: WorkspaceMode,
     skills_dir: Option<PathBuf>,
+    skills_file: Option<Arc<std::io::Result<fs::File>>>,
     dir: Arc<std::io::Result<fs::File>>,
 }
 
@@ -34,11 +35,13 @@ impl Workspace {
             root: canonical_root,
             mode,
             skills_dir: None,
+            skills_file: None,
             dir: Arc::new(dir_res),
         }
     }
 
     pub fn with_skills_dir(mut self, skills_dir: Option<PathBuf>) -> Self {
+        self.skills_file = skills_dir.as_ref().map(|p| Arc::new(fs::File::open(p)));
         self.skills_dir = skills_dir;
         self
     }
@@ -119,6 +122,7 @@ impl Workspace {
             root: canonical_candidate,
             mode: self.mode,
             skills_dir: self.skills_dir.clone(),
+            skills_file: self.skills_file.clone(),
             dir: Arc::new(Ok(child_file)),
         })
     }
@@ -158,7 +162,30 @@ impl Workspace {
             builder.preopened_dir(&self.root, "/work", perms)?;
         }
 
-        if let Some(skills) = &self.skills_dir
+        if let Some(skills_file_arc) = &self.skills_file {
+            if let Ok(skills_file) = skills_file_arc.as_ref() {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::fd::AsRawFd;
+                    let fd = skills_file.as_raw_fd();
+                    let proc_fd_path = format!("/proc/self/fd/{}", fd);
+                    builder.preopened_dir(&proc_fd_path, "/skills", FsPerms::ReadOnly)?;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    use std::os::fd::AsRawFd;
+                    let fd = skills_file.as_raw_fd();
+                    let proc_fd_path = format!("/dev/fd/{}", fd);
+                    builder.preopened_dir(&proc_fd_path, "/skills", FsPerms::ReadOnly)?;
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    if let Some(skills) = &self.skills_dir {
+                        builder.preopened_dir(skills, "/skills", FsPerms::ReadOnly)?;
+                    }
+                }
+            }
+        } else if let Some(skills) = &self.skills_dir
             && skills.exists()
         {
             builder.preopened_dir(skills, "/skills", FsPerms::ReadOnly)?;
