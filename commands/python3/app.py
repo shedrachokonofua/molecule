@@ -15,8 +15,16 @@ from wit_world import exports
 from wit_world.imports import environment
 
 
+# Importing these prints or opens a browser at build time.
+_SIDE_EFFECT_MODULES = {"antigravity", "this"}
+
+
 def _import_everything() -> None:
+    # Platform-only modules (Windows, msvc, gnu-dbm) cannot import on WASI and are
+    # expected to fail, so their errors are ignored.
     for module in pkgutil.walk_packages(onerror=lambda _name: None):
+        if module.name in _SIDE_EFFECT_MODULES:
+            continue
         if module.name.rsplit(".", 1)[-1] == "__main__":
             continue
         try:
