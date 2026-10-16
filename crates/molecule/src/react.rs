@@ -226,7 +226,7 @@ pub fn run(
         }
         let turn = match turn {
             Ok(turn) => turn,
-            Err(e) => return finish(Status::Stuck, format!("model error: {e}"), history),
+            Err(e) => return finish(Status::Failed, format!("model error: {e}"), history),
         };
 
         if turn.tool_calls.is_empty() {
@@ -247,7 +247,14 @@ pub fn run(
             tool_calls: turn.tool_calls.clone(),
         });
 
-        let observations = run_calls(&turn.tool_calls, tools, policy, sink, &mut plan);
+        let observations = run_calls(
+            &turn.tool_calls,
+            config.plan_enabled,
+            tools,
+            policy,
+            sink,
+            &mut plan,
+        );
         let mut stop = false;
         let mut nudge = false;
         for (call, (output, is_error)) in turn.tool_calls.iter().zip(observations) {
@@ -304,39 +311,55 @@ pub fn plan_batches(calls: &[ToolCall], is_read_only: impl Fn(&str) -> bool) -> 
 /// against the same tool state.
 fn run_calls(
     calls: &[ToolCall],
+    plan_enabled: bool,
     tools: &mut dyn ToolHost,
     policy: &mut dyn PolicyGate,
     sink: &mut dyn EventSink,
     plan: &mut Option<String>,
 ) -> Vec<(String, bool)> {
+    let available = available_tools(tools.specs(), plan_enabled);
     let mut results: Vec<(String, bool)> = vec![(String::new(), false); calls.len()];
     for batch in plan_batches(calls, |name| tools.is_read_only(name)) {
         for idx in batch {
-            results[idx] = run_one(&calls[idx], tools, policy, sink, plan);
+            results[idx] = run_one(&calls[idx], &available, tools, policy, sink, plan);
         }
     }
     results
 }
 
+/// The names a call may use this run. `update_plan` is present only when the
+/// plan is enabled.
+fn available_tools(mut specs: Vec<String>, plan_enabled: bool) -> Vec<String> {
+    if plan_enabled {
+        specs.push(tools::UPDATE_PLAN.to_string());
+    }
+    specs
+}
+
 fn run_one(
     call: &ToolCall,
+    available: &[String],
     tools: &mut dyn ToolHost,
     policy: &mut dyn PolicyGate,
     sink: &mut dyn EventSink,
     plan: &mut Option<String>,
 ) -> (String, bool) {
+    if !available.iter().any(|name| name == &call.name) {
+        return (tools::unknown_tool_observation(&call.name, available), true);
+    }
+    match policy.check(call) {
+        Verdict::Deny(reason) => return (reason, true),
+        Verdict::Allow => {}
+    }
     if call.name == tools::UPDATE_PLAN {
         let text = plan_text(&call.args_json);
         sink.plan(&text);
         *plan = Some(text.clone());
         return (text, false);
     }
-    match policy.check(call) {
-        Verdict::Deny(reason) => (reason, true),
-        Verdict::Allow => match tools.invoke(call) {
-            Ok(out) => (tools::cap_result(&out), false),
-            Err(e) => (tools::cap_result(&e), true),
-        },
+    match tools.invoke(call) {
+        Ok(out) => (tools::cap_result(&out), false),
+        Err(e) => (tools::cap_result(&e), true),
     }
 }
 
@@ -661,6 +684,84 @@ mod loop_tests {
             assistant_texts.is_empty(),
             "a final turn is returned as the outcome, and its streamed deltas are not kept in history"
         );
+    }
+
+    #[test]
+    fn test_model_error_fails_the_run_not_stuck() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::new(),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools { known: vec![], fail_with: None };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        assert_eq!(out.status, Status::Failed);
+        assert!(out.answer.contains("script exhausted"));
+    }
+
+    #[test]
+    fn test_loop_builds_unknown_tool_listing_from_available_tools() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools { known: vec!["bash", "read_file"], fail_with: None };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        let observation = out.history.iter().find_map(|m| match m {
+            Message::Observation { output, is_error: true, .. } => Some(output.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            observation.as_deref(),
+            Some("error: unknown tool `run_tests`. Available tools: bash, read_file"),
+        );
+    }
+
+    #[test]
+    fn test_update_plan_is_unknown_when_plan_is_disabled() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("update_plan", r#"{"plan":"x"}"#), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools { known: vec!["bash"], fail_with: None };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        assert!(sink.plans.is_empty(), "a disabled plan tool must not emit plan events");
+        assert!(out.history.iter().any(|m| matches!(m, Message::Observation { output, is_error: true, .. } if output.contains("unknown tool `update_plan`"))));
+    }
+
+    #[test]
+    fn test_policy_gates_update_plan_too() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("update_plan", r#"{"plan":"x"}"#), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools { known: vec!["bash"], fail_with: None };
+        let mut policy = Policy { deny: Some("plans locked") };
+        let mut sink = Recorder::default();
+        let config = RunConfig { bounds: bounds(5), plan_enabled: true, answer_schema: None };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        assert!(sink.plans.is_empty(), "a denied update_plan must not change the plan");
+        assert!(out.history.iter().any(|m| matches!(m, Message::Observation { output, is_error: true, .. } if output == "plans locked")));
     }
 
     #[test]
