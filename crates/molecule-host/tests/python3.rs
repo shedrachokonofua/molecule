@@ -43,7 +43,12 @@ async fn python3_component_instantiates_under_host() -> anyhow::Result<()> {
 
     let out = run_command(registry, &workspace, &python3(&["-c", "print('ready')"])).await?;
 
-    assert_eq!(out.code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(out.stdout, b"ready\n");
     Ok(())
 }
@@ -67,7 +72,12 @@ with open("/work/note.txt") as f:
 "#;
     let out = run_command(registry, &workspace, &python3(&["-c", script])).await?;
 
-    assert_eq!(out.code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(out.stdout, b"True\n");
     Ok(())
 }
@@ -83,7 +93,12 @@ async fn python3_runs_script_from_stdin() -> anyhow::Result<()> {
     spec.stdin = b"print(sum(range(5)))\n".to_vec();
     let out = run_command(registry, &workspace, &spec).await?;
 
-    assert_eq!(out.code, 0, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(out.stdout, b"10\n");
     Ok(())
 }
