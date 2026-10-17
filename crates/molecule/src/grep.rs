@@ -7,6 +7,14 @@
 use regex::RegexBuilder;
 use std::path::{Path, PathBuf};
 
+/// Files larger than this are skipped by grep. A whole file is read into memory
+/// before it is searched, so the bound caps that memory per file.
+pub const MAX_GREP_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Matches beyond this many are dropped, and a note says so. Output is built
+/// in memory, so the bound caps its growth before the observation cap applies.
+pub const MAX_GREP_MATCHES: usize = 500;
+
 /// Grep execution parameters.
 #[derive(Debug, Clone)]
 pub struct GrepOptions<'a> {
@@ -48,9 +56,10 @@ pub fn grep_in_process(
         .map_err(|e| format!("invalid regex pattern '{pattern}': {e}"))?;
 
     let mut output = String::new();
+    let mut matches = 0usize;
 
     if target_path.is_file() {
-        grep_file(&re, target_path, root_dir, &mut output)?;
+        grep_file(&re, target_path, root_dir, &mut output, &mut matches)?;
     } else if target_path.is_dir() {
         let mut dirs = vec![target_path.to_path_buf()];
         while let Some(dir) = dirs.pop() {
@@ -76,8 +85,8 @@ pub fn grep_in_process(
                 let path = entry.path();
                 if file_type.is_dir() {
                     dirs.push(path);
-                } else if file_type.is_file() {
-                    let _ = grep_file(&re, &path, root_dir, &mut output);
+                } else if file_type.is_file() && matches < MAX_GREP_MATCHES {
+                    let _ = grep_file(&re, &path, root_dir, &mut output, &mut matches);
                 }
             }
         }
@@ -85,6 +94,11 @@ pub fn grep_in_process(
         return Err(format!("path not found: {}", target_path.display()));
     }
 
+    if matches >= MAX_GREP_MATCHES {
+        output.push_str(&format!(
+            "[grep stopped: showing first {MAX_GREP_MATCHES} matches]\n"
+        ));
+    }
     Ok(output)
 }
 
@@ -93,7 +107,11 @@ fn grep_file(
     path: &Path,
     root_dir: &Path,
     output: &mut String,
+    matches: &mut usize,
 ) -> Result<(), String> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_GREP_FILE_BYTES as u64) {
+        return Ok(());
+    }
     // Read file if valid UTF-8 text
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
@@ -112,8 +130,12 @@ fn grep_file(
     };
 
     for (line_num, line) in content.lines().enumerate() {
+        if *matches >= MAX_GREP_MATCHES {
+            break;
+        }
         if re.is_match(line) {
             output.push_str(&format!("{}:{}:{}\n", display_path, line_num + 1, line));
+            *matches += 1;
         }
     }
 
@@ -189,6 +211,36 @@ mod tests {
         let result = grep_in_process("[unclosed", root, root, true);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("invalid regex"));
+    }
+
+    #[test]
+    fn test_grep_skips_files_over_the_size_bound() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let huge = "needle\n".repeat(MAX_GREP_FILE_BYTES / 7 + 1);
+        std::fs::write(root.join("huge.txt"), huge).unwrap();
+        std::fs::write(root.join("small.txt"), "needle\n").unwrap();
+
+        let result = grep_in_process("needle", root, root, true).unwrap();
+
+        assert_eq!(result, "small.txt:1:needle\n");
+    }
+
+    #[test]
+    fn test_grep_stops_collecting_matches_at_the_bound() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let lines = "hit\n".repeat(MAX_GREP_MATCHES + 50);
+        std::fs::write(root.join("many.txt"), lines).unwrap();
+
+        let result = grep_in_process("hit", root, root, true).unwrap();
+
+        let match_lines = result
+            .lines()
+            .filter(|l| l.starts_with("many.txt:"))
+            .count();
+        assert_eq!(match_lines, MAX_GREP_MATCHES);
+        assert!(result.ends_with("[grep stopped: showing first 500 matches]\n"));
     }
 
     #[test]
