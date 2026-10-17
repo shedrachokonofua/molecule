@@ -172,6 +172,8 @@ impl BashSession {
         // The wasm stub of brush's executable check accepts any bare name, so an
         // unregistered name would fail with 126 instead of 127. Brush consults the
         // spawn handler before its PATH search, so it answers those names first.
+        // Native brush has no such hook, so native shells run PATH binaries too:
+        // native is a trusted development path, not a sandbox.
         #[cfg(target_family = "wasm")]
         install_not_found_spawn_handler();
         Ok(Self { shell, host })
@@ -411,6 +413,25 @@ mod tests {
             assert_eq!(calls[0].0, "tool");
             assert_eq!(calls[0].1, vec!["a".to_string(), "b".to_string()]);
             assert_eq!(calls[0].2, "/var");
+        });
+    }
+
+    /// Native builds are trusted-only: brush's external spawn hook exists only on
+    /// the wasm stub, so a PATH binary the host never registered still runs. This
+    /// pins that, so the boundary is stated by a test rather than assumed.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_native_runs_unregistered_path_binaries_because_native_is_trusted() {
+        rt().block_on(async {
+            let fake = Arc::new(FakeHost::default());
+            let host: Arc<dyn CommandHost> = fake.clone();
+            let mut session = BashSession::new(host, Path::new("/tmp")).await.unwrap();
+            let out = session.run("sh -c 'echo native'").await.unwrap();
+            assert_eq!(out.stdout, "native\n");
+            assert!(
+                fake.calls.lock().unwrap().is_empty(),
+                "the host was not asked"
+            );
         });
     }
 
