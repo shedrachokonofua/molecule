@@ -297,18 +297,16 @@ async fn test_deltas_stream_and_are_delivered_before_the_run_finishes() -> anyho
         request("stream", ActionSpace::Tools),
     );
     let mut events = handle.events();
+    let first_delta = loop {
+        match events.next().await {
+            Some(Event::Delta(d)) => break d,
+            Some(_) => continue,
+            None => anyhow::bail!("the event stream ended before any delta arrived"),
+        }
+    };
+    assert_eq!(first_delta.text, "streamed");
     let outcome = handle.join().await?;
     assert_eq!(outcome.status, Status::Completed);
-
-    let mut seen = Vec::new();
-    while let Some(event) = events.next().await {
-        seen.push(event);
-    }
-    assert!(
-        seen.iter()
-            .any(|e| matches!(e, Event::Delta(d) if d.text == "streamed")),
-        "the streamed delta must be delivered"
-    );
     Ok(())
 }
 
