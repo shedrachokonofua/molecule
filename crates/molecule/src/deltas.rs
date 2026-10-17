@@ -177,19 +177,19 @@ impl DeltaCoalescer {
     /// Flush a specific block completely (e.g. before the block's final event).
     pub fn flush_block(&mut self, msg: &str, block: u32) -> Option<Delta> {
         let key = (msg.to_string(), block);
-        if let Some(state) = self.blocks.get_mut(&key) {
-            if !state.buffer.is_empty() {
-                let chunk = std::mem::take(&mut state.buffer);
-                let offset = state.buffer_start_offset;
-                state.buffer_start_offset = state.total_scalar_offset;
-                return Some(Delta {
-                    msg: msg.to_string(),
-                    block,
-                    kind: state.kind,
-                    offset,
-                    text: chunk,
-                });
-            }
+        if let Some(state) = self.blocks.get_mut(&key)
+            && !state.buffer.is_empty()
+        {
+            let chunk = std::mem::take(&mut state.buffer);
+            let offset = state.buffer_start_offset;
+            state.buffer_start_offset = state.total_scalar_offset;
+            return Some(Delta {
+                msg: msg.to_string(),
+                block,
+                kind: state.kind,
+                offset,
+                text: chunk,
+            });
         }
         None
     }
