@@ -409,14 +409,14 @@ fn run_one(
         return (tools::unknown_tool_observation(&call.name, available), true);
     }
     match policy.check(call) {
-        Verdict::Deny(reason) => return (reason, true),
+        Verdict::Deny(reason) => return (tools::cap_result(&reason), true),
         Verdict::Allow => {}
     }
     if call.name == tools::UPDATE_PLAN {
         let text = plan_text(&call.args_json);
         sink.plan(&text);
         *plan = Some(text.clone());
-        return (text, false);
+        return (tools::cap_result(&text), false);
     }
     match tools.invoke(call) {
         Ok(out) => {
@@ -1128,6 +1128,94 @@ mod loop_tests {
                 .all(|m| !matches!(m, Message::Observation { .. })),
             "no tool may run once the deadline has passed"
         );
+    }
+
+    #[test]
+    fn test_policy_deny_reason_is_capped_in_history() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("bash", r#"{"command":"ls"}"#), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: None,
+        };
+        struct DenyAll(String);
+        impl PolicyGate for DenyAll {
+            fn check(&mut self, _call: &ToolCall) -> Verdict {
+                Verdict::Deny(self.0.clone())
+            }
+        }
+        let mut policy = DenyAll("x".repeat(tools::RESULT_CAP_CHARS + 500));
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+        let out = run(
+            "task",
+            &config,
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        let observation = out
+            .history
+            .iter()
+            .find_map(|m| match m {
+                Message::Observation { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .expect("the denied call leaves an observation");
+        assert!(
+            observation.contains("output truncated"),
+            "a deny reason longer than the cap must be cut"
+        );
+        assert!(observation.chars().count() <= tools::RESULT_CAP_CHARS + 100);
+    }
+
+    #[test]
+    fn test_update_plan_text_is_capped_in_history() {
+        let huge_plan = "p".repeat(tools::RESULT_CAP_CHARS + 500);
+        let args = format!(r#"{{"plan":"{huge_plan}"}}"#);
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call(tools::UPDATE_PLAN, &args), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: true,
+            answer_schema: None,
+        };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        let observation = out
+            .history
+            .iter()
+            .find_map(|m| match m {
+                Message::Observation { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .expect("update_plan leaves an observation");
+        assert!(observation.contains("output truncated"));
+        assert!(observation.chars().count() <= tools::RESULT_CAP_CHARS + 100);
     }
 
     #[test]
