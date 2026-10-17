@@ -153,7 +153,8 @@ impl Workspace {
 
     /// Resolves `path` under the root. Absolute paths outside the root and `..`
     /// components that climb out of it are refused. Normalization is lexical so
-    /// that files which do not exist yet can still be written.
+    /// that files which do not exist yet can still be written; links are then
+    /// refused by `refuse_symlinks_below_root`, which lexical checks cannot see.
     fn resolve(&self, path: &str) -> Result<PathBuf, String> {
         let joined = crate::grep::resolve_path(&self.root, Some(path));
         let mut normalized = PathBuf::new();
@@ -165,11 +166,34 @@ impl Workspace {
                 other => normalized.push(other.as_os_str()),
             }
         }
-        if normalized.starts_with(&self.root) {
-            Ok(normalized)
-        } else {
-            Err(format!("path `{path}` is outside the workspace"))
+        if !normalized.starts_with(&self.root) {
+            return Err(format!("path `{path}` is outside the workspace"));
         }
+        self.refuse_symlinks_below_root(&normalized, path)?;
+        Ok(normalized)
+    }
+
+    /// Refuses `full` when any component between the root and `full` is a
+    /// symbolic link, including a dangling one. Links are refused even when they
+    /// point inside the root: following them would let a write reach a target
+    /// the read ledger never saw. The root itself may be a link, since the
+    /// embedder chose it.
+    fn refuse_symlinks_below_root(&self, full: &Path, path: &str) -> Result<(), String> {
+        let Ok(rel) = full.strip_prefix(&self.root) else {
+            return Ok(());
+        };
+        let mut current = self.root.clone();
+        for component in rel.components() {
+            current.push(component);
+            if let Ok(meta) = std::fs::symlink_metadata(&current)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "path `{path}` goes through a symbolic link, which is not allowed in the workspace"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Returns the file's text and records its content as read in this run.
@@ -221,8 +245,14 @@ impl Workspace {
                 continue;
             };
             for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    continue;
+                }
                 let path = entry.path();
-                if path.is_dir() {
+                if file_type.is_dir() {
                     dirs.push(path);
                 } else if let Ok(rel) = path.strip_prefix(&self.root) {
                     let rel = rel.to_string_lossy().into_owned();
@@ -365,6 +395,91 @@ mod tests {
                 .unwrap_err()
                 .contains("outside the workspace")
         );
+    }
+
+    #[cfg(unix)]
+    fn outside_secret(dir: &Path) -> PathBuf {
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "outside").unwrap();
+        secret
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_through_symlinked_directory_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside_secret(outside.path());
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("dir")).unwrap();
+        let err = ws.read_file("dir/secret.txt").unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert!(secret.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_of_symlinked_file_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside_secret(outside.path());
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(&secret, dir.path().join("link.txt")).unwrap();
+        let err = ws.read_file("link.txt").unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_through_symlinked_file_leaves_target_untouched() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside_secret(outside.path());
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(&secret, dir.path().join("link.txt")).unwrap();
+        let err = ws.write_file("link.txt", "clobbered").unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "outside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_to_dangling_symlink_is_refused_and_creates_nothing() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("created.txt");
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(&target, dir.path().join("dangling.txt")).unwrap();
+        let err = ws.write_file("dangling.txt", "x").unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert!(!target.exists(), "write must not follow a dangling link");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_edit_through_symlinked_directory_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside_secret(outside.path());
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("dir")).unwrap();
+        let err = ws
+            .edit_file("dir/secret.txt", "outside", "changed")
+            .unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "outside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_glob_and_grep_do_not_follow_symlinks_out_of_root() {
+        let outside = tempfile::tempdir().unwrap();
+        outside_secret(outside.path());
+        let (dir, ws) = workspace_with(&[("inside.txt", "needle\n")]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("dir")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("file.txt"),
+        )
+        .unwrap();
+        assert_eq!(ws.glob("**/*").unwrap(), "inside.txt");
+        let hits = ws.grep("outside", None).unwrap();
+        assert_eq!(hits, "");
     }
 
     #[test]

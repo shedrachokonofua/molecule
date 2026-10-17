@@ -67,10 +67,16 @@ pub fn grep_in_process(
             sorted_entries.sort_by_key(|e| e.path());
 
             for entry in sorted_entries {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    continue;
+                }
                 let path = entry.path();
-                if path.is_dir() {
+                if file_type.is_dir() {
                     dirs.push(path);
-                } else if path.is_file() {
+                } else if file_type.is_file() {
                     let _ = grep_file(&re, &path, root_dir, &mut output);
                 }
             }
