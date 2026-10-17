@@ -320,12 +320,12 @@ async fn test_concurrent_runs_do_not_see_each_others_files() -> anyhow::Result<(
     let model_a = ScriptedModel::new(vec![
         call_turn(
             "bash",
-            r#"{"command":"echo run-a > mine.txt && cat mine.txt"}"#,
+            r#"{"command":"echo run-a > mine.txt && cat /work/mine.txt"}"#,
         ),
         text_turn("a done"),
     ]);
     let model_b = ScriptedModel::new(vec![
-        call_turn("bash", r#"{"command":"cat mine.txt || echo absent"}"#),
+        call_turn("bash", r#"{"command":"cat /work/mine.txt || echo absent"}"#),
         text_turn("b done"),
     ]);
     let host_a = host_with(model_a.clone())?;
@@ -347,6 +347,17 @@ async fn test_concurrent_runs_do_not_see_each_others_files() -> anyhow::Result<(
 
     assert_eq!(out_a?.status, Status::Completed);
     assert_eq!(out_b?.status, Status::Completed);
+    let own = model_a.requests()[1]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("id-bash"))
+        .expect("run a observed its bash call")
+        .content
+        .clone();
+    assert!(
+        own.contains("run-a"),
+        "run a must read back its own file, got: {own}"
+    );
     let observation = model_b.requests()[1]
         .messages
         .iter()
