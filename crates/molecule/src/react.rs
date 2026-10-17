@@ -398,9 +398,30 @@ fn run_one(
         return (text, false);
     }
     match tools.invoke(call) {
-        Ok(out) => (tools::cap_result(&out), false),
-        Err(e) => (tools::cap_result(&e), true),
+        Ok(out) => {
+            emit_tool_output(sink, call, &out);
+            (tools::cap_result(&out), false)
+        }
+        Err(e) => {
+            emit_tool_output(sink, call, &e);
+            (tools::cap_result(&e), true)
+        }
     }
+}
+
+/// Sends a call's output to the sink as one tool-output delta, keyed by the call
+/// id so it stays apart from model text and other calls. Never enters history.
+fn emit_tool_output(sink: &mut dyn EventSink, call: &ToolCall, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    sink.delta(Delta {
+        msg: call.id.clone(),
+        block: 0,
+        kind: DeltaKind::ToolOutput,
+        offset: 0,
+        text: text.to_string(),
+    });
 }
 
 fn plan_text(args_json: &str) -> String {
@@ -971,6 +992,37 @@ mod loop_tests {
             Some(3),
             "block 0's stale piece must flush at block 1's boundary: first, buffered, and block 1's first"
         );
+    }
+
+    #[test]
+    fn test_tool_output_is_sent_as_tool_output_deltas() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("bash", r#"{"command":"ls"}"#), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        let output: Vec<&Delta> = sink
+            .deltas
+            .iter()
+            .filter(|d| d.kind == DeltaKind::ToolOutput)
+            .collect();
+        assert_eq!(output.len(), 1, "one tool-output delta per call");
+        assert_eq!(output[0].text, "ran bash");
+        assert_eq!(output[0].offset, 0);
     }
 
     #[test]
