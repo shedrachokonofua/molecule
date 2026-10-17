@@ -236,7 +236,7 @@ pub fn run(
     let mut retries_left = 1usize;
 
     for _turn in 0..config.bounds.max_turns {
-        if now_ms().saturating_sub(start) >= config.bounds.deadline_ms {
+        if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
             return finish(Status::Deadline, String::new(), history);
         }
 
@@ -256,6 +256,9 @@ pub fn run(
         };
         for delta in coalescer.flush_all() {
             sink.delta(delta);
+        }
+        if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
+            return finish(Status::Deadline, String::new(), history);
         }
         let turn = match turn {
             Ok(turn) => turn,
@@ -290,10 +293,16 @@ pub fn run(
             policy,
             sink,
             &mut plan,
+            &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
         );
         let mut stop = false;
         let mut nudge = false;
-        for (call, (output, is_error)) in turn.tool_calls.iter().zip(observations) {
+        let mut out_of_time = false;
+        for (call, observation) in turn.tool_calls.iter().zip(observations) {
+            let Some((output, is_error)) = observation else {
+                out_of_time = true;
+                break;
+            };
             history.push(Message::Observation {
                 call_id: call.id.clone(),
                 output,
@@ -305,6 +314,9 @@ pub fn run(
                 StuckAction::None => {}
             }
         }
+        if out_of_time {
+            return finish(Status::Deadline, String::new(), history);
+        }
         if stop {
             return finish(Status::Stuck, String::new(), history);
         }
@@ -314,6 +326,10 @@ pub fn run(
     }
 
     finish(Status::MaxTurns, String::new(), history)
+}
+
+fn past_deadline(now: u64, start: u64, deadline_ms: u64) -> bool {
+    now.saturating_sub(start) >= deadline_ms
 }
 
 fn finish(status: Status, answer: String, history: Vec<Message>) -> Outcome {
@@ -346,9 +362,10 @@ pub fn plan_batches(calls: &[ToolCall], is_read_only: impl Fn(&str) -> bool) -> 
     batches
 }
 
-/// Runs one turn's calls and returns one `(output, is_error)` per call, in call
-/// order. Each batch from `plan_batches` runs in order; calls in a batch run
-/// against the same tool state.
+/// Runs one turn's calls and returns one entry per call, in call order. An entry
+/// is `None` when `can_run` refused the call, so the caller can tell a skipped
+/// call from one that ran. Each batch from `plan_batches` runs in order; calls in
+/// a batch run against the same tool state.
 fn run_calls(
     calls: &[ToolCall],
     plan_enabled: bool,
@@ -356,12 +373,16 @@ fn run_calls(
     policy: &mut dyn PolicyGate,
     sink: &mut dyn EventSink,
     plan: &mut Option<String>,
-) -> Vec<(String, bool)> {
+    can_run: &mut dyn FnMut() -> bool,
+) -> Vec<Option<(String, bool)>> {
     let available = available_tools(tools.specs(), plan_enabled);
-    let mut results: Vec<(String, bool)> = vec![(String::new(), false); calls.len()];
+    let mut results: Vec<Option<(String, bool)>> = vec![None; calls.len()];
     for batch in plan_batches(calls, |name| tools.is_read_only(name)) {
         for idx in batch {
-            results[idx] = run_one(&calls[idx], &available, tools, policy, sink, plan);
+            if !can_run() {
+                return results;
+            }
+            results[idx] = Some(run_one(&calls[idx], &available, tools, policy, sink, plan));
         }
     }
     results
@@ -1023,6 +1044,90 @@ mod loop_tests {
         assert_eq!(output.len(), 1, "one tool-output delta per call");
         assert_eq!(output[0].text, "ran bash");
         assert_eq!(output[0].offset, 0);
+    }
+
+    /// A model whose single turn takes `cost_ms` on the shared clock. The loop's
+    /// pre-call deadline check runs at time 0, so it passes; only a check after
+    /// `respond` can see that the turn overran the deadline.
+    struct SlowModel {
+        clock: std::rc::Rc<std::cell::Cell<u64>>,
+        cost_ms: u64,
+        turn: Option<Turn>,
+    }
+
+    impl ModelClient for SlowModel {
+        fn respond(
+            &mut self,
+            _history: &[Message],
+            _plan: Option<&str>,
+            _pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            self.clock.set(self.clock.get() + self.cost_ms);
+            self.turn
+                .take()
+                .ok_or_else(|| "script exhausted".to_string())
+        }
+    }
+
+    fn run_over_deadline(model: &mut SlowModel, tools: &mut Tools) -> Outcome {
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 5,
+                deadline_ms: 10,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let clock = model.clock.clone();
+        run(
+            "task",
+            &config,
+            model,
+            tools,
+            &mut policy,
+            &mut sink,
+            &mut || clock.get(),
+        )
+    }
+
+    #[test]
+    fn test_final_answer_after_deadline_is_not_completed() {
+        let clock = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut model = SlowModel {
+            clock,
+            cost_ms: 100,
+            turn: Some(final_turn("late answer")),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let out = run_over_deadline(&mut model, &mut tools);
+        assert_eq!(out.status, Status::Deadline);
+    }
+
+    #[test]
+    fn test_tool_calls_after_deadline_do_not_execute() {
+        let clock = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut model = SlowModel {
+            clock,
+            cost_ms: 100,
+            turn: Some(turn_call("bash", r#"{"command":"rm -rf x"}"#)),
+        };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: None,
+        };
+        let out = run_over_deadline(&mut model, &mut tools);
+        assert_eq!(out.status, Status::Deadline);
+        assert!(
+            out.history
+                .iter()
+                .all(|m| !matches!(m, Message::Observation { .. })),
+            "no tool may run once the deadline has passed"
+        );
     }
 
     #[test]
