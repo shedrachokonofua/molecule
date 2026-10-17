@@ -160,7 +160,7 @@ impl StuckTracker {
 
     /// Record one call and its outcome, returning the action to take.
     pub fn record(&mut self, call: &ToolCall, failed: bool) -> StuckAction {
-        let key = format!("{}\u{0}{}", call.name, call.args_json);
+        let key = format!("{}\u{0}{}", call.name, canonical_args(&call.args_json));
         if self.last_key.as_deref() == Some(key.as_str()) {
             self.repeats += 1;
         } else {
@@ -183,6 +183,16 @@ impl StuckTracker {
         } else {
             StuckAction::None
         }
+    }
+}
+
+/// Arguments in a form where equal calls compare equal: parsed and written back,
+/// which sorts object keys and drops insignificant whitespace. Malformed JSON
+/// keeps its raw text, so it still gets a stable identity.
+fn canonical_args(args_json: &str) -> String {
+    match serde_json::from_str::<Value>(args_json) {
+        Ok(value) => value.to_string(),
+        Err(_) => args_json.to_string(),
     }
 }
 
@@ -502,6 +512,53 @@ mod tests {
         for _ in 0..7 {
             assert_ne!(t.record(&c, true), StuckAction::Stop);
         }
+    }
+
+    #[test]
+    fn test_key_reordered_args_count_as_identical() {
+        let mut t = StuckTracker::new();
+        let mut last = StuckAction::None;
+        for i in 0..8 {
+            let args = if i % 2 == 0 {
+                r#"{"path":"a.txt","old":"x","new":"y"}"#
+            } else {
+                r#"{"new":"y","old":"x","path":"a.txt"}"#
+            };
+            last = t.record(&call("edit_file", args), true);
+        }
+        assert_eq!(last, StuckAction::Stop, "reordered keys are the same call");
+    }
+
+    #[test]
+    fn test_whitespace_variant_args_count_as_identical() {
+        let mut t = StuckTracker::new();
+        let mut actions = Vec::new();
+        for i in 0..6 {
+            let args = if i % 2 == 0 {
+                r#"{"command":"ls"}"#
+            } else {
+                r#"{ "command" : "ls" }"#
+            };
+            actions.push(t.record(&call("bash", args), false));
+        }
+        assert_eq!(
+            actions[4],
+            StuckAction::Nudge,
+            "the fifth identical call nudges"
+        );
+    }
+
+    #[test]
+    fn test_canonical_args_sort_keys_and_drop_whitespace() {
+        assert_eq!(
+            canonical_args(r#"{ "b" : 1, "a" : { "y":2,"x":1 } }"#),
+            r#"{"a":{"x":1,"y":2},"b":1}"#
+        );
+    }
+
+    #[test]
+    fn test_malformed_args_keep_their_raw_identity() {
+        assert_eq!(canonical_args("{not json"), "{not json");
     }
 
     #[test]
