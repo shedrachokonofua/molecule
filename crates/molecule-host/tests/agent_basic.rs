@@ -371,6 +371,47 @@ async fn test_concurrent_runs_do_not_see_each_others_files() -> anyhow::Result<(
 }
 
 #[tokio::test]
+async fn test_bash_space_with_plan_emits_plan_and_runs_shell() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("update_plan", r#"{"plan":"1. list files"}"#),
+        call_turn("bash", r#"{"command":"echo wired"}"#),
+        text_turn("done"),
+    ]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+    let mut req = request("plan then run", ActionSpace::Bash);
+    req.config.plan = true;
+
+    let handle = host.run_agent(&bytes, workspace_in(dir.path()), req);
+    let mut events = handle.events();
+    let mut saw_plan = false;
+    while let Some(event) = events.next().await {
+        if matches!(&event, Event::Plan(p) if p == "1. list files") {
+            saw_plan = true;
+        }
+    }
+    let outcome = handle.join().await?;
+    assert_eq!(outcome.status, Status::Completed);
+    assert!(saw_plan, "update_plan must emit a plan event end to end");
+
+    let observation = model.requests()[2]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("id-bash"))
+        .expect("the shell call produced an observation")
+        .content
+        .clone();
+    assert!(
+        observation.contains("wired"),
+        "bash must run in the bash-only space, got: {observation}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_repo_fix_edits_the_source_and_the_test_passes() -> anyhow::Result<()> {
     let Some(bytes) = agent_bytes() else {
         return Ok(());
