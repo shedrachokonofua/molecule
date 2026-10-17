@@ -22,6 +22,9 @@ pub const GLOB: &str = "glob";
 pub const GREP: &str = "grep";
 pub const UPDATE_PLAN: &str = "update_plan";
 
+/// Command the host may list so that `grep` runs it instead of the in-process walk.
+const RG: &str = "rg";
+
 /// Built-in tool names for the `tools` action space, in the order the spec
 /// lists them.
 pub const TOOLS_ACTION_SPACE: &[&str] = &[BASH, READ_FILE, WRITE_FILE, EDIT_FILE, GLOB, GREP];
@@ -635,9 +638,40 @@ impl Builtins {
             GLOB => self.files.glob(&arg("pattern")?),
             GREP => {
                 let path = args.get("path").and_then(serde_json::Value::as_str);
-                self.files.grep(&arg("pattern")?, path)
+                let pattern = arg("pattern")?;
+                if self.host.commands().iter().any(|c| c == RG) {
+                    self.run_rg(&pattern, path)
+                } else {
+                    self.files.grep(&pattern, path)
+                }
             }
             other => Err(format!("{other}: not a built-in tool")),
+        }
+    }
+
+    /// Runs `rg` through the host. Exit 1 means no match, which is an empty
+    /// observation rather than an error; any other failure is reported.
+    fn run_rg(&self, pattern: &str, path: Option<&str>) -> Result<String, String> {
+        let root = self.files.root().to_string_lossy().into_owned();
+        let target = path.unwrap_or(".");
+        let args = vec![
+            "--line-number".to_string(),
+            "--no-heading".to_string(),
+            "--with-filename".to_string(),
+            "--".to_string(),
+            pattern.to_string(),
+            target.to_string(),
+        ];
+        let out = self
+            .runtime
+            .block_on(self.host.spawn(RG, args, Vec::new(), root, Vec::new()))?;
+        match out.exit_code {
+            0 => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+            1 => Ok(String::new()),
+            code => Err(format!(
+                "rg failed with exit code {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            )),
         }
     }
 
@@ -732,6 +766,86 @@ mod builtin_dispatch_tests {
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "new"
         );
+    }
+
+    /// A host that lists `rg` and answers its spawn with canned output, recording
+    /// each spawned name. Output that only `rg` could produce proves which branch ran.
+    struct RgHost {
+        rg_output: Vec<u8>,
+        rg_exit: i32,
+        spawned: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CommandHost for RgHost {
+        fn commands(&self) -> Vec<String> {
+            vec!["rg".to_string()]
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            name: &'a str,
+            _args: Vec<String>,
+            _env: Vec<(String, String)>,
+            _cwd: String,
+            _stdin: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<SpawnOutput, String>> + Send + 'a>> {
+            self.spawned.lock().unwrap().push(name.to_string());
+            let out = SpawnOutput {
+                stdout: self.rg_output.clone(),
+                stderr: Vec::new(),
+                exit_code: self.rg_exit,
+            };
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    #[test]
+    fn test_grep_spawns_rg_when_host_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle here\n").unwrap();
+        let host = Arc::new(RgHost {
+            rg_output: b"a.txt:7:from rg\n".to_vec(),
+            rg_exit: 0,
+            spawned: Default::default(),
+        });
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        let out = b.invoke(GREP, r#"{"pattern":"needle"}"#).unwrap();
+        assert_eq!(out, "a.txt:7:from rg\n");
+        assert_eq!(*host.spawned.lock().unwrap(), ["rg"]);
+    }
+
+    #[test]
+    fn test_grep_runs_in_process_when_host_does_not_list_rg() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle here\n").unwrap();
+        let mut b = builtins_in(dir.path());
+        let out = b.invoke(GREP, r#"{"pattern":"needle"}"#).unwrap();
+        assert_eq!(out, "a.txt:1:needle here\n");
+    }
+
+    #[test]
+    fn test_rg_no_match_exit_is_empty_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(RgHost {
+            rg_output: Vec::new(),
+            rg_exit: 1,
+            spawned: Default::default(),
+        });
+        let mut b = Builtins::new(Workspace::new(dir.path()), host);
+        assert_eq!(b.invoke(GREP, r#"{"pattern":"absent"}"#).unwrap(), "");
+    }
+
+    #[test]
+    fn test_rg_error_exit_is_an_error_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(RgHost {
+            rg_output: Vec::new(),
+            rg_exit: 2,
+            spawned: Default::default(),
+        });
+        let mut b = Builtins::new(Workspace::new(dir.path()), host);
+        let err = b.invoke(GREP, r#"{"pattern":"["}"#).unwrap_err();
+        assert!(err.contains("rg failed"), "got: {err}");
     }
 
     #[test]
