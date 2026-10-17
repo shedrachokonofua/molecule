@@ -119,6 +119,16 @@ fn hash_content(content: &str) -> u64 {
     h
 }
 
+/// The read-only checker command for a file, as `(command, leading args)`. The
+/// file path is appended after the args. Only a command the host lists is run.
+fn checker_for(path: &Path) -> Option<(&'static str, &'static [&'static str])> {
+    match path.extension()?.to_str()? {
+        "sh" | "bash" => Some(("bash", &["-n"])),
+        "json" => Some(("jq", &["empty"])),
+        _ => None,
+    }
+}
+
 /// Applies an exact-match replacement. The `old` text must occur exactly once so
 /// that an ambiguous edit is refused instead of guessed at.
 pub fn apply_exact_edit(content: &str, old: &str, new: &str) -> Result<String, String> {
@@ -158,7 +168,7 @@ impl Workspace {
     /// components that climb out of it are refused. Normalization is lexical so
     /// that files which do not exist yet can still be written; links are then
     /// refused by `refuse_symlinks_below_root`, which lexical checks cannot see.
-    fn resolve(&self, path: &str) -> Result<PathBuf, String> {
+    pub(crate) fn resolve(&self, path: &str) -> Result<PathBuf, String> {
         let joined = crate::grep::resolve_path(&self.root, Some(path));
         let mut normalized = PathBuf::new();
         for component in joined.components() {
@@ -224,7 +234,8 @@ impl Workspace {
     }
 
     /// Replaces the single exact occurrence of `old` with `new`. The file must
-    /// have been read in this run and be unchanged since.
+    /// have been read in this run and be unchanged since. Returns the edit's
+    /// observation without any checker output; the caller appends that.
     pub fn edit_file(&mut self, path: &str, old: &str, new: &str) -> Result<String, String> {
         let full = self.resolve(path)?;
         let current = std::fs::read_to_string(&full)
@@ -632,9 +643,14 @@ impl Builtins {
             BASH => self.run_bash(&arg("command")?),
             READ_FILE => self.files.read_file(&arg("path")?),
             WRITE_FILE => self.files.write_file(&arg("path")?, &arg("content")?),
-            EDIT_FILE => self
-                .files
-                .edit_file(&arg("path")?, &arg("old")?, &arg("new")?),
+            EDIT_FILE => {
+                let path = arg("path")?;
+                let observation = self.files.edit_file(&path, &arg("old")?, &arg("new")?)?;
+                match self.run_checker(&path) {
+                    Some(output) => Ok(format!("{observation}\n{output}")),
+                    None => Ok(observation),
+                }
+            }
             GLOB => self.files.glob(&arg("pattern")?),
             GREP => {
                 let path = args.get("path").and_then(serde_json::Value::as_str);
@@ -646,6 +662,34 @@ impl Builtins {
                 }
             }
             other => Err(format!("{other}: not a built-in tool")),
+        }
+    }
+
+    /// Runs the read-only checker for `path`'s type when the host lists its
+    /// command, and returns its output whatever the exit status: a failing lint
+    /// is exactly what the model needs to see. Spawn failures are reported too.
+    fn run_checker(&self, path: &str) -> Option<String> {
+        let (command, leading) = checker_for(Path::new(path))?;
+        if !self.host.commands().iter().any(|c| c == command) {
+            return None;
+        }
+        let absolute = self.files.resolve(path).ok()?;
+        let mut args: Vec<String> = leading.iter().map(|a| a.to_string()).collect();
+        args.push(absolute.to_string_lossy().into_owned());
+        let root = self.files.root().to_string_lossy().into_owned();
+        match self
+            .runtime
+            .block_on(self.host.spawn(command, args, Vec::new(), root, Vec::new()))
+        {
+            Ok(out) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                Some(text)
+            }
+            Err(e) => Some(format!("checker {command} failed to run: {e}")),
         }
     }
 
@@ -768,17 +812,34 @@ mod builtin_dispatch_tests {
         );
     }
 
-    /// A host that lists `rg` and answers its spawn with canned output, recording
-    /// each spawned name. Output that only `rg` could produce proves which branch ran.
-    struct RgHost {
-        rg_output: Vec<u8>,
-        rg_exit: i32,
+    /// A host that lists the given commands and answers every spawn with the same
+    /// canned result, recording each spawned name. Output only the real command
+    /// could produce is what proves which branch ran.
+    struct FakeHost {
+        listed: Vec<&'static str>,
+        stdout: Vec<u8>,
+        exit_code: i32,
         spawned: std::sync::Mutex<Vec<String>>,
     }
 
-    impl CommandHost for RgHost {
+    impl FakeHost {
+        fn listing(listed: &[&'static str], stdout: &str, exit_code: i32) -> Arc<Self> {
+            Arc::new(Self {
+                listed: listed.to_vec(),
+                stdout: stdout.as_bytes().to_vec(),
+                exit_code,
+                spawned: Default::default(),
+            })
+        }
+
+        fn spawned(&self) -> Vec<String> {
+            self.spawned.lock().unwrap().clone()
+        }
+    }
+
+    impl CommandHost for FakeHost {
         fn commands(&self) -> Vec<String> {
-            vec!["rg".to_string()]
+            self.listed.iter().map(|c| c.to_string()).collect()
         }
 
         fn spawn<'a>(
@@ -791,9 +852,9 @@ mod builtin_dispatch_tests {
         ) -> Pin<Box<dyn Future<Output = Result<SpawnOutput, String>> + Send + 'a>> {
             self.spawned.lock().unwrap().push(name.to_string());
             let out = SpawnOutput {
-                stdout: self.rg_output.clone(),
+                stdout: self.stdout.clone(),
                 stderr: Vec::new(),
-                exit_code: self.rg_exit,
+                exit_code: self.exit_code,
             };
             Box::pin(async move { Ok(out) })
         }
@@ -803,15 +864,53 @@ mod builtin_dispatch_tests {
     fn test_grep_spawns_rg_when_host_lists_it() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "needle here\n").unwrap();
-        let host = Arc::new(RgHost {
-            rg_output: b"a.txt:7:from rg\n".to_vec(),
-            rg_exit: 0,
-            spawned: Default::default(),
-        });
+        let host = FakeHost::listing(&["rg"], "a.txt:7:from rg\n", 0);
         let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
         let out = b.invoke(GREP, r#"{"pattern":"needle"}"#).unwrap();
         assert_eq!(out, "a.txt:7:from rg\n");
-        assert_eq!(*host.spawned.lock().unwrap(), ["rg"]);
+        assert_eq!(host.spawned(), ["rg"]);
+    }
+
+    #[test]
+    fn test_edit_runs_checker_for_file_type_and_appends_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("run.sh"), "echo hi\n").unwrap();
+        let host = FakeHost::listing(&["bash", "jq"], "syntax ok\n", 0);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        b.invoke(READ_FILE, r#"{"path":"run.sh"}"#).unwrap();
+        let obs = b
+            .invoke(EDIT_FILE, r#"{"path":"run.sh","old":"hi","new":"bye"}"#)
+            .unwrap();
+        assert!(obs.starts_with("edited run.sh"), "got: {obs}");
+        assert!(obs.ends_with("syntax ok\n"), "got: {obs}");
+        assert_eq!(host.spawned(), ["bash"]);
+    }
+
+    #[test]
+    fn test_edit_skips_checker_when_host_does_not_list_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "a\n").unwrap();
+        let host = FakeHost::listing(&["bash"], "should not run", 0);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        b.invoke(READ_FILE, r#"{"path":"notes.txt"}"#).unwrap();
+        let obs = b
+            .invoke(EDIT_FILE, r#"{"path":"notes.txt","old":"a","new":"b"}"#)
+            .unwrap();
+        assert_eq!(obs, "edited notes.txt");
+        assert!(host.spawned().is_empty());
+    }
+
+    #[test]
+    fn test_failing_checker_output_is_still_appended_to_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("run.sh"), "if\n").unwrap();
+        let host = FakeHost::listing(&["bash"], "run.sh: line 2: syntax error\n", 2);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host);
+        b.invoke(READ_FILE, r#"{"path":"run.sh"}"#).unwrap();
+        let obs = b
+            .invoke(EDIT_FILE, r#"{"path":"run.sh","old":"if","new":"fi"}"#)
+            .unwrap();
+        assert!(obs.contains("syntax error"), "got: {obs}");
     }
 
     #[test]
@@ -826,11 +925,7 @@ mod builtin_dispatch_tests {
     #[test]
     fn test_rg_no_match_exit_is_empty_output() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Arc::new(RgHost {
-            rg_output: Vec::new(),
-            rg_exit: 1,
-            spawned: Default::default(),
-        });
+        let host = FakeHost::listing(&["rg"], "", 1);
         let mut b = Builtins::new(Workspace::new(dir.path()), host);
         assert_eq!(b.invoke(GREP, r#"{"pattern":"absent"}"#).unwrap(), "");
     }
@@ -838,11 +933,7 @@ mod builtin_dispatch_tests {
     #[test]
     fn test_rg_error_exit_is_an_error_observation() {
         let dir = tempfile::tempdir().unwrap();
-        let host = Arc::new(RgHost {
-            rg_output: Vec::new(),
-            rg_exit: 2,
-            spawned: Default::default(),
-        });
+        let host = FakeHost::listing(&["rg"], "", 2);
         let mut b = Builtins::new(Workspace::new(dir.path()), host);
         let err = b.invoke(GREP, r#"{"pattern":"["}"#).unwrap_err();
         assert!(err.contains("rg failed"), "got: {err}");
