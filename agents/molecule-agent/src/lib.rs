@@ -15,8 +15,8 @@ mod component {
 
     use self::molecule::agent::events;
     use self::molecule::agent::types::{
-        ActionSpace, Delta as WitDelta, DeltaKind as WitDeltaKind, Event, Outcome,
-        Request, Status as WitStatus,
+        ActionSpace, Delta as WitDelta, DeltaKind as WitDeltaKind, Event, Outcome, Request,
+        Status as WitStatus,
     };
     use self::molecule::model::chat;
     use self::molecule::model::types as model_types;
@@ -35,7 +35,9 @@ mod component {
     impl exports::molecule::agent::run::Guest for Agent {
         fn run(req: Request) -> Result<Outcome, String> {
             let schema: Option<Value> = match &req.config.answer_schema {
-                Some(text) => Some(serde_json::from_str(text).map_err(|e| format!("answer-schema: {e}"))?),
+                Some(text) => {
+                    Some(serde_json::from_str(text).map_err(|e| format!("answer-schema: {e}"))?)
+                }
                 None => None,
             };
             let config = RunConfig {
@@ -53,7 +55,10 @@ mod component {
             };
             let mut tools = WitTools {
                 builtins: if matches!(req.config.action_space, ActionSpace::Bash) {
-                    ::molecule::tools::Builtins::bash_only(workspace(), std::sync::Arc::new(WitHost))
+                    ::molecule::tools::Builtins::bash_only(
+                        workspace(),
+                        std::sync::Arc::new(WitHost),
+                    )
                 } else {
                     ::molecule::tools::Builtins::new(workspace(), std::sync::Arc::new(WitHost))
                 },
@@ -82,7 +87,10 @@ mod component {
                 },
                 answer: outcome.answer,
                 session: Vec::new(),
-                usage: model_types::Usage { input_tokens: 0, output_tokens: 0 },
+                usage: model_types::Usage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
             })
         }
     }
@@ -134,7 +142,11 @@ mod component {
                     chat::DeltaKind::Reasoning => DeltaKind::Reasoning,
                     chat::DeltaKind::ToolArgs => DeltaKind::ToolArgs,
                 };
-                pieces(StreamPiece { block: delta.block, kind, text: delta.text });
+                pieces(StreamPiece {
+                    block: delta.block,
+                    kind,
+                    text: delta.text,
+                });
             }
             let completion = stream.finish()?;
             Ok(Turn {
@@ -143,7 +155,11 @@ mod component {
                     .message
                     .tool_calls
                     .into_iter()
-                    .map(|c| ToolCall { id: c.id, name: c.name, args_json: c.args_json })
+                    .map(|c| ToolCall {
+                        id: c.id,
+                        name: c.name,
+                        args_json: c.args_json,
+                    })
                     .collect(),
             })
         }
@@ -184,7 +200,9 @@ mod component {
                     .collect(),
                 tool_call_id: None,
             },
-            react::Message::Observation { call_id, output, .. } => model_types::Message {
+            react::Message::Observation {
+                call_id, output, ..
+            } => model_types::Message {
                 role,
                 content: output.clone(),
                 reasoning: None,
@@ -225,12 +243,24 @@ mod component {
 
     fn builtin_parameters(name: &str) -> &'static str {
         match name {
-            "bash" => r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#,
-            "read_file" => r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
-            "write_file" => r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#,
-            "edit_file" => r#"{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}"#,
-            "glob" => r#"{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}"#,
-            "grep" => r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}"#,
+            "bash" => {
+                r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#
+            }
+            "read_file" => {
+                r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#
+            }
+            "write_file" => {
+                r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#
+            }
+            "edit_file" => {
+                r#"{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}"#
+            }
+            "glob" => {
+                r#"{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}"#
+            }
+            "grep" => {
+                r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}"#
+            }
             _ => "{}",
         }
     }
@@ -252,21 +282,31 @@ mod component {
             cwd: String,
             stdin: Vec<u8>,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<::molecule::bash::SpawnOutput, String>> + Send + 'a>,
+            Box<
+                dyn std::future::Future<Output = Result<::molecule::bash::SpawnOutput, String>>
+                    + Send
+                    + 'a,
+            >,
         > {
             Box::pin(async move {
-                let child = self::molecule::process::spawn::spawn(&self::molecule::process::spawn::SpawnRequest {
-                    name: name.to_string(),
-                    args,
-                    env,
-                    cwd,
-                    stdin,
-                })?;
+                let child = self::molecule::process::spawn::spawn(
+                    &self::molecule::process::spawn::SpawnRequest {
+                        name: name.to_string(),
+                        args,
+                        env,
+                        cwd,
+                        stdin,
+                    },
+                )?;
                 let mut out = ::molecule::bash::SpawnOutput::default();
                 while let Some(chunk) = child.read() {
                     match chunk {
-                        self::molecule::process::spawn::OutputChunk::Stdout(bytes) => out.stdout.extend(bytes),
-                        self::molecule::process::spawn::OutputChunk::Stderr(bytes) => out.stderr.extend(bytes),
+                        self::molecule::process::spawn::OutputChunk::Stdout(bytes) => {
+                            out.stdout.extend(bytes)
+                        }
+                        self::molecule::process::spawn::OutputChunk::Stderr(bytes) => {
+                            out.stderr.extend(bytes)
+                        }
                     }
                 }
                 out.exit_code = child.wait();

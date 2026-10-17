@@ -20,7 +20,8 @@ pub const NUDGE_AFTER_IDENTICAL_CALLS: usize = 5;
 pub const STOP_AFTER_IDENTICAL_FAILURES: usize = 8;
 
 pub const STUCK_NUDGE: &str = "You have made the same call several times in a row without progress. Try a different approach.";
-pub const SCHEMA_RETRY: &str = "Your answer did not match the required JSON schema. Reply again with JSON that matches it.";
+pub const SCHEMA_RETRY: &str =
+    "Your answer did not match the required JSON schema. Reply again with JSON that matches it.";
 
 /// Run bounds, from the agent's `config.limits`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,8 +51,15 @@ pub struct ToolCall {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     User(String),
-    Assistant { text: String, tool_calls: Vec<ToolCall> },
-    Observation { call_id: String, output: String, is_error: bool },
+    Assistant {
+        text: String,
+        tool_calls: Vec<ToolCall>,
+    },
+    Observation {
+        call_id: String,
+        output: String,
+        is_error: bool,
+    },
     Nudge(String),
 }
 
@@ -183,9 +191,10 @@ pub fn check_answer(answer: &str, schema: Option<&Value>) -> Result<(), String> 
     let Some(schema) = schema else {
         return Ok(());
     };
-    let instance: Value = serde_json::from_str(answer)
-        .map_err(|e| format!("answer is not JSON: {e}"))?;
-    let validator = jsonschema::validator_for(schema).map_err(|e| format!("invalid schema: {e}"))?;
+    let instance: Value =
+        serde_json::from_str(answer).map_err(|e| format!("answer is not JSON: {e}"))?;
+    let validator =
+        jsonschema::validator_for(schema).map_err(|e| format!("invalid schema: {e}"))?;
     if validator.is_valid(&instance) {
         Ok(())
     } else {
@@ -252,7 +261,10 @@ pub fn run(
                 Ok(()) => return finish(Status::Completed, turn.text, history),
                 Err(_) if retries_left > 0 => {
                     retries_left -= 1;
-                    history.push(Message::Assistant { text: turn.text, tool_calls: Vec::new() });
+                    history.push(Message::Assistant {
+                        text: turn.text,
+                        tool_calls: Vec::new(),
+                    });
                     history.push(Message::Nudge(SCHEMA_RETRY.to_string()));
                     continue;
                 }
@@ -299,7 +311,11 @@ pub fn run(
 }
 
 fn finish(status: Status, answer: String, history: Vec<Message>) -> Outcome {
-    Outcome { status, answer, history }
+    Outcome {
+        status,
+        answer,
+        history,
+    }
 }
 
 /// Splits a turn's call indices into execution batches. A batch of up to
@@ -451,8 +467,19 @@ mod tests {
 
     #[test]
     fn test_read_only_calls_batch_up_to_eight_and_writes_stand_alone() {
-        let names = ["read_file", "read_file", "grep", "write_file", "glob", "glob"];
-        let calls: Vec<ToolCall> = names.iter().enumerate().map(|(i, n)| call(n, &format!("{i}"))).collect();
+        let names = [
+            "read_file",
+            "read_file",
+            "grep",
+            "write_file",
+            "glob",
+            "glob",
+        ];
+        let calls: Vec<ToolCall> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| call(n, &format!("{i}")))
+            .collect();
         let read_only = |name: &str| name != "write_file";
 
         let batches = plan_batches(&calls, read_only);
@@ -462,7 +489,9 @@ mod tests {
 
     #[test]
     fn test_read_only_batch_is_capped_at_eight() {
-        let calls: Vec<ToolCall> = (0..10).map(|i| call("read_file", &format!("{i}"))).collect();
+        let calls: Vec<ToolCall> = (0..10)
+            .map(|i| call("read_file", &format!("{i}")))
+            .collect();
         let batches = plan_batches(&calls, |_| true);
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].len(), MAX_PARALLEL_READ_ONLY);
@@ -474,11 +503,20 @@ mod tests {
         assert_eq!(Message::User("q".into()).role(), Role::User);
         assert_eq!(Message::Nudge("n".into()).role(), Role::User);
         assert_eq!(
-            Message::Assistant { text: String::new(), tool_calls: Vec::new() }.role(),
+            Message::Assistant {
+                text: String::new(),
+                tool_calls: Vec::new()
+            }
+            .role(),
             Role::Assistant,
         );
         assert_eq!(
-            Message::Observation { call_id: "c".into(), output: String::new(), is_error: false }.role(),
+            Message::Observation {
+                call_id: "c".into(),
+                output: String::new(),
+                is_error: false
+            }
+            .role(),
             Role::Tool,
         );
     }
@@ -532,9 +570,16 @@ mod loop_tests {
         ) -> Result<Turn, String> {
             self.seen.push(history.to_vec());
             self.seen_plans.push(plan.map(str::to_string));
-            let turn = self.turns.pop_front().ok_or_else(|| "script exhausted".to_string())?;
+            let turn = self
+                .turns
+                .pop_front()
+                .ok_or_else(|| "script exhausted".to_string())?;
             if !turn.text.is_empty() {
-                pieces(StreamPiece { block: 0, kind: DeltaKind::Text, text: turn.text.clone() });
+                pieces(StreamPiece {
+                    block: 0,
+                    kind: DeltaKind::Text,
+                    text: turn.text.clone(),
+                });
             }
             Ok(turn)
         }
@@ -585,11 +630,17 @@ mod loop_tests {
     }
 
     fn final_turn(text: &str) -> Turn {
-        Turn { text: text.to_string(), tool_calls: Vec::new() }
+        Turn {
+            text: text.to_string(),
+            tool_calls: Vec::new(),
+        }
     }
 
     fn bounds(max_turns: u32) -> Bounds {
-        Bounds { max_turns, deadline_ms: u64::MAX }
+        Bounds {
+            max_turns,
+            deadline_ms: u64::MAX,
+        }
     }
 
     fn run_with(
@@ -613,10 +664,17 @@ mod loop_tests {
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools { known: vec!["bash"], fail_with: Some("error: unknown tool `run_tests`. Available tools: bash".into()) };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: Some("error: unknown tool `run_tests`. Available tools: bash".into()),
+        };
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
-        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
 
@@ -629,14 +687,26 @@ mod loop_tests {
     #[test]
     fn test_policy_deny_becomes_the_observation() {
         let mut model = ScriptedModel {
-            turns: VecDeque::from([turn_call("bash", r#"{"command":"rm -rf /"}"#), final_turn("ok")]),
+            turns: VecDeque::from([
+                turn_call("bash", r#"{"command":"rm -rf /"}"#),
+                final_turn("ok"),
+            ]),
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools { known: vec!["bash"], fail_with: None };
-        let mut policy = Policy { deny: Some("destructive command") };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: None,
+        };
+        let mut policy = Policy {
+            deny: Some("destructive command"),
+        };
         let mut sink = Recorder::default();
-        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
 
@@ -647,14 +717,24 @@ mod loop_tests {
     #[test]
     fn test_turn_limit_stops_the_run() {
         let mut model = ScriptedModel {
-            turns: VecDeque::from([turn_call("bash", "{\"command\":\"a\"}"), turn_call("bash", "{\"command\":\"b\"}")]),
+            turns: VecDeque::from([
+                turn_call("bash", "{\"command\":\"a\"}"),
+                turn_call("bash", "{\"command\":\"b\"}"),
+            ]),
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools { known: vec!["bash"], fail_with: None };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: None,
+        };
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
-        let config = RunConfig { bounds: bounds(2), plan_enabled: false, answer_schema: None };
+        let config = RunConfig {
+            bounds: bounds(2),
+            plan_enabled: false,
+            answer_schema: None,
+        };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
 
@@ -671,17 +751,28 @@ mod loop_tests {
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools { known: vec!["bash"], fail_with: None };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: None,
+        };
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
-        let config = RunConfig { bounds: bounds(5), plan_enabled: true, answer_schema: None };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: true,
+            answer_schema: None,
+        };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
 
         assert_eq!(sink.plans, vec!["1. read 2. edit".to_string()]);
         assert_eq!(model.seen_plans[0], None);
         assert_eq!(model.seen_plans[1].as_deref(), Some("1. read 2. edit"));
-        assert!(!out.history.iter().any(|m| matches!(m, Message::Nudge(n) if n.contains("plan"))));
+        assert!(
+            !out.history
+                .iter()
+                .any(|m| matches!(m, Message::Nudge(n) if n.contains("plan")))
+        );
     }
 
     #[test]
@@ -691,17 +782,28 @@ mod loop_tests {
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools { known: vec![], fail_with: None };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
-        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
 
         assert_eq!(out.status, Status::Completed);
         let text: String = sink.deltas.iter().map(|d| d.text.as_str()).collect();
         assert_eq!(text, "hello world");
-        assert!(sink.deltas.iter().all(|d| d.msg == MODEL_MSG && d.kind == DeltaKind::Text));
+        assert!(
+            sink.deltas
+                .iter()
+                .all(|d| d.msg == MODEL_MSG && d.kind == DeltaKind::Text)
+        );
         assert_eq!(sink.deltas[0].offset, 0);
         let assistant_texts: Vec<&str> = out
             .history
@@ -725,10 +827,17 @@ mod loop_tests {
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools { known: vec![], fail_with: None };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
-        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
 
@@ -743,15 +852,26 @@ mod loop_tests {
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools { known: vec!["bash", "read_file"], fail_with: None };
+        let mut tools = Tools {
+            known: vec!["bash", "read_file"],
+            fail_with: None,
+        };
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
-        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
 
         let observation = out.history.iter().find_map(|m| match m {
-            Message::Observation { output, is_error: true, .. } => Some(output.clone()),
+            Message::Observation {
+                output,
+                is_error: true,
+                ..
+            } => Some(output.clone()),
             _ => None,
         });
         assert_eq!(
@@ -763,36 +883,64 @@ mod loop_tests {
     #[test]
     fn test_update_plan_is_unknown_when_plan_is_disabled() {
         let mut model = ScriptedModel {
-            turns: VecDeque::from([turn_call("update_plan", r#"{"plan":"x"}"#), final_turn("done")]),
+            turns: VecDeque::from([
+                turn_call("update_plan", r#"{"plan":"x"}"#),
+                final_turn("done"),
+            ]),
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools { known: vec!["bash"], fail_with: None };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: None,
+        };
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
-        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: None };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
 
-        assert!(sink.plans.is_empty(), "a disabled plan tool must not emit plan events");
+        assert!(
+            sink.plans.is_empty(),
+            "a disabled plan tool must not emit plan events"
+        );
         assert!(out.history.iter().any(|m| matches!(m, Message::Observation { output, is_error: true, .. } if output.contains("unknown tool `update_plan`"))));
     }
 
     #[test]
     fn test_policy_gates_update_plan_too() {
         let mut model = ScriptedModel {
-            turns: VecDeque::from([turn_call("update_plan", r#"{"plan":"x"}"#), final_turn("done")]),
+            turns: VecDeque::from([
+                turn_call("update_plan", r#"{"plan":"x"}"#),
+                final_turn("done"),
+            ]),
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools { known: vec!["bash"], fail_with: None };
-        let mut policy = Policy { deny: Some("plans locked") };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: None,
+        };
+        let mut policy = Policy {
+            deny: Some("plans locked"),
+        };
         let mut sink = Recorder::default();
-        let config = RunConfig { bounds: bounds(5), plan_enabled: true, answer_schema: None };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: true,
+            answer_schema: None,
+        };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
 
-        assert!(sink.plans.is_empty(), "a denied update_plan must not change the plan");
+        assert!(
+            sink.plans.is_empty(),
+            "a denied update_plan must not change the plan"
+        );
         assert!(out.history.iter().any(|m| matches!(m, Message::Observation { output, is_error: true, .. } if output == "plans locked")));
     }
 
@@ -803,11 +951,17 @@ mod loop_tests {
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools { known: vec![], fail_with: None };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let config = RunConfig {
-            bounds: Bounds { max_turns: 5, deadline_ms: 0 },
+            bounds: Bounds {
+                max_turns: 5,
+                deadline_ms: 0,
+            },
             plan_enabled: false,
             answer_schema: None,
         };
@@ -826,14 +980,25 @@ mod loop_tests {
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools { known: vec![], fail_with: None };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
-        let config = RunConfig { bounds: bounds(5), plan_enabled: false, answer_schema: Some(&schema) };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: Some(&schema),
+        };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
 
         assert_eq!(out.status, Status::Failed);
-        assert!(out.history.iter().any(|m| matches!(m, Message::Nudge(n) if n == SCHEMA_RETRY)));
+        assert!(
+            out.history
+                .iter()
+                .any(|m| matches!(m, Message::Nudge(n) if n == SCHEMA_RETRY))
+        );
     }
 }

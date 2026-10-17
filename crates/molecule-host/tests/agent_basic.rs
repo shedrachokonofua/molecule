@@ -5,6 +5,7 @@
 //! Build them with `bash commands/coreutils/build.sh` and
 //! `bash agents/molecule-agent/build.sh`.
 
+use molecule_host::bindings::molecule::agent::types::Event;
 use molecule_host::hooks::{
     ActionSpace, AgentConfig, AgentLimits, HostConfig, ModelDelta, RunRequest, Status, ToolCall,
 };
@@ -13,7 +14,6 @@ use molecule_host::registry::Registry;
 use molecule_host::run::Host;
 use molecule_host::testing::{ScriptedModel, ScriptedTurn, require_component};
 use molecule_host::workspace::{Workspace, WorkspaceMode};
-use molecule_host::bindings::molecule::agent::types::Event;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,12 +100,20 @@ async fn test_agent_completes_with_scripted_final_answer() -> anyhow::Result<()>
     let host = host_with(model.clone())?;
     let dir = tempfile::tempdir()?;
 
-    let handle = host.run_agent(&bytes, workspace_in(dir.path()), request("say done", ActionSpace::Tools));
+    let handle = host.run_agent(
+        &bytes,
+        workspace_in(dir.path()),
+        request("say done", ActionSpace::Tools),
+    );
     let outcome = handle.join().await?;
 
     assert_eq!(outcome.status, Status::Completed);
     assert_eq!(outcome.answer, "all done");
-    assert_eq!(model.requests().len(), 1, "one model call for one final turn");
+    assert_eq!(
+        model.requests().len(),
+        1,
+        "one model call for one final turn"
+    );
     Ok(())
 }
 
@@ -114,22 +122,25 @@ async fn test_unknown_tool_is_an_observation_and_the_run_recovers() -> anyhow::R
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
-    let model = ScriptedModel::new(vec![
-        call_turn("run_tests", "{}"),
-        text_turn("recovered"),
-    ]);
+    let model = ScriptedModel::new(vec![call_turn("run_tests", "{}"), text_turn("recovered")]);
     let host = host_with(model.clone())?;
     let dir = tempfile::tempdir()?;
 
     let outcome = host
-        .run_agent(&bytes, workspace_in(dir.path()), request("run the tests", ActionSpace::Tools))
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("run the tests", ActionSpace::Tools),
+        )
         .join()
         .await?;
 
     assert_eq!(outcome.status, Status::Completed);
     assert_eq!(outcome.answer, "recovered");
     let requests = model.requests();
-    let second = requests.get(1).expect("a second model call after the unknown tool");
+    let second = requests
+        .get(1)
+        .expect("a second model call after the unknown tool");
     let observation = second
         .messages
         .iter()
@@ -155,7 +166,11 @@ async fn test_repeated_failing_call_ends_the_run_stuck() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
 
     let outcome = host
-        .run_agent(&bytes, workspace_in(dir.path()), request("keep failing", ActionSpace::Tools))
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("keep failing", ActionSpace::Tools),
+        )
         .join()
         .await?;
 
@@ -206,7 +221,9 @@ async fn test_structured_answer_mismatch_gets_a_retry_then_completes() -> anyhow
         .last()
         .expect("the retry request carries the schema message");
     assert!(
-        retry.content.contains("did not match the required JSON schema"),
+        retry
+            .content
+            .contains("did not match the required JSON schema"),
         "retry should name the schema mismatch, got: {}",
         retry.content
     );
@@ -226,7 +243,11 @@ async fn test_unknown_command_exits_127_as_an_observation() -> anyhow::Result<()
     let dir = tempfile::tempdir()?;
 
     let outcome = host
-        .run_agent(&bytes, workspace_in(dir.path()), request("run it", ActionSpace::Tools))
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("run it", ActionSpace::Tools),
+        )
         .join()
         .await?;
 
@@ -243,7 +264,9 @@ async fn test_unknown_command_exits_127_as_an_observation() -> anyhow::Result<()
         observation.content
     );
     assert!(
-        observation.content.contains("definitely_not_a_command_xyz: command not found"),
+        observation
+            .content
+            .contains("definitely_not_a_command_xyz: command not found"),
         "got: {}",
         observation.content
     );
@@ -268,7 +291,11 @@ async fn test_deltas_stream_and_are_delivered_before_the_run_finishes() -> anyho
     let host = host_with(model.clone())?;
     let dir = tempfile::tempdir()?;
 
-    let handle = host.run_agent(&bytes, workspace_in(dir.path()), request("stream", ActionSpace::Tools));
+    let handle = host.run_agent(
+        &bytes,
+        workspace_in(dir.path()),
+        request("stream", ActionSpace::Tools),
+    );
     let mut events = handle.events();
     let outcome = handle.join().await?;
     assert_eq!(outcome.status, Status::Completed);
@@ -278,7 +305,8 @@ async fn test_deltas_stream_and_are_delivered_before_the_run_finishes() -> anyho
         seen.push(event);
     }
     assert!(
-        seen.iter().any(|e| matches!(e, Event::Delta(d) if d.text == "streamed")),
+        seen.iter()
+            .any(|e| matches!(e, Event::Delta(d) if d.text == "streamed")),
         "the streamed delta must be delivered"
     );
     Ok(())
@@ -290,7 +318,10 @@ async fn test_concurrent_runs_do_not_see_each_others_files() -> anyhow::Result<(
         return Ok(());
     };
     let model_a = ScriptedModel::new(vec![
-        call_turn("bash", r#"{"command":"echo run-a > mine.txt && cat mine.txt"}"#),
+        call_turn(
+            "bash",
+            r#"{"command":"echo run-a > mine.txt && cat mine.txt"}"#,
+        ),
         text_turn("a done"),
     ]);
     let model_b = ScriptedModel::new(vec![
@@ -302,8 +333,16 @@ async fn test_concurrent_runs_do_not_see_each_others_files() -> anyhow::Result<(
     let dir_a = tempfile::tempdir()?;
     let dir_b = tempfile::tempdir()?;
 
-    let handle_a = host_a.run_agent(&bytes, workspace_in(dir_a.path()), request("a", ActionSpace::Tools));
-    let handle_b = host_b.run_agent(&bytes, workspace_in(dir_b.path()), request("b", ActionSpace::Tools));
+    let handle_a = host_a.run_agent(
+        &bytes,
+        workspace_in(dir_a.path()),
+        request("a", ActionSpace::Tools),
+    );
+    let handle_b = host_b.run_agent(
+        &bytes,
+        workspace_in(dir_b.path()),
+        request("b", ActionSpace::Tools),
+    );
     let (out_a, out_b) = tokio::join!(handle_a.join(), handle_b.join());
 
     assert_eq!(out_a?.status, Status::Completed);
@@ -346,14 +385,21 @@ async fn test_repo_fix_edits_the_source_and_the_test_passes() -> anyhow::Result<
     let host = host_with(model.clone())?;
 
     let outcome = host
-        .run_agent(&bytes, workspace_in(dir.path()), request("fix the greeting", ActionSpace::Tools))
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("fix the greeting", ActionSpace::Tools),
+        )
         .join()
         .await?;
 
     assert_eq!(outcome.status, Status::Completed);
     assert_eq!(outcome.answer, "fixed");
     let src = std::fs::read_to_string(dir.path().join("src.sh"))?;
-    assert!(src.contains("echo hello world"), "src.sh was not edited: {src}");
+    assert!(
+        src.contains("echo hello world"),
+        "src.sh was not edited: {src}"
+    );
     let requests = model.requests();
     let test_run = requests[4]
         .messages

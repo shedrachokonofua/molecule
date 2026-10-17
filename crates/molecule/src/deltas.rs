@@ -60,13 +60,7 @@ impl DeltaCoalescer {
 
     /// Push text into a block.
     /// Returns any deltas that should be emitted immediately as a result of this push.
-    pub fn push(
-        &mut self,
-        msg: &str,
-        block: u32,
-        kind: DeltaKind,
-        text: &str,
-    ) -> Vec<Delta> {
+    pub fn push(&mut self, msg: &str, block: u32, kind: DeltaKind, text: &str) -> Vec<Delta> {
         self.push_at(msg, block, kind, text, Instant::now())
     }
 
@@ -84,14 +78,17 @@ impl DeltaCoalescer {
         }
 
         let key = (msg.to_string(), block);
-        let state = self.blocks.entry(key.clone()).or_insert_with(|| BlockState {
-            kind,
-            total_scalar_offset: 0,
-            buffer: String::new(),
-            buffer_start_offset: 0,
-            last_emit: now,
-            first_emitted: false,
-        });
+        let state = self
+            .blocks
+            .entry(key.clone())
+            .or_insert_with(|| BlockState {
+                kind,
+                total_scalar_offset: 0,
+                buffer: String::new(),
+                buffer_start_offset: 0,
+                last_emit: now,
+                first_emitted: false,
+            });
 
         // A kind change ends the current run: flush what is pending under the old kind.
         let mut emitted = Vec::new();

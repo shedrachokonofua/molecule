@@ -32,7 +32,11 @@ pub const BASH_ACTION_SPACE: &[&str] = &[BASH];
 /// Built-in tool names visible under an action space. `update_plan` is added
 /// by the loop when the plan is enabled, not here.
 pub fn builtin_names(bash_only: bool) -> &'static [&'static str] {
-    if bash_only { BASH_ACTION_SPACE } else { TOOLS_ACTION_SPACE }
+    if bash_only {
+        BASH_ACTION_SPACE
+    } else {
+        TOOLS_ACTION_SPACE
+    }
 }
 
 /// Whether a built-in tool only reads. Read-only calls may run in parallel;
@@ -50,9 +54,7 @@ pub fn cap_result(text: &str) -> String {
         return text.to_string();
     }
     let kept: String = text.chars().take(RESULT_CAP_CHARS).collect();
-    format!(
-        "{kept}\n[output truncated: showing {RESULT_CAP_CHARS} of {total} characters]"
-    )
+    format!("{kept}\n[output truncated: showing {RESULT_CAP_CHARS} of {total} characters]")
 }
 
 /// Observation returned for a tool name that does not exist. It lists the
@@ -82,7 +84,8 @@ impl ReadLedger {
 
     /// Record the content of `path` as read at this point in the run.
     pub fn record_read(&mut self, path: &Path, content: &str) {
-        self.hashes.insert(path.to_path_buf(), hash_content(content));
+        self.hashes
+            .insert(path.to_path_buf(), hash_content(content));
     }
 
     /// Returns `Ok(())` when `path` may be written with its current `content`.
@@ -138,7 +141,10 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), ledger: ReadLedger::new() }
+        Self {
+            root: root.into(),
+            ledger: ReadLedger::new(),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -184,7 +190,8 @@ impl Workspace {
                 .map_err(|e| format!("write_file {}: {e}", full.display()))?;
             self.ledger.check_writable(&full, &current)?;
         }
-        std::fs::write(&full, content).map_err(|e| format!("write_file {}: {e}", full.display()))?;
+        std::fs::write(&full, content)
+            .map_err(|e| format!("write_file {}: {e}", full.display()))?;
         self.ledger.record_read(&full, content);
         Ok(format!("wrote {} bytes to {path}", content.len()))
     }
@@ -197,18 +204,22 @@ impl Workspace {
             .map_err(|e| format!("edit_file {}: {e}", full.display()))?;
         self.ledger.check_writable(&full, &current)?;
         let updated = apply_exact_edit(&current, old, new)?;
-        std::fs::write(&full, &updated).map_err(|e| format!("edit_file {}: {e}", full.display()))?;
+        std::fs::write(&full, &updated)
+            .map_err(|e| format!("edit_file {}: {e}", full.display()))?;
         self.ledger.record_read(&full, &updated);
         Ok(format!("edited {path}"))
     }
 
     /// Lists files under the root whose root-relative path matches `pattern`.
     pub fn glob(&self, pattern: &str) -> Result<String, String> {
-        let matcher = glob::Pattern::new(pattern).map_err(|e| format!("glob: invalid pattern: {e}"))?;
+        let matcher =
+            glob::Pattern::new(pattern).map_err(|e| format!("glob: invalid pattern: {e}"))?;
         let mut hits = Vec::new();
         let mut dirs = vec![self.root.clone()];
         while let Some(dir) = dirs.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
@@ -252,7 +263,14 @@ mod tests {
         assert_eq!(builtin_names(true), &["bash"]);
         assert_eq!(
             builtin_names(false),
-            &["bash", "read_file", "write_file", "edit_file", "glob", "grep"],
+            &[
+                "bash",
+                "read_file",
+                "write_file",
+                "edit_file",
+                "glob",
+                "grep"
+            ],
         );
     }
 
@@ -281,7 +299,10 @@ mod tests {
         let (dir, mut ws) = workspace_with(&[("a.txt", "original")]);
         let err = ws.edit_file("a.txt", "original", "changed").unwrap_err();
         assert!(err.contains("not read in this run"));
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "original");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "original"
+        );
     }
 
     #[test]
@@ -297,7 +318,10 @@ mod tests {
     fn test_write_creates_new_file_without_prior_read() {
         let (dir, mut ws) = workspace_with(&[]);
         ws.write_file("new.txt", "fresh").unwrap();
-        assert_eq!(std::fs::read_to_string(dir.path().join("new.txt")).unwrap(), "fresh");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("new.txt")).unwrap(),
+            "fresh"
+        );
     }
 
     #[test]
@@ -325,7 +349,10 @@ mod tests {
     fn test_paths_are_confined_under_root() {
         let (_dir, ws) = workspace_with(&[]);
         assert_eq!(ws.resolve("/work/x.txt").unwrap(), ws.root().join("x.txt"));
-        assert_eq!(ws.resolve("sub/y.txt").unwrap(), ws.root().join("sub/y.txt"));
+        assert_eq!(
+            ws.resolve("sub/y.txt").unwrap(),
+            ws.root().join("sub/y.txt")
+        );
     }
 
     #[test]
@@ -333,7 +360,11 @@ mod tests {
         let (_dir, mut ws) = workspace_with(&[]);
         assert!(ws.resolve("/etc/passwd").is_err());
         assert!(ws.resolve("../escape.txt").is_err());
-        assert!(ws.read_file("/etc/passwd").unwrap_err().contains("outside the workspace"));
+        assert!(
+            ws.read_file("/etc/passwd")
+                .unwrap_err()
+                .contains("outside the workspace")
+        );
     }
 
     #[test]
@@ -380,7 +411,11 @@ mod tests {
     fn test_edit_allowed_when_content_matches_read() {
         let mut ledger = ReadLedger::new();
         ledger.record_read(Path::new("/work/a.txt"), "content");
-        assert!(ledger.check_writable(Path::new("/work/a.txt"), "content").is_ok());
+        assert!(
+            ledger
+                .check_writable(Path::new("/work/a.txt"), "content")
+                .is_ok()
+        );
     }
 
     #[test]
@@ -443,7 +478,13 @@ impl Builtins {
             .enable_all()
             .build()
             .expect("current-thread runtime");
-        Self { files, host, shell: None, runtime, bash_only }
+        Self {
+            files,
+            host,
+            shell: None,
+            runtime,
+            bash_only,
+        }
     }
 
     pub fn is_bash_only(&self) -> bool {
@@ -473,7 +514,9 @@ impl Builtins {
             BASH => self.run_bash(&arg("command")?),
             READ_FILE => self.files.read_file(&arg("path")?),
             WRITE_FILE => self.files.write_file(&arg("path")?, &arg("content")?),
-            EDIT_FILE => self.files.edit_file(&arg("path")?, &arg("old")?, &arg("new")?),
+            EDIT_FILE => self
+                .files
+                .edit_file(&arg("path")?, &arg("old")?, &arg("new")?),
             GLOB => self.files.glob(&arg("pattern")?),
             GREP => {
                 let path = args.get("path").and_then(serde_json::Value::as_str);
@@ -556,7 +599,10 @@ mod builtin_dispatch_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "content").unwrap();
         let mut b = builtins_in(dir.path());
-        assert_eq!(b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).unwrap(), "content");
+        assert_eq!(
+            b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).unwrap(),
+            "content"
+        );
     }
 
     #[test]
@@ -565,8 +611,12 @@ mod builtin_dispatch_tests {
         std::fs::write(dir.path().join("a.txt"), "old").unwrap();
         let mut b = builtins_in(dir.path());
         b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).unwrap();
-        b.invoke(EDIT_FILE, r#"{"path":"a.txt","old":"old","new":"new"}"#).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "new");
+        b.invoke(EDIT_FILE, r#"{"path":"a.txt","old":"old","new":"new"}"#)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "new"
+        );
     }
 
     #[test]
@@ -582,7 +632,8 @@ mod builtin_dispatch_tests {
     fn test_bash_only_space_refuses_native_file_tools() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "content").unwrap();
-        let mut b = Builtins::bash_only(Workspace::new(dir.path()), std::sync::Arc::new(NoCommands));
+        let mut b =
+            Builtins::bash_only(Workspace::new(dir.path()), std::sync::Arc::new(NoCommands));
         assert!(b.handles(BASH));
         assert!(!b.handles(READ_FILE));
         assert!(!b.handles(GREP));
@@ -593,7 +644,8 @@ mod builtin_dispatch_tests {
     fn test_bash_only_space_translates_read_file_to_shell() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "content\n").unwrap();
-        let mut b = Builtins::bash_only(Workspace::new(dir.path()), std::sync::Arc::new(NoCommands));
+        let mut b =
+            Builtins::bash_only(Workspace::new(dir.path()), std::sync::Arc::new(NoCommands));
         let out = b.invoke(BASH, r#"{"command":"cat a.txt"}"#).unwrap();
         assert_eq!(out, "content\n");
     }

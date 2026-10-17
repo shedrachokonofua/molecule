@@ -152,7 +152,10 @@ impl crate::hooks::ModelProvider for ScriptedModel {
                 tool_calls: turn.tool_calls,
                 tool_call_id: None,
             },
-            usage: crate::hooks::Usage { input_tokens: 0, output_tokens: 0 },
+            usage: crate::hooks::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+            },
         };
         Ok(Box::new(ScriptedStream {
             deltas: turn.deltas.into(),

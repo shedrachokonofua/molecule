@@ -4,8 +4,8 @@
 //! "grep: spawns rg when `commands()` lists it, otherwise runs IN-PROCESS
 //! (regex crate plus a std::fs walk under /work). uutils has no grep."
 
-use std::path::{Path, PathBuf};
 use regex::RegexBuilder;
+use std::path::{Path, PathBuf};
 
 /// Grep execution parameters.
 #[derive(Debug, Clone)]
@@ -147,7 +147,11 @@ mod tests {
         let sub = root.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
 
-        std::fs::write(root.join("hello.txt"), "hello world\nsecond line\nhello again").unwrap();
+        std::fs::write(
+            root.join("hello.txt"),
+            "hello world\nsecond line\nhello again",
+        )
+        .unwrap();
         std::fs::write(sub.join("nested.rs"), "fn hello_nested() {}\nfn other() {}").unwrap();
 
         let result = grep_in_process("hello", root, root, true).unwrap();
