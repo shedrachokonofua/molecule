@@ -7,6 +7,7 @@
 //! enter the history.
 
 use serde_json::Value;
+use std::time::Instant;
 
 use crate::deltas::{Delta, DeltaCoalescer, DeltaKind};
 use crate::tools::{self, MAX_PARALLEL_READ_ONLY};
@@ -240,15 +241,20 @@ pub fn run(
         }
 
         let mut coalescer = DeltaCoalescer::default();
-        let mut pending: Vec<Delta> = Vec::new();
         let turn = {
             let mut on_piece = |piece: StreamPiece| {
-                pending.extend(coalescer.push(MODEL_MSG, piece.block, piece.kind, &piece.text));
+                let now = Instant::now();
+                for delta in coalescer.check_timeouts(now) {
+                    sink.delta(delta);
+                }
+                for delta in coalescer.push_at(MODEL_MSG, piece.block, piece.kind, &piece.text, now)
+                {
+                    sink.delta(delta);
+                }
             };
             model.respond(&history, plan.as_deref(), &mut on_piece)
         };
-        pending.extend(coalescer.flush_all());
-        for delta in pending {
+        for delta in coalescer.flush_all() {
             sink.delta(delta);
         }
         let turn = match turn {
@@ -817,6 +823,153 @@ mod loop_tests {
         assert!(
             assistant_texts.is_empty(),
             "a final turn is returned as the outcome, and its streamed deltas are not kept in history"
+        );
+    }
+
+    /// A model that streams two pieces and records how many deltas the sink had
+    /// received between them. The count is shared through a cell, because the
+    /// model callback and the sink are both live during `respond`.
+    struct MidStreamModel {
+        delivered: std::rc::Rc<std::cell::Cell<usize>>,
+        seen_before_second_piece: Option<usize>,
+    }
+
+    impl ModelClient for MidStreamModel {
+        fn respond(
+            &mut self,
+            _history: &[Message],
+            _plan: Option<&str>,
+            pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            pieces(StreamPiece {
+                block: 0,
+                kind: DeltaKind::Text,
+                text: "first".into(),
+            });
+            self.seen_before_second_piece = Some(self.delivered.get());
+            pieces(StreamPiece {
+                block: 0,
+                kind: DeltaKind::Text,
+                text: " second".into(),
+            });
+            Ok(final_turn("first second"))
+        }
+    }
+
+    #[derive(Default)]
+    struct CountingSink {
+        delivered: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl EventSink for CountingSink {
+        fn delta(&mut self, _delta: Delta) {
+            self.delivered.set(self.delivered.get() + 1);
+        }
+        fn plan(&mut self, _plan: &str) {}
+    }
+
+    #[test]
+    fn test_first_delta_reaches_sink_before_respond_returns() {
+        let delivered = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let mut model = MidStreamModel {
+            delivered: delivered.clone(),
+            seen_before_second_piece: None,
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = CountingSink { delivered };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+        run(
+            "task",
+            &config,
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+        assert_eq!(
+            model.seen_before_second_piece,
+            Some(1),
+            "the first delta must be delivered at once, not held until respond returns"
+        );
+    }
+
+    /// Block 0 buffers a piece, then the model stalls past the flush interval and
+    /// pushes into block 1. Block 0 is then stale, so it must be flushed at that
+    /// boundary. The count is read after block 1's push returns.
+    struct StallingModel {
+        delivered: std::rc::Rc<std::cell::Cell<usize>>,
+        seen_after_next_block_piece: Option<usize>,
+    }
+
+    impl ModelClient for StallingModel {
+        fn respond(
+            &mut self,
+            _history: &[Message],
+            _plan: Option<&str>,
+            pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            let text = |block: u32, s: &str| StreamPiece {
+                block,
+                kind: DeltaKind::Text,
+                text: s.into(),
+            };
+            pieces(text(0, "one"));
+            pieces(text(0, " two"));
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            pieces(text(1, "next"));
+            self.seen_after_next_block_piece = Some(self.delivered.get());
+            Ok(final_turn("one two next"))
+        }
+    }
+
+    #[test]
+    fn test_stalled_block_is_flushed_at_next_piece_boundary() {
+        let delivered = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let mut model = StallingModel {
+            delivered: delivered.clone(),
+            seen_after_next_block_piece: None,
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = CountingSink { delivered };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+        run(
+            "task",
+            &config,
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+        assert_eq!(
+            model.seen_after_next_block_piece,
+            Some(3),
+            "block 0's stale piece must flush at block 1's boundary: first, buffered, and block 1's first"
         );
     }
 
