@@ -40,7 +40,7 @@ fn request_with_schema(
             action_space,
             limits: AgentLimits {
                 max_turns: 12,
-                // The run clock covers the agent's own work; 60 s starved runs under parallel test load.
+                // The deadline also covers component compilation, and CI runs tests in parallel (job 34006).
                 deadline_ms: 600_000,
                 context_window: 100_000,
                 spawn_depth_remaining: 0,
