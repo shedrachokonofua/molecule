@@ -697,14 +697,14 @@ impl Builtins {
     /// observation rather than an error; any other failure is reported.
     fn run_rg(&self, pattern: &str, path: Option<&str>) -> Result<String, String> {
         let root = self.files.root().to_string_lossy().into_owned();
-        let target = path.unwrap_or(".");
+        let target = self.files.resolve(path.unwrap_or("."))?;
         let args = vec![
             "--line-number".to_string(),
             "--no-heading".to_string(),
             "--with-filename".to_string(),
             "--".to_string(),
             pattern.to_string(),
-            target.to_string(),
+            target.to_string_lossy().into_owned(),
         ];
         let out = self
             .runtime
@@ -820,6 +820,7 @@ mod builtin_dispatch_tests {
         stdout: Vec<u8>,
         exit_code: i32,
         spawned: std::sync::Mutex<Vec<String>>,
+        spawned_args: std::sync::Mutex<Vec<Vec<String>>>,
     }
 
     impl FakeHost {
@@ -829,11 +830,16 @@ mod builtin_dispatch_tests {
                 stdout: stdout.as_bytes().to_vec(),
                 exit_code,
                 spawned: Default::default(),
+                spawned_args: Default::default(),
             })
         }
 
         fn spawned(&self) -> Vec<String> {
             self.spawned.lock().unwrap().clone()
+        }
+
+        fn spawned_args(&self) -> Vec<Vec<String>> {
+            self.spawned_args.lock().unwrap().clone()
         }
     }
 
@@ -845,12 +851,13 @@ mod builtin_dispatch_tests {
         fn spawn<'a>(
             &'a self,
             name: &'a str,
-            _args: Vec<String>,
+            args: Vec<String>,
             _env: Vec<(String, String)>,
             _cwd: String,
             _stdin: Vec<u8>,
         ) -> Pin<Box<dyn Future<Output = Result<SpawnOutput, String>> + Send + 'a>> {
             self.spawned.lock().unwrap().push(name.to_string());
+            self.spawned_args.lock().unwrap().push(args);
             let out = SpawnOutput {
                 stdout: self.stdout.clone(),
                 stderr: Vec::new(),
@@ -920,6 +927,39 @@ mod builtin_dispatch_tests {
         let mut b = builtins_in(dir.path());
         let out = b.invoke(GREP, r#"{"pattern":"needle"}"#).unwrap();
         assert_eq!(out, "a.txt:1:needle here\n");
+    }
+
+    #[test]
+    fn test_rg_searches_the_resolved_workspace_path_by_default_and_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::listing(&["rg"], "", 1);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        b.invoke(GREP, r#"{"pattern":"x"}"#).unwrap();
+        b.invoke(GREP, r#"{"pattern":"x","path":"sub"}"#).unwrap();
+        let targets: Vec<String> = host
+            .spawned_args()
+            .iter()
+            .map(|args| args.last().unwrap().clone())
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                dir.path().to_string_lossy().into_owned(),
+                dir.path().join("sub").to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_rg_refuses_a_target_outside_the_workspace_without_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::listing(&["rg"], "", 1);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        let err = b
+            .invoke(GREP, r#"{"pattern":"x","path":"/etc"}"#)
+            .unwrap_err();
+        assert!(err.contains("outside the workspace"), "got: {err}");
+        assert!(host.spawned().is_empty());
     }
 
     #[test]
