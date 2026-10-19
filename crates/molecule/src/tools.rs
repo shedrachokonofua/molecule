@@ -467,6 +467,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn test_write_through_symlinked_directory_creates_nothing_outside() {
+        let outside = tempfile::tempdir().unwrap();
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("dir")).unwrap();
+        let err = ws.write_file("dir/new.txt", "x").unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert!(!outside.path().join("new.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_edit_through_symlinked_directory_is_refused() {
         let outside = tempfile::tempdir().unwrap();
         let secret = outside_secret(outside.path());
