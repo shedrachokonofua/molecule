@@ -962,6 +962,21 @@ mod builtin_dispatch_tests {
         assert!(host.spawned().is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_rg_refuses_a_target_through_a_symlink_without_spawning() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("dir")).unwrap();
+        let host = FakeHost::listing(&["rg"], "", 1);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        let err = b
+            .invoke(GREP, r#"{"pattern":"x","path":"dir"}"#)
+            .unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert!(host.spawned().is_empty());
+    }
+
     #[test]
     fn test_rg_no_match_exit_is_empty_output() {
         let dir = tempfile::tempdir().unwrap();
