@@ -1,0 +1,1046 @@
+//! Tool dispatch for the ReAct loop: the built-in file tools, the action
+//! spaces that select them, edit safety, and the result cap.
+//!
+//! Tool errors are observations, never exceptions: every `invoke` returns a
+//! string the model sees, and only the caller decides whether a call is an error.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Results longer than this many characters are cut and a note is appended.
+pub const RESULT_CAP_CHARS: usize = 24_000;
+
+/// Read-only calls run in parallel up to this many per turn.
+pub const MAX_PARALLEL_READ_ONLY: usize = 8;
+
+/// Built-in tool names. `bash` is the shell; the rest are file tools.
+pub const BASH: &str = "bash";
+pub const READ_FILE: &str = "read_file";
+pub const WRITE_FILE: &str = "write_file";
+pub const EDIT_FILE: &str = "edit_file";
+pub const GLOB: &str = "glob";
+pub const GREP: &str = "grep";
+pub const UPDATE_PLAN: &str = "update_plan";
+
+/// Command the host may list so that `grep` runs it instead of the in-process walk.
+const RG: &str = "rg";
+
+/// Built-in tool names for the `tools` action space, in the order the spec
+/// lists them.
+pub const TOOLS_ACTION_SPACE: &[&str] = &[BASH, READ_FILE, WRITE_FILE, EDIT_FILE, GLOB, GREP];
+
+/// Built-in tool names for the `bash` action space: the shell only.
+pub const BASH_ACTION_SPACE: &[&str] = &[BASH];
+
+/// Built-in tool names visible under an action space. `update_plan` is added
+/// by the loop when the plan is enabled, not here.
+pub fn builtin_names(bash_only: bool) -> &'static [&'static str] {
+    if bash_only {
+        BASH_ACTION_SPACE
+    } else {
+        TOOLS_ACTION_SPACE
+    }
+}
+
+/// Whether a built-in tool only reads. Read-only calls may run in parallel;
+/// everything else runs serially. Embedder tools are never read-only here, so
+/// they are always serial.
+pub fn is_builtin_read_only(name: &str) -> bool {
+    matches!(name, READ_FILE | GLOB | GREP)
+}
+
+/// Truncates `text` to at most `RESULT_CAP_CHARS` characters and appends a note
+/// stating how much was dropped. Text within the cap is returned unchanged.
+pub fn cap_result(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= RESULT_CAP_CHARS {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(RESULT_CAP_CHARS).collect();
+    format!("{kept}\n[output truncated: showing {RESULT_CAP_CHARS} of {total} characters]")
+}
+
+/// Observation returned for a tool name that does not exist. It lists the
+/// tools that do, so the model can recover on its next turn.
+pub fn unknown_tool_observation(name: &str, available: &[String]) -> String {
+    format!(
+        "error: unknown tool `{name}`. Available tools: {}",
+        available.join(", ")
+    )
+}
+
+/// Records what the run has read so that writes can be checked against it.
+///
+/// A file is writable only if this run read it and its content has not changed
+/// on disk since that read. The content hash is the change detector, so a file
+/// edited by a concurrent process or a command is caught without relying on
+/// modification times.
+#[derive(Debug, Default)]
+pub struct ReadLedger {
+    hashes: HashMap<PathBuf, u64>,
+}
+
+impl ReadLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the content of `path` as read at this point in the run.
+    pub fn record_read(&mut self, path: &Path, content: &str) {
+        self.hashes
+            .insert(path.to_path_buf(), hash_content(content));
+    }
+
+    /// Returns `Ok(())` when `path` may be written with its current `content`.
+    /// Otherwise returns the reason the write is refused.
+    pub fn check_writable(&self, path: &Path, content: &str) -> Result<(), String> {
+        match self.hashes.get(path) {
+            None => Err(format!(
+                "refusing to write {}: it was not read in this run. Read it first.",
+                path.display()
+            )),
+            Some(read_hash) if *read_hash != hash_content(content) => Err(format!(
+                "refusing to write {}: it changed on disk since it was read. Read it again.",
+                path.display()
+            )),
+            Some(_) => Ok(()),
+        }
+    }
+}
+
+/// FNV-1a over the bytes. Only equality matters here, and the content is local,
+/// so a fast non-cryptographic hash is enough.
+fn hash_content(content: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in content.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// The read-only checker command for a file, as `(command, leading args)`. The
+/// file path is appended after the args. Only a command the host lists is run.
+fn checker_for(path: &Path) -> Option<(&'static str, &'static [&'static str])> {
+    match path.extension()?.to_str()? {
+        "sh" | "bash" => Some(("bash", &["-n"])),
+        "json" => Some(("jq", &["empty"])),
+        _ => None,
+    }
+}
+
+/// Applies an exact-match replacement. The `old` text must occur exactly once so
+/// that an ambiguous edit is refused instead of guessed at.
+pub fn apply_exact_edit(content: &str, old: &str, new: &str) -> Result<String, String> {
+    if old.is_empty() {
+        return Err("edit_file: `old` must not be empty".to_string());
+    }
+    match content.matches(old).count() {
+        0 => Err("edit_file: `old` text was not found in the file".to_string()),
+        1 => Ok(content.replacen(old, new, 1)),
+        n => Err(format!(
+            "edit_file: `old` text matches {n} places; include more context so it matches once"
+        )),
+    }
+}
+
+/// File tools over one workspace root. Every path is resolved under the root,
+/// and every read is recorded so that later writes can be checked.
+#[derive(Debug)]
+pub struct Workspace {
+    root: PathBuf,
+    ledger: ReadLedger,
+}
+
+impl Workspace {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            ledger: ReadLedger::new(),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Resolves `path` under the root. Absolute paths outside the root and `..`
+    /// components that climb out of it are refused. Normalization is lexical so
+    /// that files which do not exist yet can still be written; links are then
+    /// refused by `refuse_symlinks_below_root`, which lexical checks cannot see.
+    pub(crate) fn resolve(&self, path: &str) -> Result<PathBuf, String> {
+        let joined = crate::grep::resolve_path(&self.root, Some(path));
+        let mut normalized = PathBuf::new();
+        for component in joined.components() {
+            match component {
+                std::path::Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        if !normalized.starts_with(&self.root) {
+            return Err(format!("path `{path}` is outside the workspace"));
+        }
+        self.refuse_symlinks_below_root(&normalized, path)?;
+        Ok(normalized)
+    }
+
+    /// Refuses `full` when any component between the root and `full` is a
+    /// symbolic link, including a dangling one. Links are refused even when they
+    /// point inside the root: following them would let a write reach a target
+    /// the read ledger never saw. The root itself may be a link, since the
+    /// embedder chose it.
+    fn refuse_symlinks_below_root(&self, full: &Path, path: &str) -> Result<(), String> {
+        let Ok(rel) = full.strip_prefix(&self.root) else {
+            return Ok(());
+        };
+        let mut current = self.root.clone();
+        for component in rel.components() {
+            current.push(component);
+            if let Ok(meta) = std::fs::symlink_metadata(&current)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "path `{path}` goes through a symbolic link, which is not allowed in the workspace"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the file's text and records its content as read in this run.
+    pub fn read_file(&mut self, path: &str) -> Result<String, String> {
+        let full = self.resolve(path)?;
+        let content = std::fs::read_to_string(&full)
+            .map_err(|e| format!("read_file {}: {e}", full.display()))?;
+        self.ledger.record_read(&full, &content);
+        Ok(content)
+    }
+
+    /// Creates or overwrites a file. Overwriting requires the file to have been
+    /// read in this run and to be unchanged since.
+    pub fn write_file(&mut self, path: &str, content: &str) -> Result<String, String> {
+        let full = self.resolve(path)?;
+        if full.exists() {
+            let current = std::fs::read_to_string(&full)
+                .map_err(|e| format!("write_file {}: {e}", full.display()))?;
+            self.ledger.check_writable(&full, &current)?;
+        }
+        std::fs::write(&full, content)
+            .map_err(|e| format!("write_file {}: {e}", full.display()))?;
+        self.ledger.record_read(&full, content);
+        Ok(format!("wrote {} bytes to {path}", content.len()))
+    }
+
+    /// Replaces the single exact occurrence of `old` with `new`. The file must
+    /// have been read in this run and be unchanged since. Returns the edit's
+    /// observation without any checker output; the caller appends that.
+    pub fn edit_file(&mut self, path: &str, old: &str, new: &str) -> Result<String, String> {
+        let full = self.resolve(path)?;
+        let current = std::fs::read_to_string(&full)
+            .map_err(|e| format!("edit_file {}: {e}", full.display()))?;
+        self.ledger.check_writable(&full, &current)?;
+        let updated = apply_exact_edit(&current, old, new)?;
+        std::fs::write(&full, &updated)
+            .map_err(|e| format!("edit_file {}: {e}", full.display()))?;
+        self.ledger.record_read(&full, &updated);
+        Ok(format!("edited {path}"))
+    }
+
+    /// Lists files under the root whose root-relative path matches `pattern`.
+    pub fn glob(&self, pattern: &str) -> Result<String, String> {
+        let matcher =
+            glob::Pattern::new(pattern).map_err(|e| format!("glob: invalid pattern: {e}"))?;
+        let mut hits = Vec::new();
+        let mut dirs = vec![self.root.clone()];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if file_type.is_dir() {
+                    dirs.push(path);
+                } else if let Ok(rel) = path.strip_prefix(&self.root) {
+                    let rel = rel.to_string_lossy().into_owned();
+                    if matcher.matches(&rel) {
+                        hits.push(rel);
+                    }
+                }
+            }
+        }
+        hits.sort();
+        Ok(hits.join("\n"))
+    }
+
+    /// In-process grep over the workspace, as in `grep::grep_in_process`.
+    pub fn grep(&self, pattern: &str, path: Option<&str>) -> Result<String, String> {
+        let target = self.resolve(path.unwrap_or("."))?;
+        crate::grep::grep_in_process(pattern, &target, &self.root, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_reads_and_searches_are_read_only() {
+        assert!(is_builtin_read_only(READ_FILE));
+        assert!(is_builtin_read_only(GLOB));
+        assert!(is_builtin_read_only(GREP));
+        assert!(!is_builtin_read_only(BASH));
+        assert!(!is_builtin_read_only(WRITE_FILE));
+        assert!(!is_builtin_read_only(EDIT_FILE));
+        assert!(!is_builtin_read_only("embedder_tool"));
+    }
+
+    #[test]
+    fn test_bash_only_action_space_hides_file_tools() {
+        assert_eq!(builtin_names(true), &["bash"]);
+        assert_eq!(
+            builtin_names(false),
+            &[
+                "bash",
+                "read_file",
+                "write_file",
+                "edit_file",
+                "glob",
+                "grep"
+            ],
+        );
+    }
+
+    fn workspace_with(files: &[(&str, &str)]) -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in files {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let ws = Workspace::new(dir.path());
+        (dir, ws)
+    }
+
+    #[test]
+    fn test_edit_after_read_applies_and_changes_disk() {
+        let (dir, mut ws) = workspace_with(&[("src.sh", "greet() { echo hi; }\n")]);
+        ws.read_file("src.sh").unwrap();
+        ws.edit_file("src.sh", "echo hi", "echo hello").unwrap();
+        let on_disk = std::fs::read_to_string(dir.path().join("src.sh")).unwrap();
+        assert_eq!(on_disk, "greet() { echo hello; }\n");
+    }
+
+    #[test]
+    fn test_edit_without_read_is_refused_and_leaves_file_untouched() {
+        let (dir, mut ws) = workspace_with(&[("a.txt", "original")]);
+        let err = ws.edit_file("a.txt", "original", "changed").unwrap_err();
+        assert!(err.contains("not read in this run"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "original"
+        );
+    }
+
+    #[test]
+    fn test_edit_refused_when_file_changed_after_read() {
+        let (dir, mut ws) = workspace_with(&[("a.txt", "one")]);
+        ws.read_file("a.txt").unwrap();
+        std::fs::write(dir.path().join("a.txt"), "two").unwrap();
+        let err = ws.edit_file("a.txt", "two", "three").unwrap_err();
+        assert!(err.contains("changed on disk"));
+    }
+
+    #[test]
+    fn test_write_creates_new_file_without_prior_read() {
+        let (dir, mut ws) = workspace_with(&[]);
+        ws.write_file("new.txt", "fresh").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("new.txt")).unwrap(),
+            "fresh"
+        );
+    }
+
+    #[test]
+    fn test_write_over_existing_unread_file_is_refused() {
+        let (_dir, mut ws) = workspace_with(&[("a.txt", "keep")]);
+        let err = ws.write_file("a.txt", "clobber").unwrap_err();
+        assert!(err.contains("not read in this run"));
+    }
+
+    #[test]
+    fn test_glob_matches_root_relative_paths_recursively() {
+        let (_dir, ws) = workspace_with(&[("a.rs", ""), ("sub/b.rs", ""), ("c.txt", "")]);
+        let hits = ws.glob("**/*.rs").unwrap();
+        assert_eq!(hits, "a.rs\nsub/b.rs");
+    }
+
+    #[test]
+    fn test_grep_finds_matches_under_root() {
+        let (_dir, ws) = workspace_with(&[("a.txt", "needle here\nnothing\n")]);
+        let out = ws.grep("needle", None).unwrap();
+        assert!(out.contains("a.txt:1:needle here"));
+    }
+
+    #[test]
+    fn test_paths_are_confined_under_root() {
+        let (_dir, ws) = workspace_with(&[]);
+        assert_eq!(ws.resolve("/work/x.txt").unwrap(), ws.root().join("x.txt"));
+        assert_eq!(
+            ws.resolve("sub/y.txt").unwrap(),
+            ws.root().join("sub/y.txt")
+        );
+    }
+
+    #[test]
+    fn test_paths_outside_root_are_refused() {
+        let (_dir, mut ws) = workspace_with(&[]);
+        assert!(ws.resolve("/etc/passwd").is_err());
+        assert!(ws.resolve("../escape.txt").is_err());
+        assert!(
+            ws.read_file("/etc/passwd")
+                .unwrap_err()
+                .contains("outside the workspace")
+        );
+    }
+
+    #[cfg(unix)]
+    fn outside_secret(dir: &Path) -> PathBuf {
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "outside").unwrap();
+        secret
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_through_symlinked_directory_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside_secret(outside.path());
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("dir")).unwrap();
+        let err = ws.read_file("dir/secret.txt").unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert!(secret.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_read_of_symlinked_file_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside_secret(outside.path());
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(&secret, dir.path().join("link.txt")).unwrap();
+        let err = ws.read_file("link.txt").unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_through_symlinked_file_leaves_target_untouched() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside_secret(outside.path());
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(&secret, dir.path().join("link.txt")).unwrap();
+        let err = ws.write_file("link.txt", "clobbered").unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "outside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_to_dangling_symlink_is_refused_and_creates_nothing() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("created.txt");
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(&target, dir.path().join("dangling.txt")).unwrap();
+        let err = ws.write_file("dangling.txt", "x").unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert!(!target.exists(), "write must not follow a dangling link");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_through_symlinked_directory_creates_nothing_outside() {
+        let outside = tempfile::tempdir().unwrap();
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("dir")).unwrap();
+        let err = ws.write_file("dir/new.txt", "x").unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert!(!outside.path().join("new.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_edit_through_symlinked_directory_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside_secret(outside.path());
+        let (dir, mut ws) = workspace_with(&[]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("dir")).unwrap();
+        let err = ws
+            .edit_file("dir/secret.txt", "outside", "changed")
+            .unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "outside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_glob_and_grep_do_not_follow_symlinks_out_of_root() {
+        let outside = tempfile::tempdir().unwrap();
+        outside_secret(outside.path());
+        let (dir, ws) = workspace_with(&[("inside.txt", "needle\n")]);
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("dir")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            dir.path().join("file.txt"),
+        )
+        .unwrap();
+        assert_eq!(ws.glob("**/*").unwrap(), "inside.txt");
+        let hits = ws.grep("outside", None).unwrap();
+        assert_eq!(hits, "");
+    }
+
+    #[test]
+    fn test_result_within_cap_is_unchanged() {
+        let text = "a".repeat(RESULT_CAP_CHARS);
+        assert_eq!(cap_result(&text), text);
+    }
+
+    #[test]
+    fn test_result_over_cap_is_cut_with_note() {
+        let text = "a".repeat(RESULT_CAP_CHARS + 500);
+        let capped = cap_result(&text);
+        assert!(capped.starts_with(&"a".repeat(RESULT_CAP_CHARS)));
+        assert!(capped.contains("output truncated"));
+        assert!(capped.contains(&format!("of {}", RESULT_CAP_CHARS + 500)));
+    }
+
+    #[test]
+    fn test_cap_counts_characters_not_bytes() {
+        let text = "é".repeat(RESULT_CAP_CHARS + 1);
+        let capped = cap_result(&text);
+        assert!(capped.starts_with(&"é".repeat(RESULT_CAP_CHARS)));
+        assert!(capped.contains("output truncated"));
+    }
+
+    #[test]
+    fn test_unknown_tool_observation_lists_available_tools() {
+        let available = vec![BASH.to_string(), READ_FILE.to_string()];
+        let obs = unknown_tool_observation("run_tests", &available);
+        assert!(obs.contains("unknown tool `run_tests`"));
+        assert!(obs.contains("bash, read_file"));
+    }
+
+    #[test]
+    fn test_edit_refused_when_file_never_read() {
+        let ledger = ReadLedger::new();
+        let err = ledger
+            .check_writable(Path::new("/work/a.txt"), "content")
+            .unwrap_err();
+        assert!(err.contains("not read in this run"));
+    }
+
+    #[test]
+    fn test_edit_allowed_when_content_matches_read() {
+        let mut ledger = ReadLedger::new();
+        ledger.record_read(Path::new("/work/a.txt"), "content");
+        assert!(
+            ledger
+                .check_writable(Path::new("/work/a.txt"), "content")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_edit_refused_when_changed_on_disk_since_read() {
+        let mut ledger = ReadLedger::new();
+        ledger.record_read(Path::new("/work/a.txt"), "content");
+        let err = ledger
+            .check_writable(Path::new("/work/a.txt"), "content changed")
+            .unwrap_err();
+        assert!(err.contains("changed on disk"));
+    }
+
+    #[test]
+    fn test_exact_edit_replaces_single_match() {
+        let out = apply_exact_edit("fn a() {}\nfn b() {}\n", "fn b()", "fn c()").unwrap();
+        assert_eq!(out, "fn a() {}\nfn c() {}\n");
+    }
+
+    #[test]
+    fn test_exact_edit_refuses_missing_text() {
+        let err = apply_exact_edit("hello", "absent", "x").unwrap_err();
+        assert!(err.contains("not found"));
+    }
+
+    #[test]
+    fn test_exact_edit_refuses_ambiguous_match() {
+        let err = apply_exact_edit("x x", "x", "y").unwrap_err();
+        assert!(err.contains("matches 2 places"));
+    }
+}
+
+/// Executes the built-in tools: the file tools against one `Workspace` and
+/// `bash` against one shell session that keeps its cwd and env across calls.
+pub struct Builtins {
+    files: Workspace,
+    host: std::sync::Arc<dyn crate::bash::CommandHost>,
+    shell: Option<crate::bash::BashSession>,
+    runtime: tokio::runtime::Runtime,
+    bash_only: bool,
+}
+
+impl Builtins {
+    /// Dispatcher for the `tools` action space.
+    pub fn new(files: Workspace, host: std::sync::Arc<dyn crate::bash::CommandHost>) -> Self {
+        Self::with_space(files, host, false)
+    }
+
+    /// Dispatcher for the `bash` action space: only `bash` is exposed, and
+    /// file operations are done by the shell.
+    pub fn bash_only(files: Workspace, host: std::sync::Arc<dyn crate::bash::CommandHost>) -> Self {
+        Self::with_space(files, host, true)
+    }
+
+    fn with_space(
+        files: Workspace,
+        host: std::sync::Arc<dyn crate::bash::CommandHost>,
+        bash_only: bool,
+    ) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current-thread runtime");
+        Self {
+            files,
+            host,
+            shell: None,
+            runtime,
+            bash_only,
+        }
+    }
+
+    pub fn is_bash_only(&self) -> bool {
+        self.bash_only
+    }
+
+    /// Whether `name` is a built-in tool exposed in this action space.
+    pub fn handles(&self, name: &str) -> bool {
+        builtin_names(self.bash_only).contains(&name)
+    }
+
+    /// Runs built-in `name` with JSON `args_json`. The `Ok` text is the
+    /// observation; `Err` is an error observation the caller reports to the model.
+    pub fn invoke(&mut self, name: &str, args_json: &str) -> Result<String, String> {
+        if !self.handles(name) {
+            return Err(format!("{name}: not a built-in tool in this action space"));
+        }
+        let args: serde_json::Value = serde_json::from_str(args_json)
+            .map_err(|e| format!("{name}: arguments are not valid JSON: {e}"))?;
+        let arg = |key: &str| -> Result<String, String> {
+            args.get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("{name}: missing string argument `{key}`"))
+        };
+        match name {
+            BASH => self.run_bash(&arg("command")?),
+            READ_FILE => self.files.read_file(&arg("path")?),
+            WRITE_FILE => self.files.write_file(&arg("path")?, &arg("content")?),
+            EDIT_FILE => {
+                let path = arg("path")?;
+                let observation = self.files.edit_file(&path, &arg("old")?, &arg("new")?)?;
+                match self.run_checker(&path) {
+                    Some(output) => Ok(format!("{observation}\n{output}")),
+                    None => Ok(observation),
+                }
+            }
+            GLOB => self.files.glob(&arg("pattern")?),
+            GREP => {
+                let path = args.get("path").and_then(serde_json::Value::as_str);
+                let pattern = arg("pattern")?;
+                if self.host.commands().iter().any(|c| c == RG) {
+                    self.run_rg(&pattern, path)
+                } else {
+                    self.files.grep(&pattern, path)
+                }
+            }
+            other => Err(format!("{other}: not a built-in tool")),
+        }
+    }
+
+    /// Runs the read-only checker for `path`'s type when the host lists its
+    /// command, and returns its output whatever the exit status: a failing lint
+    /// is exactly what the model needs to see. Spawn failures are reported too.
+    fn run_checker(&self, path: &str) -> Option<String> {
+        let (command, leading) = checker_for(Path::new(path))?;
+        if !self.host.commands().iter().any(|c| c == command) {
+            return None;
+        }
+        let absolute = self.files.resolve(path).ok()?;
+        let mut args: Vec<String> = leading.iter().map(|a| a.to_string()).collect();
+        args.push(absolute.to_string_lossy().into_owned());
+        let root = self.files.root().to_string_lossy().into_owned();
+        match self
+            .runtime
+            .block_on(self.host.spawn(command, args, Vec::new(), root, Vec::new()))
+        {
+            Ok(out) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                Some(text)
+            }
+            Err(e) => Some(format!("checker {command} failed to run: {e}")),
+        }
+    }
+
+    /// Runs `rg` through the host. Exit 1 means no match, which is an empty
+    /// observation rather than an error; any other failure is reported.
+    fn run_rg(&self, pattern: &str, path: Option<&str>) -> Result<String, String> {
+        let root = self.files.root().to_string_lossy().into_owned();
+        let target = self.files.resolve(path.unwrap_or("."))?;
+        let args = vec![
+            "--line-number".to_string(),
+            "--no-heading".to_string(),
+            "--with-filename".to_string(),
+            "--".to_string(),
+            pattern.to_string(),
+            target.to_string_lossy().into_owned(),
+        ];
+        let out = self
+            .runtime
+            .block_on(self.host.spawn(RG, args, Vec::new(), root, Vec::new()))?;
+        match out.exit_code {
+            0 => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+            1 => Ok(String::new()),
+            code => Err(format!(
+                "rg failed with exit code {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            )),
+        }
+    }
+
+    fn run_bash(&mut self, command: &str) -> Result<String, String> {
+        if self.shell.is_none() {
+            let root = self.files.root().to_path_buf();
+            let host = self.host.clone();
+            let session = self
+                .runtime
+                .block_on(crate::bash::BashSession::new(host, &root))?;
+            self.shell = Some(session);
+        }
+        let shell = self.shell.as_mut().expect("shell initialized above");
+        let out = self.runtime.block_on(shell.run(command))?;
+        let text = format!("{}{}", out.stdout, out.stderr);
+        if out.exit_code == 0 {
+            Ok(text)
+        } else {
+            Err(format!("exit code {}\n{text}", out.exit_code))
+        }
+    }
+}
+
+#[cfg(test)]
+mod builtin_dispatch_tests {
+    use super::*;
+    use crate::bash::{CommandHost, SpawnOutput};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    struct NoCommands;
+
+    impl CommandHost for NoCommands {
+        fn commands(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            _name: &'a str,
+            _args: Vec<String>,
+            _env: Vec<(String, String)>,
+            _cwd: String,
+            _stdin: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<SpawnOutput, String>> + Send + 'a>> {
+            Box::pin(async { Ok(SpawnOutput::default()) })
+        }
+    }
+
+    fn builtins_in(dir: &std::path::Path) -> Builtins {
+        Builtins::new(Workspace::new(dir), Arc::new(NoCommands))
+    }
+
+    #[test]
+    fn test_bash_runs_a_script_in_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hi\n").unwrap();
+        let mut b = builtins_in(dir.path());
+        let out = b.invoke(BASH, r#"{"command":"cat note.txt"}"#).unwrap();
+        assert_eq!(out, "hi\n");
+    }
+
+    #[test]
+    fn test_bash_nonzero_exit_is_an_error_observation_with_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = builtins_in(dir.path());
+        let err = b.invoke(BASH, r#"{"command":"exit 4"}"#).unwrap_err();
+        assert!(err.contains("exit code 4"), "got: {err}");
+    }
+
+    #[test]
+    fn test_read_file_routes_to_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "content").unwrap();
+        let mut b = builtins_in(dir.path());
+        assert_eq!(
+            b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).unwrap(),
+            "content"
+        );
+    }
+
+    #[test]
+    fn test_edit_file_after_read_routes_through_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "old").unwrap();
+        let mut b = builtins_in(dir.path());
+        b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).unwrap();
+        b.invoke(EDIT_FILE, r#"{"path":"a.txt","old":"old","new":"new"}"#)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "new"
+        );
+    }
+
+    /// A host that lists the given commands and answers every spawn with the same
+    /// canned result, recording each spawned name. Output only the real command
+    /// could produce is what proves which branch ran.
+    struct FakeHost {
+        listed: Vec<&'static str>,
+        stdout: Vec<u8>,
+        exit_code: i32,
+        spawned: std::sync::Mutex<Vec<String>>,
+        spawned_args: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl FakeHost {
+        fn listing(listed: &[&'static str], stdout: &str, exit_code: i32) -> Arc<Self> {
+            Arc::new(Self {
+                listed: listed.to_vec(),
+                stdout: stdout.as_bytes().to_vec(),
+                exit_code,
+                spawned: Default::default(),
+                spawned_args: Default::default(),
+            })
+        }
+
+        fn spawned(&self) -> Vec<String> {
+            self.spawned.lock().unwrap().clone()
+        }
+
+        fn spawned_args(&self) -> Vec<Vec<String>> {
+            self.spawned_args.lock().unwrap().clone()
+        }
+    }
+
+    impl CommandHost for FakeHost {
+        fn commands(&self) -> Vec<String> {
+            self.listed.iter().map(|c| c.to_string()).collect()
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            name: &'a str,
+            args: Vec<String>,
+            _env: Vec<(String, String)>,
+            _cwd: String,
+            _stdin: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<SpawnOutput, String>> + Send + 'a>> {
+            self.spawned.lock().unwrap().push(name.to_string());
+            self.spawned_args.lock().unwrap().push(args);
+            let out = SpawnOutput {
+                stdout: self.stdout.clone(),
+                stderr: Vec::new(),
+                exit_code: self.exit_code,
+            };
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    #[test]
+    fn test_grep_spawns_rg_when_host_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle here\n").unwrap();
+        let host = FakeHost::listing(&["rg"], "a.txt:7:from rg\n", 0);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        let out = b.invoke(GREP, r#"{"pattern":"needle"}"#).unwrap();
+        assert_eq!(out, "a.txt:7:from rg\n");
+        assert_eq!(host.spawned(), ["rg"]);
+    }
+
+    #[test]
+    fn test_edit_runs_checker_for_file_type_and_appends_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("run.sh"), "echo hi\n").unwrap();
+        let host = FakeHost::listing(&["bash", "jq"], "syntax ok\n", 0);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        b.invoke(READ_FILE, r#"{"path":"run.sh"}"#).unwrap();
+        let obs = b
+            .invoke(EDIT_FILE, r#"{"path":"run.sh","old":"hi","new":"bye"}"#)
+            .unwrap();
+        assert!(obs.starts_with("edited run.sh"), "got: {obs}");
+        assert!(obs.ends_with("syntax ok\n"), "got: {obs}");
+        assert_eq!(host.spawned(), ["bash"]);
+    }
+
+    #[test]
+    fn test_edit_skips_checker_when_host_does_not_list_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "a\n").unwrap();
+        let host = FakeHost::listing(&["bash"], "should not run", 0);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        b.invoke(READ_FILE, r#"{"path":"notes.txt"}"#).unwrap();
+        let obs = b
+            .invoke(EDIT_FILE, r#"{"path":"notes.txt","old":"a","new":"b"}"#)
+            .unwrap();
+        assert_eq!(obs, "edited notes.txt");
+        assert!(host.spawned().is_empty());
+    }
+
+    #[test]
+    fn test_failing_checker_output_is_still_appended_to_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("run.sh"), "if\n").unwrap();
+        let host = FakeHost::listing(&["bash"], "run.sh: line 2: syntax error\n", 2);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host);
+        b.invoke(READ_FILE, r#"{"path":"run.sh"}"#).unwrap();
+        let obs = b
+            .invoke(EDIT_FILE, r#"{"path":"run.sh","old":"if","new":"fi"}"#)
+            .unwrap();
+        assert!(obs.contains("syntax error"), "got: {obs}");
+    }
+
+    #[test]
+    fn test_grep_runs_in_process_when_host_does_not_list_rg() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle here\n").unwrap();
+        let mut b = builtins_in(dir.path());
+        let out = b.invoke(GREP, r#"{"pattern":"needle"}"#).unwrap();
+        assert_eq!(out, "a.txt:1:needle here\n");
+    }
+
+    #[test]
+    fn test_rg_searches_the_resolved_workspace_path_by_default_and_relative() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::listing(&["rg"], "", 1);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        b.invoke(GREP, r#"{"pattern":"x"}"#).unwrap();
+        b.invoke(GREP, r#"{"pattern":"x","path":"sub"}"#).unwrap();
+        let targets: Vec<String> = host
+            .spawned_args()
+            .iter()
+            .map(|args| args.last().unwrap().clone())
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                dir.path().to_string_lossy().into_owned(),
+                dir.path().join("sub").to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_rg_refuses_a_target_outside_the_workspace_without_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::listing(&["rg"], "", 1);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        let err = b
+            .invoke(GREP, r#"{"pattern":"x","path":"/etc"}"#)
+            .unwrap_err();
+        assert!(err.contains("outside the workspace"), "got: {err}");
+        assert!(host.spawned().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_rg_refuses_a_target_through_a_symlink_without_spawning() {
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("dir")).unwrap();
+        let host = FakeHost::listing(&["rg"], "", 1);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+        let err = b
+            .invoke(GREP, r#"{"pattern":"x","path":"dir"}"#)
+            .unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert!(host.spawned().is_empty());
+    }
+
+    #[test]
+    fn test_rg_no_match_exit_is_empty_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::listing(&["rg"], "", 1);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host);
+        assert_eq!(b.invoke(GREP, r#"{"pattern":"absent"}"#).unwrap(), "");
+    }
+
+    #[test]
+    fn test_rg_error_exit_is_an_error_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::listing(&["rg"], "", 2);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host);
+        let err = b.invoke(GREP, r#"{"pattern":"["}"#).unwrap_err();
+        assert!(err.contains("rg failed"), "got: {err}");
+    }
+
+    #[test]
+    fn test_unknown_name_is_not_a_builtin() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = builtins_in(dir.path());
+        assert!(!b.handles("run_tests"));
+        assert!(b.handles(BASH));
+        assert!(b.handles(GREP));
+    }
+
+    #[test]
+    fn test_bash_only_space_refuses_native_file_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "content").unwrap();
+        let mut b =
+            Builtins::bash_only(Workspace::new(dir.path()), std::sync::Arc::new(NoCommands));
+        assert!(b.handles(BASH));
+        assert!(!b.handles(READ_FILE));
+        assert!(!b.handles(GREP));
+        assert!(b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).is_err());
+    }
+
+    #[test]
+    fn test_bash_only_space_translates_read_file_to_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "content\n").unwrap();
+        let mut b =
+            Builtins::bash_only(Workspace::new(dir.path()), std::sync::Arc::new(NoCommands));
+        let out = b.invoke(BASH, r#"{"command":"cat a.txt"}"#).unwrap();
+        assert_eq!(out, "content\n");
+    }
+
+    #[test]
+    fn test_malformed_arguments_are_an_error_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = builtins_in(dir.path());
+        let err = b.invoke(READ_FILE, "not json").unwrap_err();
+        assert!(err.contains("read_file"), "got: {err}");
+    }
+}

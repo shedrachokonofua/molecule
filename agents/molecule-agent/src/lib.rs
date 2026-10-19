@@ -1,0 +1,409 @@
+//! The stock molecule agent: a thin WIT component over the `molecule` SDK.
+//!
+//! The SDK owns the loop, deltas, tools and policy. This crate only adapts the
+//! `molecule:*` imports to the SDK's traits. The WIT bindings exist only for
+//! `wasm32`, so native builds compile this crate as an empty library and the
+//! SDK's unit tests run without a component toolchain.
+
+#[cfg(target_arch = "wasm32")]
+mod component {
+    wit_bindgen::generate!({
+        path: "../../wit",
+        world: "agent",
+        generate_all,
+    });
+
+    use self::molecule::agent::events;
+    use self::molecule::agent::types::{
+        ActionSpace, Delta as WitDelta, DeltaKind as WitDeltaKind, Event, Outcome, Request,
+        Status as WitStatus,
+    };
+    use self::molecule::model::chat;
+    use self::molecule::model::types as model_types;
+    use self::molecule::policy::check as policy_check;
+    use self::molecule::tools::call as tool_call;
+    use ::molecule::deltas::{Delta, DeltaKind};
+    use ::molecule::react::{
+        self, Bounds, EventSink, ModelClient, PolicyGate, RunConfig, StreamPiece, ToolCall,
+        ToolHost, Turn, Verdict,
+    };
+    use serde_json::Value;
+
+    struct Agent;
+    export!(Agent);
+
+    impl exports::molecule::agent::run::Guest for Agent {
+        fn run(req: Request) -> Result<Outcome, String> {
+            let schema: Option<Value> = match &req.config.answer_schema {
+                Some(text) => {
+                    Some(serde_json::from_str(text).map_err(|e| format!("answer-schema: {e}"))?)
+                }
+                None => None,
+            };
+            let config = RunConfig {
+                bounds: Bounds {
+                    max_turns: req.config.limits.max_turns,
+                    deadline_ms: req.config.limits.deadline_ms,
+                },
+                plan_enabled: req.config.plan,
+                answer_schema: schema.as_ref(),
+            };
+
+            let mut model = WitModel {
+                system: req.config.system_prompt.clone(),
+                tools: tool_specs(req.config.action_space, req.config.plan),
+            };
+            let mut tools = WitTools {
+                builtins: if matches!(req.config.action_space, ActionSpace::Bash) {
+                    ::molecule::tools::Builtins::bash_only(
+                        workspace(),
+                        std::sync::Arc::new(WitHost),
+                    )
+                } else {
+                    ::molecule::tools::Builtins::new(workspace(), std::sync::Arc::new(WitHost))
+                },
+                embedder: tool_call::list().into_iter().map(|t| t.name).collect(),
+            };
+            let mut policy = WitPolicy;
+            let mut sink = WitSink;
+            let mut clock = MonotonicClock::default();
+
+            let outcome = react::run(
+                &req.input,
+                &config,
+                &mut model,
+                &mut tools,
+                &mut policy,
+                &mut sink,
+                &mut || clock.now_ms(),
+            );
+
+            Ok(Outcome {
+                status: match outcome.status {
+                    react::Status::Completed => WitStatus::Completed,
+                    react::Status::Failed => WitStatus::Failed,
+                    react::Status::Stuck => WitStatus::Stuck,
+                    react::Status::MaxTurns | react::Status::Deadline => WitStatus::Stuck,
+                },
+                answer: outcome.answer,
+                session: Vec::new(),
+                usage: model_types::Usage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                },
+            })
+        }
+    }
+
+    /// Milliseconds since the run started, from the WASI monotonic clock.
+    #[derive(Default)]
+    struct MonotonicClock {
+        start_ns: Option<u64>,
+    }
+
+    impl MonotonicClock {
+        fn now_ms(&mut self) -> u64 {
+            let now_ns = wasi::clocks::monotonic_clock::now();
+            let start_ns = *self.start_ns.get_or_insert(now_ns);
+            now_ns.saturating_sub(start_ns) / 1_000_000
+        }
+    }
+
+    struct WitModel {
+        system: String,
+        tools: Vec<model_types::ToolSpec>,
+    }
+
+    impl ModelClient for WitModel {
+        fn respond(
+            &mut self,
+            history: &[react::Message],
+            plan: Option<&str>,
+            pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            let mut messages = vec![model_types::Message {
+                role: model_types::Role::System,
+                content: system_content(&self.system, plan),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }];
+            messages.extend(history.iter().map(to_wit_message));
+
+            let stream = chat::complete(&chat::ChatRequest {
+                messages,
+                tools: self.tools.clone(),
+                max_tokens: None,
+                tool_choice: chat::ToolChoice::Auto,
+            })?;
+            while let Some(delta) = stream.next() {
+                let kind = match delta.kind {
+                    chat::DeltaKind::Text => DeltaKind::Text,
+                    chat::DeltaKind::Reasoning => DeltaKind::Reasoning,
+                    chat::DeltaKind::ToolArgs => DeltaKind::ToolArgs,
+                };
+                pieces(StreamPiece {
+                    block: delta.block,
+                    kind,
+                    text: delta.text,
+                });
+            }
+            let completion = stream.finish()?;
+            Ok(Turn {
+                text: completion.message.content,
+                tool_calls: completion
+                    .message
+                    .tool_calls
+                    .into_iter()
+                    .map(|c| ToolCall {
+                        id: c.id,
+                        name: c.name,
+                        args_json: c.args_json,
+                    })
+                    .collect(),
+            })
+        }
+    }
+
+    fn system_content(system: &str, plan: Option<&str>) -> String {
+        match plan {
+            Some(plan) => format!("{system}\n\nCurrent plan:\n{plan}"),
+            None => system.to_string(),
+        }
+    }
+
+    fn to_wit_message(message: &react::Message) -> model_types::Message {
+        let role = match message.role() {
+            react::Role::User => model_types::Role::User,
+            react::Role::Assistant => model_types::Role::Assistant,
+            react::Role::Tool => model_types::Role::Tool,
+        };
+        match message {
+            react::Message::User(text) | react::Message::Nudge(text) => model_types::Message {
+                role,
+                content: text.clone(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            react::Message::Assistant { text, tool_calls } => model_types::Message {
+                role,
+                content: text.clone(),
+                reasoning: None,
+                tool_calls: tool_calls
+                    .iter()
+                    .map(|c| model_types::ToolCall {
+                        id: c.id.clone(),
+                        name: c.name.clone(),
+                        args_json: c.args_json.clone(),
+                    })
+                    .collect(),
+                tool_call_id: None,
+            },
+            react::Message::Observation {
+                call_id, output, ..
+            } => model_types::Message {
+                role,
+                content: output.clone(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some(call_id.clone()),
+            },
+        }
+    }
+
+    /// Built-in tools for the action space, plus the embedder's `molecule:tools`.
+    /// Built-in tools are executed by the SDK's shell and file layer; embedder
+    /// tools are forwarded to the host. `update_plan` is advertised only when the
+    /// plan is enabled, since the loop refuses it otherwise.
+    fn tool_specs(action_space: ActionSpace, plan_enabled: bool) -> Vec<model_types::ToolSpec> {
+        let bash_only = matches!(action_space, ActionSpace::Bash);
+        let mut names: Vec<&str> = ::molecule::tools::builtin_names(bash_only).to_vec();
+        if plan_enabled {
+            names.push(::molecule::tools::UPDATE_PLAN);
+        }
+        let mut specs: Vec<model_types::ToolSpec> = names
+            .into_iter()
+            .map(|name| model_types::ToolSpec {
+                name: name.to_string(),
+                description: builtin_description(name).to_string(),
+                parameters_json: builtin_parameters(name).to_string(),
+            })
+            .collect();
+        specs.extend(tool_call::list());
+        specs
+    }
+
+    fn builtin_description(name: &str) -> &'static str {
+        match name {
+            "bash" => "Run a bash command in the workspace.",
+            "read_file" => "Read a file in the workspace.",
+            "write_file" => "Create or overwrite a file in the workspace.",
+            "edit_file" => "Replace exact text in a file. The old text must match once.",
+            "glob" => "List files matching a glob pattern.",
+            "grep" => "Search file contents with a regular expression.",
+            "update_plan" => {
+                "Record the plan for the task. The latest plan is shown to you on each turn."
+            }
+            _ => "",
+        }
+    }
+
+    fn builtin_parameters(name: &str) -> &'static str {
+        match name {
+            "bash" => {
+                r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#
+            }
+            "read_file" => {
+                r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#
+            }
+            "write_file" => {
+                r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#
+            }
+            "edit_file" => {
+                r#"{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}"#
+            }
+            "glob" => {
+                r#"{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}"#
+            }
+            "grep" => {
+                r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}"#
+            }
+            "update_plan" => {
+                r#"{"type":"object","properties":{"plan":{"type":"string"}},"required":["plan"]}"#
+            }
+            _ => "{}",
+        }
+    }
+
+    /// Forwards `molecule:process` to the SDK's shell: `commands()` names become
+    /// forwarding builtins, and `spawn` runs a command with its output drained.
+    struct WitHost;
+
+    impl ::molecule::bash::CommandHost for WitHost {
+        fn commands(&self) -> Vec<String> {
+            self::molecule::process::spawn::commands()
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            name: &'a str,
+            args: Vec<String>,
+            env: Vec<(String, String)>,
+            cwd: String,
+            stdin: Vec<u8>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<::molecule::bash::SpawnOutput, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let child = self::molecule::process::spawn::spawn(
+                    &self::molecule::process::spawn::SpawnRequest {
+                        name: name.to_string(),
+                        args,
+                        env,
+                        cwd,
+                        stdin,
+                    },
+                )?;
+                let mut out = ::molecule::bash::SpawnOutput::default();
+                while let Some(chunk) = child.read() {
+                    match chunk {
+                        self::molecule::process::spawn::OutputChunk::Stdout(bytes) => {
+                            out.stdout.extend(bytes)
+                        }
+                        self::molecule::process::spawn::OutputChunk::Stderr(bytes) => {
+                            out.stderr.extend(bytes)
+                        }
+                    }
+                }
+                out.exit_code = child.wait();
+                Ok(out)
+            })
+        }
+    }
+
+    /// Built-in tools run in the SDK; every other name is an embedder tool and
+    /// goes to `molecule:tools/call`.
+    struct WitTools {
+        builtins: ::molecule::tools::Builtins,
+        embedder: Vec<String>,
+    }
+
+    impl ToolHost for WitTools {
+        fn specs(&self) -> Vec<String> {
+            let mut names: Vec<String> = ::molecule::tools::builtin_names(self.bash_only())
+                .iter()
+                .map(|n| n.to_string())
+                .collect();
+            names.extend(self.embedder.iter().cloned());
+            names
+        }
+
+        fn is_read_only(&self, name: &str) -> bool {
+            ::molecule::tools::is_builtin_read_only(name)
+        }
+
+        fn invoke(&mut self, call: &ToolCall) -> Result<String, String> {
+            if self.builtins.handles(&call.name) {
+                self.builtins.invoke(&call.name, &call.args_json)
+            } else {
+                tool_call::invoke(&call.name, &call.args_json)
+            }
+        }
+    }
+
+    impl WitTools {
+        fn bash_only(&self) -> bool {
+            self.builtins.is_bash_only()
+        }
+    }
+
+    /// The run's workspace, preopened by the host as `/work`.
+    fn workspace() -> ::molecule::tools::Workspace {
+        ::molecule::tools::Workspace::new("/work")
+    }
+
+    struct WitPolicy;
+
+    impl PolicyGate for WitPolicy {
+        fn check(&mut self, call: &ToolCall) -> Verdict {
+            let wit_call = model_types::ToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                args_json: call.args_json.clone(),
+            };
+            match policy_check::check(&wit_call) {
+                policy_check::Verdict::Allow => Verdict::Allow,
+                policy_check::Verdict::Deny(reason) => Verdict::Deny(reason),
+                policy_check::Verdict::Ask(reason) => Verdict::Deny(reason),
+            }
+        }
+    }
+
+    struct WitSink;
+
+    impl EventSink for WitSink {
+        fn delta(&mut self, delta: Delta) {
+            events::emit(&Event::Delta(WitDelta {
+                msg: delta.msg,
+                block: delta.block,
+                kind: match delta.kind {
+                    DeltaKind::Text => WitDeltaKind::Text,
+                    DeltaKind::Reasoning => WitDeltaKind::Reasoning,
+                    DeltaKind::ToolArgs => WitDeltaKind::ToolArgs,
+                    DeltaKind::ToolOutput => WitDeltaKind::ToolOutput,
+                },
+                offset: delta.offset,
+                text: delta.text,
+            }));
+        }
+
+        fn plan(&mut self, plan: &str) {
+            events::emit(&Event::Plan(plan.to_string()));
+        }
+    }
+}
