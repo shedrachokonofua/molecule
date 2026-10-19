@@ -357,6 +357,19 @@ const EDGE_SCRIPT: &[Step] = &[
     git(&["log", "-2n", "--oneline"]),
     git(&["log", "--max-count", "2", "--oneline"]),
     git(&["log", "-n", "-1", "--oneline"]),
+    Step::Edit {
+        path: ".gitignore",
+        contents: "*.log\n",
+    },
+    Step::Edit {
+        path: "ignored.log",
+        contents: "noise\n",
+    },
+    git(&["status", "--porcelain"]),
+    git(&["status"]),
+    git(&["add", ".gitignore"]),
+    git(&["commit", "-m", "ignore"]),
+    git(&["status"]),
 ];
 
 /// The committer ident matches the author for this commit, so native omits the `Author:`
@@ -440,6 +453,49 @@ async fn git_component_edge_states_match_native_git() -> anyhow::Result<()> {
                 assert_eq!(comp.code, native.code, "exit code diverged for {args:?}");
             }
         }
+    }
+    Ok(())
+}
+
+/// `checkout -b` on an unborn branch succeeds like native git: it names the branch in HEAD
+/// without a commit, and status and branch report it the same way.
+#[tokio::test]
+async fn git_component_checkout_b_on_unborn_branch_matches_native_git() -> anyhow::Result<()> {
+    if StdCommand::new("git").arg("--version").output().is_err() {
+        eprintln!("skipping: native git is not installed");
+        return Ok(());
+    }
+    if require_component("git").is_none() {
+        eprintln!("skipping: git component is not built");
+        return Ok(());
+    }
+    let registry = Registry::load(&components_dir().expect("components dir"))?;
+    let native_home = tempfile::tempdir()?;
+    let (_comp_root, comp_ws) = temp_workspace();
+    let (_native_root, native_ws) = temp_workspace();
+    let native_dir = native_ws.root().to_path_buf();
+    let dates = (AUTHOR_DATE, COMMITTER_DATE);
+
+    for args in [
+        &["init"][..],
+        &["checkout", "-b", "topic"],
+        &["status"],
+        &["branch"],
+    ] {
+        let comp = run_component(&registry, &comp_ws, "/work", args, dates).await;
+        let native = run_native(&native_dir, native_home.path(), args, dates);
+        let repo = native_dir.display().to_string();
+        assert_eq!(
+            normalise(&comp.stdout, "/work"),
+            normalise(&native.stdout, &repo),
+            "stdout diverged for {args:?}"
+        );
+        assert_eq!(
+            normalise(&comp.stderr, "/work"),
+            normalise(&native.stderr, &repo),
+            "stderr diverged for {args:?}"
+        );
+        assert_eq!(comp.code, native.code, "exit code diverged for {args:?}");
     }
     Ok(())
 }
