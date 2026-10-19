@@ -1,0 +1,42 @@
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -82,10 +82,16 @@
+     Ok((cstrs, ptrs, raw))
+ }
+ 
+-#[cfg(unix)]
++#[cfg(any(unix, target_os = "wasi"))]
+ pub fn bytes2path(b: &[u8]) -> &Path {
+-    use std::os::unix::prelude::*;
+-    Path::new(OsStr::from_bytes(b))
++    // SAFETY: a WASI OsStr is its raw bytes, so every byte slice is a valid encoding.
++    #[cfg(target_os = "wasi")]
++    return Path::new(unsafe { OsStr::from_encoded_bytes_unchecked(b) });
++    #[cfg(unix)]
++    {
++        use std::os::unix::prelude::*;
++        Path::new(OsStr::from_bytes(b))
++    }
+ }
+ #[cfg(windows)]
+ pub fn bytes2path(b: &[u8]) -> &Path {
+@@ -147,11 +153,16 @@
+ }
+ 
+ impl IntoCString for OsString {
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "wasi"))]
+     fn into_c_string(self) -> Result<CString, Error> {
+-        use std::os::unix::prelude::*;
+         let s: &OsStr = self.as_ref();
+-        Ok(CString::new(s.as_bytes())?)
++        #[cfg(target_os = "wasi")]
++        return Ok(CString::new(s.as_encoded_bytes())?);
++        #[cfg(unix)]
++        {
++            use std::os::unix::prelude::*;
++            Ok(CString::new(s.as_bytes())?)
++        }
+     }
+     #[cfg(windows)]
+     fn into_c_string(self) -> Result<CString, Error> {
