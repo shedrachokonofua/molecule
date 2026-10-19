@@ -63,8 +63,6 @@ const SCRIPT: &[Step] = &[
     git(&["log", "-1", "--oneline"]),
     git(&["log", "-n", "-1", "--oneline"]),
     git(&["log", "--max-count=1", "--oneline"]),
-    git(&["log", "-n", "foo"]),
-    git(&["log", "-n=1", "--oneline"]),
     git(&["log", "-n", "1", "-n", "2", "--oneline"]),
     git(&["log", "-n"]),
     git(&["show", "HEAD"]),
@@ -354,7 +352,6 @@ const EDGE_SCRIPT: &[Step] = &[
     },
     git(&["add", "empty.txt"]),
     git(&["commit", "-m", "same-ident"]),
-    git(&["log", "-2n", "--oneline"]),
     git(&["log", "--max-count", "2", "--oneline"]),
     git(&["log", "-n", "-1", "--oneline"]),
     Step::Edit {
@@ -496,6 +493,51 @@ async fn git_component_checkout_b_on_unborn_branch_matches_native_git() -> anyho
             "stderr diverged for {args:?}"
         );
         assert_eq!(comp.code, native.code, "exit code diverged for {args:?}");
+    }
+    Ok(())
+}
+
+/// Native git changed these count spellings in 2.44; pinned to CI's git 2.47.3, not the sandbox's 2.39.5.
+#[tokio::test]
+async fn git_component_log_count_spellings_match_pinned_git_2_47() -> anyhow::Result<()> {
+    if require_component("git").is_none() {
+        eprintln!("skipping: git component is not built");
+        return Ok(());
+    }
+    let registry = Registry::load(&components_dir().expect("components dir"))?;
+    let (_comp_root, comp_ws) = temp_workspace();
+    let dates = (AUTHOR_DATE, COMMITTER_DATE);
+    std::fs::write(comp_ws.root().join("a.txt"), "one\n")?;
+    for args in [&["init"][..], &["add", "a.txt"], &["commit", "-m", "first"]] {
+        let setup = run_component(&registry, &comp_ws, "/work", args, dates).await;
+        assert_eq!(setup.code, 0, "setup {args:?} failed");
+    }
+
+    let pinned: [(&[&str], &str); 4] = [
+        (&["log", "-n", "foo"][..], "fatal: 'foo': not an integer\n"),
+        (
+            &["log", "-n=1", "--oneline"][..],
+            "fatal: '=1': not an integer\n",
+        ),
+        (
+            &["log", "--max-count=foo"][..],
+            "fatal: 'foo': not an integer\n",
+        ),
+        (&["log", "-2n"][..], "fatal: '2n': not an integer\n"),
+    ];
+    for (args, stderr) in pinned {
+        let comp = run_component(&registry, &comp_ws, "/work", args, dates).await;
+        assert_eq!(
+            String::from_utf8_lossy(&comp.stdout),
+            "",
+            "stdout for {args:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&comp.stderr),
+            stderr,
+            "stderr for {args:?}"
+        );
+        assert_eq!(comp.code, 128, "exit code for {args:?}");
     }
     Ok(())
 }
