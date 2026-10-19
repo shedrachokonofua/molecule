@@ -40,7 +40,8 @@ fn request_with_schema(
             action_space,
             limits: AgentLimits {
                 max_turns: 12,
-                deadline_ms: 60_000,
+                // The run clock covers the agent's own work; 60 s starved runs under parallel test load.
+                deadline_ms: 600_000,
                 context_window: 100_000,
                 spawn_depth_remaining: 0,
                 spawn_max_concurrency: 0,
