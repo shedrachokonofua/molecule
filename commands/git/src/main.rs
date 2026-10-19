@@ -528,38 +528,33 @@ fn cmd_log(args: &[String], out: &mut Vec<u8>) -> Result<()> {
 }
 
 /// The commit limit native git's `log` takes from `-n <n>`, `-n<n>`, `-<n>` or
-/// `--max-count=<n>`. The last one wins. A value that is not a non-negative count shows
-/// nothing (`-n foo`, `-n 0`), and a negative one means no limit (`-n -1`).
+/// `--max-count=<n>`. The last one wins. Each value is read as a C `int` would be, so
+/// anything else is fatal (`-n foo`, `-2n`), and a negative count means no limit.
 fn parse_count(args: &[String]) -> Result<Option<usize>> {
     let mut limit: Option<usize> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let value = if a == "-n" || a == "--max-count" {
-            Some(
-                it.next()
-                    .ok_or_else(|| OptionError("-n requires an argument".into()))?
-                    .as_str(),
-            )
-        } else if let Some(v) = a.strip_prefix("--max-count=") {
-            Some(v)
-        } else if let Some(v) = a.strip_prefix("-n") {
-            Some(v)
-        } else if a.len() > 1 && a.starts_with('-') && a.as_bytes()[1].is_ascii_digit() {
-            let digits = &a[1..];
-            if !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!("'{digits}': not a non-negative integer").into());
-            }
-            Some(digits)
+            it.next()
+                .ok_or_else(|| OptionError("-n requires an argument".into()))?
+                .as_str()
+        } else if let Some(v) = a
+            .strip_prefix("--max-count=")
+            .or_else(|| a.strip_prefix("-n"))
+        {
+            v
+        } else if let Some(v) = a
+            .strip_prefix('-')
+            .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            v
         } else {
-            None
+            continue;
         };
-        if let Some(v) = value {
-            limit = match v.parse::<i64>() {
-                Ok(n) if n < 0 => None,
-                Ok(n) => Some(usize::try_from(n).unwrap_or(usize::MAX)),
-                Err(_) => Some(0),
-            };
-        }
+        let n: i32 = value
+            .parse()
+            .map_err(|_| format!("'{value}': not an integer"))?;
+        limit = usize::try_from(n).ok();
     }
     Ok(limit)
 }
