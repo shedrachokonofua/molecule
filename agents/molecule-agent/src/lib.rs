@@ -51,7 +51,7 @@ mod component {
 
             let mut model = WitModel {
                 system: req.config.system_prompt.clone(),
-                tools: tool_specs(req.config.action_space),
+                tools: tool_specs(req.config.action_space, req.config.plan),
             };
             let mut tools = WitTools {
                 builtins: if matches!(req.config.action_space, ActionSpace::Bash) {
@@ -214,11 +214,16 @@ mod component {
 
     /// Built-in tools for the action space, plus the embedder's `molecule:tools`.
     /// Built-in tools are executed by the SDK's shell and file layer; embedder
-    /// tools are forwarded to the host.
-    fn tool_specs(action_space: ActionSpace) -> Vec<model_types::ToolSpec> {
+    /// tools are forwarded to the host. `update_plan` is advertised only when the
+    /// plan is enabled, since the loop refuses it otherwise.
+    fn tool_specs(action_space: ActionSpace, plan_enabled: bool) -> Vec<model_types::ToolSpec> {
         let bash_only = matches!(action_space, ActionSpace::Bash);
-        let mut specs: Vec<model_types::ToolSpec> = ::molecule::tools::builtin_names(bash_only)
-            .iter()
+        let mut names: Vec<&str> = ::molecule::tools::builtin_names(bash_only).to_vec();
+        if plan_enabled {
+            names.push(::molecule::tools::UPDATE_PLAN);
+        }
+        let mut specs: Vec<model_types::ToolSpec> = names
+            .into_iter()
             .map(|name| model_types::ToolSpec {
                 name: name.to_string(),
                 description: builtin_description(name).to_string(),
@@ -237,6 +242,9 @@ mod component {
             "edit_file" => "Replace exact text in a file. The old text must match once.",
             "glob" => "List files matching a glob pattern.",
             "grep" => "Search file contents with a regular expression.",
+            "update_plan" => {
+                "Record the plan for the task. The latest plan is shown to you on each turn."
+            }
             _ => "",
         }
     }
@@ -260,6 +268,9 @@ mod component {
             }
             "grep" => {
                 r#"{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}"#
+            }
+            "update_plan" => {
+                r#"{"type":"object","properties":{"plan":{"type":"string"}},"required":["plan"]}"#
             }
             _ => "{}",
         }

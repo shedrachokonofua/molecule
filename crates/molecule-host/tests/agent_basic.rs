@@ -371,6 +371,62 @@ async fn test_concurrent_runs_do_not_see_each_others_files() -> anyhow::Result<(
     Ok(())
 }
 
+fn advertised_tool_names(model: &ScriptedModel) -> Vec<String> {
+    model.requests()[0]
+        .tools
+        .iter()
+        .map(|t| t.name.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_update_plan_is_advertised_only_when_plan_is_enabled() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let planned = ScriptedModel::new(vec![text_turn("done")]);
+    let host = host_with(planned.clone())?;
+    let dir = tempfile::tempdir()?;
+    let mut req = request("plan", ActionSpace::Tools);
+    req.config.plan = true;
+    host.run_agent(&bytes, workspace_in(dir.path()), req)
+        .join()
+        .await?;
+    let names = advertised_tool_names(&planned);
+    assert!(
+        names.iter().any(|n| n == "update_plan"),
+        "plan enabled must advertise update_plan, got: {names:?}"
+    );
+    let plan_tool = planned.requests()[0]
+        .tools
+        .iter()
+        .find(|t| t.name == "update_plan")
+        .expect("update_plan spec")
+        .parameters_json
+        .clone();
+    assert!(
+        plan_tool.contains("\"plan\""),
+        "update_plan must advertise its plan argument, got: {plan_tool}"
+    );
+
+    let unplanned = ScriptedModel::new(vec![text_turn("done")]);
+    let host = host_with(unplanned.clone())?;
+    let dir = tempfile::tempdir()?;
+    host.run_agent(
+        &bytes,
+        workspace_in(dir.path()),
+        request("no plan", ActionSpace::Tools),
+    )
+    .join()
+    .await?;
+    let names = advertised_tool_names(&unplanned);
+    assert!(
+        !names.iter().any(|n| n == "update_plan"),
+        "plan disabled must not advertise update_plan, got: {names:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_bash_space_with_plan_emits_plan_and_runs_shell() -> anyhow::Result<()> {
     let Some(bytes) = agent_bytes() else {
