@@ -174,6 +174,10 @@ async fn test_a_two_turn_session_resumes_from_its_serialized_state() -> anyhow::
         texts.iter().any(|t| t.contains("second task")),
         "the resumed run sees the new input: {texts:?}"
     );
+    assert!(
+        texts.iter().any(|t| t.contains("first done")),
+        "the resumed run sees the first answer it refers to: {texts:?}"
+    );
     Ok(())
 }
 
