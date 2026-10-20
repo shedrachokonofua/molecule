@@ -21,7 +21,7 @@ pub const STUB_TEXT: &str = "[output elided to save context]";
 /// the middle.
 pub fn recent_start(history: &[Message], window: u32) -> usize {
     let budget = (f64::from(window) * RECENT_FRACTION * BYTES_PER_TOKEN) as usize;
-    let floor = history.len().saturating_sub(MIN_RECENT_TURNS * 2).max(1);
+    let floor = recent_turns_floor(history);
     let mut start = history.len();
     let mut used = 0usize;
     while start > 1 {
@@ -36,6 +36,19 @@ pub fn recent_start(history: &[Message], window: u32) -> usize {
         start -= 1;
     }
     start
+}
+
+/// Index of the assistant message that opens the last [`MIN_RECENT_TURNS`] turns.
+/// Turns are counted by assistant messages because one turn may hold several
+/// calls and their observations.
+fn recent_turns_floor(history: &[Message]) -> usize {
+    history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| matches!(m, Message::Assistant { .. }))
+        .nth(MIN_RECENT_TURNS - 1)
+        .map_or(1, |(i, _)| i.max(1))
 }
 
 /// Replaces each bulky observation in the middle with [`STUB_TEXT`]. An output no
@@ -64,6 +77,9 @@ pub fn stub_middle(history: &[Message], window: u32) -> Vec<Message> {
 /// Replaces the middle of the history with one summary note. The task and the
 /// recent window stay verbatim.
 pub fn fold_middle(history: &[Message], summary: &str, window: u32) -> Vec<Message> {
+    if history.is_empty() {
+        return Vec::new();
+    }
     let start = recent_start(history, window);
     let mut folded = Vec::with_capacity(history.len());
     if let Some(task) = history.first() {
@@ -146,13 +162,20 @@ mod tests {
     }
 
     fn assistant(call_id: &str) -> Message {
+        assistant_calls(&[call_id])
+    }
+
+    fn assistant_calls(call_ids: &[&str]) -> Message {
         Message::Assistant {
             text: String::new(),
-            tool_calls: vec![crate::react::ToolCall {
-                id: call_id.to_string(),
-                name: "read_file".to_string(),
-                args_json: "{}".to_string(),
-            }],
+            tool_calls: call_ids
+                .iter()
+                .map(|id| crate::react::ToolCall {
+                    id: id.to_string(),
+                    name: "read_file".to_string(),
+                    args_json: "{}".to_string(),
+                })
+                .collect(),
         }
     }
 
@@ -275,6 +298,32 @@ mod tests {
             matches!(folded[2], Message::Assistant { .. }),
             "the window begins on a call, so no result is orphaned"
         );
+    }
+
+    #[test]
+    fn test_recent_window_keeps_the_last_two_turns_when_the_newest_turn_has_many_calls() {
+        let history = vec![
+            Message::User("the task".to_string()),
+            assistant("first"),
+            observation("first", "ok"),
+            assistant("second"),
+            observation("second", "ok"),
+            assistant_calls(&["a", "b", "c"]),
+            observation("a", "ok"),
+            observation("b", "ok"),
+            observation("c", "ok"),
+        ];
+        let folded = fold_middle(&history, "summary", 1);
+
+        assert!(
+            folded.ends_with(&history[3..]),
+            "the window holds the last two turns, not only the newest one"
+        );
+    }
+
+    #[test]
+    fn test_folding_an_empty_history_yields_nothing() {
+        assert!(fold_middle(&[], "summary", 10_000).is_empty());
     }
 
     #[test]
