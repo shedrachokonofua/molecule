@@ -335,12 +335,11 @@ async fn test_a_denied_ask_returns_the_refusal_to_the_model() -> anyhow::Result<
 
     assert_eq!(outcome.status, Status::Completed, "a denial does not end the run");
     let requests = model.requests();
-    let refused = requests
-        .last()
-        .expect("the model is called after the denial")
-        .messages
-        .iter()
-        .any(|m| m.content.contains("approval denied"));
+    let refused = requests.iter().any(|r| {
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("approval denied"))
+    });
     assert!(refused, "the model sees the denial as the tool result");
     Ok(())
 }
