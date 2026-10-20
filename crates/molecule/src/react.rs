@@ -699,6 +699,10 @@ enum Decision {
     Canceled,
 }
 
+/// Pause between polls while an approval is awaited. `poll` never blocks, so
+/// without it the wait would spin for as long as a person takes to decide.
+const APPROVAL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// Waits for the decision on `id`: first from `inbox`, where an early decision
 /// may already wait, then by polling until one arrives, the run is canceled, or
 /// `can_run` refuses. A cancel is reported, not discarded, so the run stops. A
@@ -727,6 +731,7 @@ fn await_approval(
         if !can_run() {
             return Decision::TimedOut;
         }
+        std::thread::sleep(APPROVAL_POLL_INTERVAL);
     }
 }
 
@@ -2340,6 +2345,70 @@ mod loop_tests {
             m,
             Message::Observation { output, is_error: true, .. } if output == "approval timed out"
         )));
+    }
+
+    /// Counts its polls and never answers, so an approval wait runs to its deadline.
+    struct SilentControl {
+        polls: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl ControlSource for SilentControl {
+        fn poll(&mut self) -> Vec<Control> {
+            self.polls.set(self.polls.get() + 1);
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn test_an_approval_wait_pauses_between_polls() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let polls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let mut control = SilentControl {
+            polls: polls.clone(),
+        };
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 5,
+                deadline_ms: 50,
+                context_window: u32::MAX,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let started = Instant::now();
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+
+        assert_eq!(out.status, Status::Deadline);
+        assert!(
+            polls.get() < 1_000,
+            "a 50 ms approval wait polled {} times: it spins instead of pausing",
+            polls.get()
+        );
     }
 
     /// Answers tool calls with large outputs until its turns run out, and counts
