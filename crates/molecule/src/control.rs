@@ -10,7 +10,7 @@ pub enum Control {
     Steer(String),
     /// The decision for a pending `ask` with this id.
     Approval { id: String, approved: bool },
-    /// Stop at the next step. The reason is recorded in the session.
+    /// Stop at the next step. The run ends as `canceled`; the reason is not kept.
     Cancel(String),
 }
 
