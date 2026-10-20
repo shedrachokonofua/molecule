@@ -481,7 +481,7 @@ impl Compaction {
         Self {
             stub_passes,
             fold_passes,
-            summary: summary.to_string(),
+            summary: crate::compaction::enforce_summary_bound(summary),
         }
     }
 
@@ -519,15 +519,15 @@ fn compact_if_needed(
             }
             let middle_start = compaction.first_unsummarized();
             let middle_end = crate::compaction::recent_start(history, window);
-            let budget = crate::compaction::summary_budget(window);
             let mut summary = compaction.summary.clone();
+            let budget = crate::compaction::summary_budget(window, &summary);
             for chunk in
                 crate::compaction::summary_chunks(&history[middle_start..middle_end], budget)
             {
                 let mut request = Vec::with_capacity(chunk.len() + 1);
                 request.push(Message::Nudge(format!("Summary so far: {summary}")));
-                request.extend(chunk.iter().cloned());
-                summary = model.summarize(&request)?;
+                request.extend(chunk);
+                summary = crate::compaction::enforce_summary_bound(&model.summarize(&request)?);
             }
             *history = crate::compaction::fold_middle(history, &summary, window);
             compaction.summary = summary;

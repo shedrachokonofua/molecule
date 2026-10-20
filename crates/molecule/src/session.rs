@@ -36,7 +36,7 @@ struct Envelope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionError {
     /// The blob is from another version; `found` is its version.
-    UnsupportedVersion { found: u32 },
+    UnsupportedVersion { found: u64 },
     /// The blob is not a session blob at all.
     Malformed(String),
 }
@@ -74,9 +74,7 @@ impl SessionState {
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| SessionError::Malformed("missing version".to_string()))?;
         if found != u64::from(VERSION) {
-            return Err(SessionError::UnsupportedVersion {
-                found: found as u32,
-            });
+            return Err(SessionError::UnsupportedVersion { found });
         }
         let envelope: Envelope =
             serde_json::from_value(raw).map_err(|e| SessionError::Malformed(e.to_string()))?;
@@ -124,7 +122,9 @@ mod tests {
         let bytes = serde_json::to_vec(&blob).unwrap();
         assert_eq!(
             SessionState::decode(&bytes),
-            Err(SessionError::UnsupportedVersion { found: VERSION + 1 })
+            Err(SessionError::UnsupportedVersion {
+                found: u64::from(VERSION + 1)
+            })
         );
     }
 
@@ -136,6 +136,24 @@ mod tests {
         assert_eq!(
             SessionState::decode(&bytes),
             Err(SessionError::UnsupportedVersion { found: 0 })
+        );
+    }
+
+    #[test]
+    fn test_a_version_exceeding_u32_preserves_the_found_version() {
+        let mut blob: serde_json::Value = serde_json::from_slice(&sample().encode()).unwrap();
+        blob["version"] = serde_json::json!(4_294_967_297u64);
+        let bytes = serde_json::to_vec(&blob).unwrap();
+        assert_eq!(
+            SessionState::decode(&bytes),
+            Err(SessionError::UnsupportedVersion {
+                found: 4_294_967_297
+            })
+        );
+        let err = SessionState::decode(&bytes).unwrap_err().to_string();
+        assert!(
+            err.contains("4294967297"),
+            "the error message must contain the full version, got {err}"
         );
     }
 

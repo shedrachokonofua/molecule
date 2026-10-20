@@ -279,6 +279,7 @@ async fn test_compaction_stubs_the_middle_at_sixty_percent() -> anyhow::Result<(
         .join()
         .await?;
 
+    assert_protocol_valid_requests(&model.requests());
     assert_eq!(outcome.status, Status::Completed);
     let last = model
         .requests()
@@ -338,6 +339,7 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
         .join()
         .await?;
 
+    assert_protocol_valid_requests(&model.requests());
     assert_eq!(outcome.status, Status::Completed);
     assert_eq!(outcome.answer, "done");
     let after_fold = model
@@ -548,6 +550,103 @@ async fn test_skills_are_listed_in_the_system_prompt() -> anyhow::Result<()> {
     assert!(
         system.contains("- pdf-tools: Extract text from PDFs."),
         "the skill is listed one line each in the system prompt: {system}"
+    );
+    assert_protocol_valid_requests(&model.requests());
+    Ok(())
+}
+
+/// Validates that every model request conforms to protocol:
+/// - Tool messages only appear after an Assistant message that requested them with a matching tool_call_id.
+/// - All tool calls in an Assistant message are answered before subsequent turns.
+/// - No orphan tool results or unanswered tool calls across chunks or requests.
+fn assert_protocol_valid_requests(requests: &[molecule_host::hooks::ChatRequest]) {
+    for (req_idx, req) in requests.iter().enumerate() {
+        let mut pending_tool_calls: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (msg_idx, msg) in req.messages.iter().enumerate() {
+            match msg.role {
+                molecule_host::hooks::Role::System => {
+                    assert!(
+                        pending_tool_calls.is_empty(),
+                        "request {req_idx} msg {msg_idx}: system message while tool calls pending: {pending_tool_calls:?}"
+                    );
+                }
+                molecule_host::hooks::Role::User => {
+                    assert!(
+                        pending_tool_calls.is_empty(),
+                        "request {req_idx} msg {msg_idx}: user message while tool calls pending: {pending_tool_calls:?}"
+                    );
+                }
+                molecule_host::hooks::Role::Assistant => {
+                    assert!(
+                        pending_tool_calls.is_empty(),
+                        "request {req_idx} msg {msg_idx}: assistant message while earlier tool calls pending: {pending_tool_calls:?}"
+                    );
+                    for call in &msg.tool_calls {
+                        pending_tool_calls.insert(call.id.clone());
+                    }
+                }
+                molecule_host::hooks::Role::Tool => {
+                    let call_id = msg
+                        .tool_call_id
+                        .as_ref()
+                        .expect("tool message must have tool_call_id");
+                    assert!(
+                        pending_tool_calls.remove(call_id),
+                        "request {req_idx} msg {msg_idx}: orphan tool result for call_id {call_id}; pending: {pending_tool_calls:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            pending_tool_calls.is_empty(),
+            "request {req_idx} ended with unanswered tool calls: {pending_tool_calls:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_large_system_prompt_triggers_compaction_with_compactable_history() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    // Window: 12,000 tokens = 48,000 bytes.
+    // 60% threshold is 7,200 tokens.
+    // A 20,000-byte system prompt is ~5,000 tokens of fixed overhead.
+    // 5 reads add ~5,000 tokens of history.
+    // History alone (~5,000 tokens / 12,000 = ~41%) is well below 60%.
+    // But history + fixed overhead (~10,000 tokens / 12,000 = ~83%) crosses 60%,
+    // triggering stubbing of the middle tool outputs without folding.
+    let model = ScriptedModel::new(
+        (0..5)
+            .map(|i| read_bulk_turn(&format!("c{i}")))
+            .chain([text_turn("done")])
+            .collect(),
+    );
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+    write_bulk(dir.path())?;
+
+    let mut req = request("read repeatedly", 12_000, None);
+    req.config.system_prompt = "x".repeat(20_000);
+
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), req)
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_protocol_valid_requests(&model.requests());
+    let last = model
+        .requests()
+        .last()
+        .expect("the model was called")
+        .messages
+        .clone();
+    assert!(
+        last.iter()
+            .any(|m| m.content == "[output elided to save context]"),
+        "with large system prompt, compaction stubs middle reads that would otherwise fit without overhead"
     );
     Ok(())
 }
