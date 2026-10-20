@@ -305,10 +305,11 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
         return Ok(());
     };
     // 85% of 12,000 tokens is 40,800 bytes. Each write adds about 4,068 bytes of
-    // arguments and observation, so the tenth write crosses the mark and the first
-    // fold's summary call takes the next scripted turn. The fold leaves the window
-    // at its threshold again after six more writes, so a second fold summarizes
-    // there, and the final answer comes last.
+    // arguments and observation, so the tenth write crosses the mark. A fold's
+    // middle is summarized in bounded chunks, so each fold makes two summary calls
+    // here, and each takes a scripted turn before the run resumes. The fold leaves
+    // the window at its threshold again after six more writes, so a second fold
+    // summarizes there, and the final answer comes last.
     let model = ScriptedModel::new(
         (0..10)
             .map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt"))
