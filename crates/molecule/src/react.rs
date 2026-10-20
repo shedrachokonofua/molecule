@@ -455,54 +455,60 @@ fn past_deadline(now: u64, start: u64, deadline_ms: u64) -> bool {
     now.saturating_sub(start) >= deadline_ms
 }
 
-/// Which compaction stages have already run this run. A stage runs once: a fold
-/// keeps the recent window verbatim, so the estimate can stay above its threshold
-/// and would otherwise re-fold every turn.
+/// The compaction passes this conversation has run and the running summary they
+/// built. A stored session carries these counts into the run that resumes it.
 #[derive(Default)]
 struct Compaction {
-    stubbed: bool,
-    folded: bool,
+    stub_passes: u32,
+    fold_passes: u32,
     summary: String,
 }
 
 impl Compaction {
-    /// The stages a stored session already ran, so a resumed run does not repeat
-    /// them and its outcome still reports them.
     fn from_session(summary: &str, stub_passes: u32, fold_passes: u32) -> Self {
         Self {
-            stubbed: stub_passes > 0,
-            folded: fold_passes > 0,
+            stub_passes,
+            fold_passes,
             summary: summary.to_string(),
         }
+    }
+
+    /// The first history index the running summary does not cover. The task is
+    /// index 0; once a fold has run, its summary note sits at index 1.
+    fn first_unsummarized(&self) -> usize {
+        1 + usize::from(self.fold_passes > 0)
     }
 }
 
 /// Compacts the history when its estimated size reaches a threshold: at the stub
 /// threshold the bulky middle outputs are stubbed, at the fold threshold the middle
-/// is summarized by a tool-free model call. Each stage runs at most once per run.
+/// is summarized by a tool-free model call. Each pass runs whenever its threshold is
+/// reached, so a window that refills after a fold is compacted again.
 fn compact_if_needed(
     history: &mut Vec<Message>,
     bounds: Bounds,
     model: &mut dyn ModelClient,
     compaction: &mut Compaction,
 ) -> Result<(), String> {
+    let window = bounds.context_window;
     let used = crate::compaction::estimate_tokens(history);
-    match crate::compaction::pressure(used, u64::from(bounds.context_window)) {
+    match crate::compaction::pressure(used, u64::from(window)) {
         crate::compaction::Pressure::None => Ok(()),
         crate::compaction::Pressure::Stub => {
-            if !compaction.stubbed {
-                *history = crate::compaction::stub_middle(history, bounds.context_window);
-                compaction.stubbed = true;
-            }
+            *history = crate::compaction::stub_middle(history, window);
+            compaction.stub_passes += 1;
             Ok(())
         }
         crate::compaction::Pressure::Fold => {
-            if !compaction.folded {
-                let summary = model.summarize(history)?;
-                *history = crate::compaction::fold_middle(history, &summary, bounds.context_window);
-                compaction.summary = summary;
-                compaction.folded = true;
+            // With no turns beyond the running summary there is nothing to fold, and
+            // a fold would add no summary note while still counting as a pass.
+            if crate::compaction::recent_start(history, window) <= compaction.first_unsummarized() {
+                return Ok(());
             }
+            let summary = model.summarize(history)?;
+            *history = crate::compaction::fold_middle(history, &summary, window);
+            compaction.summary = summary;
+            compaction.fold_passes += 1;
             Ok(())
         }
     }
@@ -554,8 +560,8 @@ fn finish_pending(
             history: history.clone(),
             summary: compaction.summary.clone(),
             plan,
-            stub_passes: u32::from(compaction.stubbed),
-            fold_passes: u32::from(compaction.folded),
+            stub_passes: compaction.stub_passes,
+            fold_passes: compaction.fold_passes,
             pending_call_ids: pending,
         },
         history,
@@ -2423,19 +2429,107 @@ mod loop_tests {
         );
 
         assert_eq!(out.status, Status::Completed);
-        assert_eq!(
-            model.summaries, 1,
-            "a fold runs once per threshold crossing, not once per turn"
+        assert!(
+            model.summaries >= 2,
+            "the context climbs back to the fold threshold after the first fold, so the middle folds again"
+        );
+        assert!(
+            model.summaries < 12,
+            "a fold runs at a threshold crossing, not on every turn"
         );
         assert_eq!(
             out.session.summary, "read the files",
             "the outcome carries the summary so the next run can resume from it"
         );
-        assert_eq!(out.session.fold_passes, 1);
+        assert_eq!(out.session.fold_passes, model.summaries);
         assert!(out.history.iter().any(|m| matches!(
             m,
             Message::Nudge(n) if n.starts_with("Summary of earlier work:")
         )));
+    }
+
+    #[test]
+    fn test_outputs_that_enter_the_middle_after_a_stub_pass_are_stubbed() {
+        let read = |id: &str| Turn {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                args_json: format!("{{\"n\":\"{id}\"}}"),
+            }],
+        };
+        let mut turns: VecDeque<Turn> = (0..30).map(|i| read(&format!("c{i}"))).collect();
+        turns.push_back(final_turn("done"));
+        let mut model = BulkyModel {
+            turns,
+            summaries: 0,
+        };
+        let mut tools = BulkyTools;
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 40,
+                deadline_ms: u64::MAX,
+                context_window: 100_000,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert!(
+            out.session.stub_passes >= 2,
+            "each new crossing of the stub threshold runs a stub pass, not only the first: {} ran",
+            out.session.stub_passes
+        );
+        assert_eq!(model.summaries, 0, "twelve outputs stay in the stub band");
+        let observations: Vec<&str> = out
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Observation { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        let stubbed = observations
+            .iter()
+            .filter(|o| **o == crate::compaction::STUB_TEXT)
+            .count();
+        let verbatim = observations.len() - stubbed;
+        assert!(stubbed > 0, "the middle outputs are stubbed");
+        assert!(
+            (2..30).contains(&verbatim),
+            "only the recent window stays verbatim, not every output: {verbatim} verbatim of 30"
+        );
+        assert_eq!(
+            observations
+                .iter()
+                .rev()
+                .take(verbatim)
+                .filter(|o| o.starts_with('y'))
+                .count(),
+            verbatim,
+            "the verbatim outputs are the newest ones, which is where the recent window sits"
+        );
     }
 
     #[test]

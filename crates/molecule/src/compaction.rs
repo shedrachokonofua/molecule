@@ -19,7 +19,7 @@ pub const STUB_TEXT: &str = "[output elided to save context]";
 /// turns. The window starts on an assistant call, never on an observation, so a
 /// result is never separated from its call. The task (index 0) is never part of
 /// the middle.
-fn recent_start(history: &[Message], window: u32) -> usize {
+pub fn recent_start(history: &[Message], window: u32) -> usize {
     let budget = (f64::from(window) * RECENT_FRACTION * BYTES_PER_TOKEN) as usize;
     let floor = history.len().saturating_sub(MIN_RECENT_TURNS * 2).max(1);
     let mut start = history.len();
