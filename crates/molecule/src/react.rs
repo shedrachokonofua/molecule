@@ -511,7 +511,16 @@ fn compact_if_needed(
             if crate::compaction::recent_start(history, window) <= compaction.first_unsummarized() {
                 return Ok(());
             }
-            let summary = model.summarize(history)?;
+            let middle_start = compaction.first_unsummarized();
+            let middle_end = crate::compaction::recent_start(history, window);
+            let budget = crate::compaction::summary_budget(window);
+            let mut summary = compaction.summary.clone();
+            for chunk in crate::compaction::summary_chunks(&history[middle_start..middle_end], budget) {
+                let mut request = Vec::with_capacity(chunk.len() + 1);
+                request.push(Message::Nudge(format!("Summary so far: {summary}")));
+                request.extend(chunk.iter().cloned());
+                summary = model.summarize(&request)?;
+            }
             *history = crate::compaction::fold_middle(history, &summary, window);
             compaction.summary = summary;
             compaction.fold_passes += 1;
@@ -2637,6 +2646,112 @@ mod loop_tests {
         }
     }
 
+    /// Summarizes only requests that fit `limit_tokens`, and fails the rest the way
+    /// a model does when a request exceeds its context window.
+    struct RejectingSummaryModel {
+        turns: VecDeque<Turn>,
+        limit_tokens: u64,
+        summary_requests: Vec<u64>,
+    }
+
+    impl ModelClient for RejectingSummaryModel {
+        fn respond(
+            &mut self,
+            _history: &[Message],
+            _plan: Option<&str>,
+            _pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            self.turns
+                .pop_front()
+                .ok_or_else(|| "script exhausted".to_string())
+        }
+
+        fn summarize(&mut self, history: &[Message]) -> Result<String, String> {
+            let tokens = crate::compaction::estimate_tokens(history);
+            self.summary_requests.push(tokens);
+            if tokens > self.limit_tokens {
+                return Err(format!("summary request of {tokens} tokens exceeds the window"));
+            }
+            Ok("read three large files".to_string())
+        }
+    }
+
+    #[test]
+    fn test_a_fold_of_an_oversized_middle_never_sends_more_than_the_window() {
+        let three_reads = Turn {
+            text: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "a".to_string(),
+                    name: "read_file".to_string(),
+                    args_json: "{}".to_string(),
+                },
+                ToolCall {
+                    id: "b".to_string(),
+                    name: "read_file".to_string(),
+                    args_json: "{}".to_string(),
+                },
+                ToolCall {
+                    id: "c".to_string(),
+                    name: "read_file".to_string(),
+                    args_json: "{}".to_string(),
+                },
+            ],
+        };
+        let mut turns = VecDeque::from([three_reads]);
+        turns.extend((0..3).map(|_| turn_call("read_file", "{}")));
+        turns.push_back(final_turn("done"));
+        let window = 12_000u32;
+        let mut model = RejectingSummaryModel {
+            turns,
+            limit_tokens: u64::from(window),
+            summary_requests: Vec::new(),
+        };
+        let mut tools = SizedTools { bytes: 24_000 };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 40,
+                deadline_ms: u64::MAX,
+                context_window: window,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_ne!(
+            out.status,
+            Status::Failed,
+            "a fold whose summary request would exceed the window must be bounded, not fail the run: {}",
+            out.answer
+        );
+        assert!(
+            model.summary_requests.iter().all(|&t| t <= u64::from(window)),
+            "every summary request must fit the window, got {:?}",
+            model.summary_requests
+        );
+    }
+
     #[test]
     fn test_fixed_request_overhead_counts_toward_the_fold_threshold() {
         let read = |id: &str| Turn {
@@ -2742,18 +2857,17 @@ mod loop_tests {
 
         assert_eq!(out.status, Status::Completed);
         assert!(
-            model.summaries >= 2,
+            out.session.fold_passes >= 2,
             "the context climbs back to the fold threshold after the first fold, so the middle folds again"
         );
         assert!(
-            model.summaries < 12,
+            out.session.fold_passes < 12,
             "a fold runs at a threshold crossing, not on every turn"
         );
         assert_eq!(
             out.session.summary, "read the files",
             "the outcome carries the summary so the next run can resume from it"
         );
-        assert_eq!(out.session.fold_passes, model.summaries);
         assert!(out.history.iter().any(|m| matches!(
             m,
             Message::Nudge(n) if n.starts_with("Summary of earlier work:")
@@ -2873,6 +2987,17 @@ mod loop_tests {
         assert_eq!(
             model.summaries, 0,
             "a history whose recent window already holds every turn has no middle to summarize"
+        );
+        assert_eq!(
+            compaction.fold_passes, 0,
+            "a fold with nothing to fold must not count as a pass"
+        );
+        assert!(
+            !history.iter().any(|m| matches!(
+                m,
+                Message::Nudge(n) if n.starts_with("Summary of earlier work:")
+            )),
+            "a fold with nothing to fold must not add a summary note"
         );
     }
 

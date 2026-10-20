@@ -94,6 +94,34 @@ pub fn fold_middle(history: &[Message], summary: &str, window: u32) -> Vec<Messa
     folded
 }
 
+/// The token budget of one summary request: the verbatim recent window's share of
+/// the window. A chunk within it, plus the carried summary, stays inside the window.
+pub fn summary_budget(window: u32) -> u64 {
+    (f64::from(window) * RECENT_FRACTION) as u64
+}
+
+/// Splits `messages` into consecutive runs, each within `budget_tokens`, so a
+/// fold can summarize a middle larger than the window one chunk at a time. A
+/// message larger than the budget is never split; it forms a chunk of its own.
+pub fn summary_chunks(messages: &[Message], budget_tokens: u64) -> Vec<&[Message]> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut used = 0u64;
+    for (i, message) in messages.iter().enumerate() {
+        let tokens = estimate_bytes_as_tokens(message_bytes(message));
+        if i > start && used + tokens > budget_tokens {
+            chunks.push(&messages[start..i]);
+            start = i;
+            used = 0;
+        }
+        used += tokens;
+    }
+    if start < messages.len() {
+        chunks.push(&messages[start..]);
+    }
+    chunks
+}
+
 /// Share of the context window that triggers stubbing of bulky tool outputs.
 pub const STUB_AT: f64 = 0.60;
 /// Share of the context window that triggers folding the middle into a summary.
@@ -182,6 +210,39 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn test_summary_chunks_each_fit_the_budget_and_cover_the_middle_in_order() {
+        let middle: Vec<Message> = (0..6)
+            .map(|i| observation(&format!("c{i}"), &"x".repeat(4_000)))
+            .collect();
+        let chunks = summary_chunks(&middle, 2_500);
+
+        assert!(
+            chunks.len() > 1,
+            "six 1,000-token messages cannot fit one 2,500-token chunk"
+        );
+        for chunk in &chunks {
+            assert!(
+                estimate_tokens(chunk) <= 2_500,
+                "every chunk must fit the budget, got {} tokens",
+                estimate_tokens(chunk)
+            );
+        }
+        let rejoined: Vec<Message> = chunks.iter().flat_map(|c| c.iter().cloned()).collect();
+        assert_eq!(rejoined, middle, "chunks must cover the middle in order");
+    }
+
+    #[test]
+    fn test_a_message_larger_than_the_budget_gets_its_own_chunk() {
+        let huge = observation("big", &"x".repeat(40_000));
+        let small = observation("small", "tiny");
+        let middle = vec![small.clone(), huge.clone(), small.clone()];
+        let chunks = summary_chunks(&middle, 1_000);
+
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[1], std::slice::from_ref(&huge));
     }
 
     /// A task, then `middle_turns` tool turns each with a `bulk`-byte output, then
