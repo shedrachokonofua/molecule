@@ -20,12 +20,14 @@ mod component {
     };
     use self::molecule::model::chat;
     use self::molecule::model::types as model_types;
+    use self::molecule::agent::control as wit_control;
     use self::molecule::policy::check as policy_check;
     use self::molecule::tools::call as tool_call;
+    use ::molecule::control::{Control, ControlSource};
     use ::molecule::deltas::{Delta, DeltaKind};
     use ::molecule::react::{
-        self, Bounds, EventSink, ModelClient, PolicyGate, RunConfig, StreamPiece, ToolCall,
-        ToolHost, Turn, Verdict,
+        self, Bounds, EventSink, ModelClient, PolicyGate, RunConfig, RunIo, StreamPiece,
+        ToolCall, ToolHost, Turn, Verdict,
     };
     use serde_json::Value;
 
@@ -68,13 +70,17 @@ mod component {
             let mut sink = WitSink;
             let mut clock = MonotonicClock::default();
 
-            let outcome = react::run(
+            let mut control = WitControl;
+            let outcome = react::run_with_control(
                 &req.input,
                 &config,
-                &mut model,
-                &mut tools,
-                &mut policy,
-                &mut sink,
+                RunIo {
+                    model: &mut model,
+                    tools: &mut tools,
+                    policy: &mut policy,
+                    sink: &mut sink,
+                    control: &mut control,
+                },
                 &mut || clock.now_ms(),
             );
 
@@ -83,6 +89,7 @@ mod component {
                     react::Status::Completed => WitStatus::Completed,
                     react::Status::Failed => WitStatus::Failed,
                     react::Status::Stuck => WitStatus::Stuck,
+                    react::Status::Canceled => WitStatus::Canceled,
                     react::Status::MaxTurns | react::Status::Deadline => WitStatus::Stuck,
                 },
                 answer: outcome.answer,
@@ -379,8 +386,26 @@ mod component {
             match policy_check::check(&wit_call) {
                 policy_check::Verdict::Allow => Verdict::Allow,
                 policy_check::Verdict::Deny(reason) => Verdict::Deny(reason),
-                policy_check::Verdict::Ask(reason) => Verdict::Deny(reason),
+                policy_check::Verdict::Ask(id) => Verdict::Ask(id),
             }
+        }
+    }
+
+    struct WitControl;
+
+    impl ControlSource for WitControl {
+        fn poll(&mut self) -> Vec<Control> {
+            wit_control::poll()
+                .into_iter()
+                .map(|msg| match msg {
+                    wit_control::ControlMsg::Steer(text) => Control::Steer(text),
+                    wit_control::ControlMsg::Approval(a) => Control::Approval {
+                        id: a.id,
+                        approved: a.approved,
+                    },
+                    wit_control::ControlMsg::Cancel(reason) => Control::Cancel(reason),
+                })
+                .collect()
         }
     }
 

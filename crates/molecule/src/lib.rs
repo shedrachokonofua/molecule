@@ -1,5 +1,6 @@
 pub mod bash;
 pub mod compaction;
+pub mod control;
 pub mod deltas;
 pub mod grep;
 pub mod react;

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Instant;
 
+use crate::control::{Control, ControlSource, NoControl};
 use crate::deltas::{Delta, DeltaCoalescer, DeltaKind};
 use crate::tools::{self, MAX_PARALLEL_READ_ONLY};
 
@@ -40,6 +41,7 @@ pub enum Status {
     Stuck,
     MaxTurns,
     Deadline,
+    Canceled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +131,7 @@ pub trait PolicyGate {
 pub enum Verdict {
     Allow,
     Deny(String),
+    Ask(String),
 }
 
 /// Receives events and deltas as the run progresses.
@@ -229,8 +232,18 @@ pub struct Outcome {
     pub history: Vec<Message>,
 }
 
-/// Runs the loop to completion. Time is read through `now_ms` so the deadline is
-/// deterministic under test.
+/// The collaborators one run talks to. Bundled so the entry points stay small;
+/// the loop borrows each for the whole run.
+pub struct RunIo<'a> {
+    pub model: &'a mut dyn ModelClient,
+    pub tools: &'a mut dyn ToolHost,
+    pub policy: &'a mut dyn PolicyGate,
+    pub sink: &'a mut dyn EventSink,
+    pub control: &'a mut dyn ControlSource,
+}
+
+/// Runs the loop to completion with no control source. Time is read through
+/// `now_ms` so the deadline is deterministic under test.
 pub fn run(
     input: &str,
     config: &RunConfig<'_>,
@@ -240,6 +253,37 @@ pub fn run(
     sink: &mut dyn EventSink,
     now_ms: &mut dyn FnMut() -> u64,
 ) -> Outcome {
+    let mut control = NoControl;
+    run_with_control(
+        input,
+        config,
+        RunIo {
+            model,
+            tools,
+            policy,
+            sink,
+            control: &mut control,
+        },
+        now_ms,
+    )
+}
+
+/// Runs the loop, applying control messages from `io.control` before each model
+/// call and after each tool result. An `ask` waits on the same source for its
+/// approval, up to the deadline.
+pub fn run_with_control(
+    input: &str,
+    config: &RunConfig<'_>,
+    io: RunIo<'_>,
+    now_ms: &mut dyn FnMut() -> u64,
+) -> Outcome {
+    let RunIo {
+        model,
+        tools,
+        policy,
+        sink,
+        control,
+    } = io;
     let start = now_ms();
     let mut history = vec![Message::User(input.to_string())];
     let mut stuck = StuckTracker::new();
@@ -249,6 +293,9 @@ pub fn run(
     for _turn in 0..config.bounds.max_turns {
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
             return finish(Status::Deadline, String::new(), history);
+        }
+        if let Some(status) = drain_control(control, &mut history) {
+            return finish(status, String::new(), history);
         }
 
         let mut coalescer = DeltaCoalescer::default();
@@ -300,10 +347,13 @@ pub fn run(
         let observations = run_calls(
             &turn.tool_calls,
             config.plan_enabled,
-            tools,
-            policy,
-            sink,
-            &mut plan,
+            &mut Gate {
+                tools,
+                policy,
+                sink,
+                plan: &mut plan,
+                control,
+            },
             &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
         );
         let mut stop = false;
@@ -343,6 +393,20 @@ fn past_deadline(now: u64, start: u64, deadline_ms: u64) -> bool {
     now.saturating_sub(start) >= deadline_ms
 }
 
+/// Applies the control messages waiting now. A steer becomes a user message; a
+/// cancel ends the run. An approval that arrives with no `ask` waiting is dropped,
+/// since nothing is left to resolve.
+fn drain_control(control: &mut dyn ControlSource, history: &mut Vec<Message>) -> Option<Status> {
+    for msg in control.poll() {
+        match msg {
+            Control::Steer(text) => history.push(Message::User(text)),
+            Control::Cancel(_) => return Some(Status::Canceled),
+            Control::Approval { .. } => {}
+        }
+    }
+    None
+}
+
 fn finish(status: Status, answer: String, history: Vec<Message>) -> Outcome {
     Outcome {
         status,
@@ -380,20 +444,17 @@ pub fn plan_batches(calls: &[ToolCall], is_read_only: impl Fn(&str) -> bool) -> 
 fn run_calls(
     calls: &[ToolCall],
     plan_enabled: bool,
-    tools: &mut dyn ToolHost,
-    policy: &mut dyn PolicyGate,
-    sink: &mut dyn EventSink,
-    plan: &mut Option<String>,
+    gate: &mut Gate<'_>,
     can_run: &mut dyn FnMut() -> bool,
 ) -> Vec<Option<(String, bool)>> {
-    let available = available_tools(tools.specs(), plan_enabled);
+    let available = available_tools(gate.tools.specs(), plan_enabled);
     let mut results: Vec<Option<(String, bool)>> = vec![None; calls.len()];
-    for batch in plan_batches(calls, |name| tools.is_read_only(name)) {
+    for batch in plan_batches(calls, |name| gate.tools.is_read_only(name)) {
         for idx in batch {
             if !can_run() {
                 return results;
             }
-            results[idx] = Some(run_one(&calls[idx], &available, tools, policy, sink, plan));
+            results[idx] = Some(run_one(&calls[idx], &available, gate, can_run));
         }
     }
     results
@@ -408,35 +469,69 @@ fn available_tools(mut specs: Vec<String>, plan_enabled: bool) -> Vec<String> {
     specs
 }
 
+/// The borrows one tool call needs, bundled so `run_one` takes the call, the
+/// available names, the gate and the deadline check.
+struct Gate<'a> {
+    tools: &'a mut dyn ToolHost,
+    policy: &'a mut dyn PolicyGate,
+    sink: &'a mut dyn EventSink,
+    plan: &'a mut Option<String>,
+    control: &'a mut dyn ControlSource,
+}
+
 fn run_one(
     call: &ToolCall,
     available: &[String],
-    tools: &mut dyn ToolHost,
-    policy: &mut dyn PolicyGate,
-    sink: &mut dyn EventSink,
-    plan: &mut Option<String>,
+    gate: &mut Gate<'_>,
+    can_run: &mut dyn FnMut() -> bool,
 ) -> (String, bool) {
     if !available.iter().any(|name| name == &call.name) {
         return (tools::unknown_tool_observation(&call.name, available), true);
     }
-    match policy.check(call) {
+    match gate.policy.check(call) {
         Verdict::Deny(reason) => return (tools::cap_result(&reason), true),
+        Verdict::Ask(id) => match await_approval(&id, gate.control, can_run) {
+            Some(true) => {}
+            Some(false) => return ("approval denied".to_string(), true),
+            None => return ("approval timed out".to_string(), true),
+        },
         Verdict::Allow => {}
     }
     if call.name == tools::UPDATE_PLAN {
         let text = plan_text(&call.args_json);
-        sink.plan(&text);
-        *plan = Some(text.clone());
+        gate.sink.plan(&text);
+        *gate.plan = Some(text.clone());
         return (tools::cap_result(&text), false);
     }
-    match tools.invoke(call) {
+    match gate.tools.invoke(call) {
         Ok(out) => {
-            emit_tool_output(sink, call, &out);
+            emit_tool_output(gate.sink, call, &out);
             (tools::cap_result(&out), false)
         }
         Err(e) => {
-            emit_tool_output(sink, call, &e);
+            emit_tool_output(gate.sink, call, &e);
             (tools::cap_result(&e), true)
+        }
+    }
+}
+
+/// Polls for the decision on `id` until one arrives or `can_run` refuses. Returns
+/// `None` when the deadline passes first, so the call never runs undecided.
+fn await_approval(
+    id: &str,
+    control: &mut dyn ControlSource,
+    can_run: &mut dyn FnMut() -> bool,
+) -> Option<bool> {
+    loop {
+        for msg in control.poll() {
+            if let Control::Approval { id: got, approved } = msg
+                && got == id
+            {
+                return Some(approved);
+            }
+        }
+        if !can_run() {
+            return None;
         }
     }
 }
@@ -1456,5 +1551,296 @@ mod loop_tests {
                 .iter()
                 .any(|m| matches!(m, Message::Nudge(n) if n == SCHEMA_RETRY))
         );
+    }
+
+    struct Scripted {
+        batches: VecDeque<Vec<Control>>,
+    }
+
+    impl ControlSource for Scripted {
+        fn poll(&mut self) -> Vec<Control> {
+            self.batches.pop_front().unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn test_steer_is_a_user_message_before_the_next_model_call() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([vec![], vec![Control::Steer("use cargo".to_string())]]),
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        let second_call = &model.seen[1];
+        assert_eq!(
+            second_call.last(),
+            Some(&Message::User("use cargo".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_cancel_stops_at_the_next_step_as_canceled() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("never")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([vec![], vec![Control::Cancel("enough".to_string())]]),
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Canceled);
+        assert_eq!(model.seen.len(), 1, "no model call after cancel");
+    }
+
+    #[test]
+    fn test_ask_waits_for_approval_then_runs_the_tool() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([
+                vec![],
+                vec![Control::Approval {
+                    id: "id-run_tests".to_string(),
+                    approved: true,
+                }],
+            ]),
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, is_error: false, .. } if output == "ran run_tests"
+        )));
+    }
+
+    #[test]
+    fn test_ask_denied_by_approval_returns_the_refusal_to_the_model() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([
+                vec![],
+                vec![Control::Approval {
+                    id: "id-run_tests".to_string(),
+                    approved: false,
+                }],
+            ]),
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { is_error: true, output, .. } if output == "approval denied"
+        )));
+    }
+
+    fn run_steered(
+        model: &mut ScriptedModel,
+        tools: &mut Tools,
+        policy: &mut dyn PolicyGate,
+        sink: &mut Recorder,
+        control: &mut Scripted,
+        config: &RunConfig<'_>,
+    ) -> Outcome {
+        let mut clock = 0u64;
+        run_with_control(
+            "task",
+            config,
+            RunIo {
+                model,
+                tools,
+                policy,
+                sink,
+                control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        )
+    }
+
+    /// A control source whose every poll advances a shared clock, so the deadline
+    /// expires while an approval is still being waited for.
+    struct TickingControl {
+        now: std::rc::Rc<std::cell::Cell<u64>>,
+        polls: u32,
+    }
+
+    impl ControlSource for TickingControl {
+        fn poll(&mut self) -> Vec<Control> {
+            self.polls += 1;
+            assert!(
+                self.polls < 1_000,
+                "approval wait ignored the deadline after {} polls",
+                self.polls
+            );
+            self.now.set(self.now.get() + 10);
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn test_ask_with_no_decision_before_deadline_never_runs_the_tool() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let now = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let mut control = TickingControl {
+            now: now.clone(),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 5,
+                deadline_ms: 100,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let clock = now.clone();
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || clock.get(),
+        );
+
+        assert_eq!(out.status, Status::Deadline);
+        assert!(!out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, .. } if output == "ran run_tests"
+        )));
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, is_error: true, .. } if output == "approval timed out"
+        )));
+    }
+
+    struct AskPolicy {
+        asks: u32,
+        id: String,
+    }
+
+    impl PolicyGate for AskPolicy {
+        fn check(&mut self, _call: &ToolCall) -> Verdict {
+            self.asks += 1;
+            Verdict::Ask(self.id.clone())
+        }
     }
 }
