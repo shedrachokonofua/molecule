@@ -360,6 +360,9 @@ pub fn run_resumed(
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
             return finish(Status::Deadline, String::new(), history, plan, &compaction);
         }
+        if let Some(status) = drain_control(control, &mut history, &mut inbox) {
+            return finish(status, String::new(), history, plan, &compaction);
+        }
         let turn = match turn {
             Ok(turn) => turn,
             Err(e) => {
@@ -1802,7 +1805,7 @@ mod loop_tests {
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([vec![], vec![Control::Steer("use cargo".to_string())]]),
+            batches: VecDeque::from([vec![], vec![], vec![Control::Steer("use cargo".to_string())]]),
             polls: 0,
         };
         let config = RunConfig {
@@ -2039,7 +2042,7 @@ mod loop_tests {
         };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([vec![], vec![Control::Cancel("stop now".to_string())]]),
+            batches: VecDeque::from([vec![], vec![], vec![Control::Cancel("stop now".to_string())]]),
             polls: 0,
         };
         let config = RunConfig {
@@ -2155,7 +2158,7 @@ mod loop_tests {
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([vec![], vec![Control::Cancel("stop now".to_string())]]),
+            batches: VecDeque::from([vec![], vec![], vec![Control::Cancel("stop now".to_string())]]),
             polls: 0,
         };
         let config = RunConfig {
@@ -2423,6 +2426,85 @@ mod loop_tests {
                 Message::Observation { output, .. } if output == "ran run_tests"
             )),
             "an approval decided after the deadline must not run the tool"
+        );
+    }
+
+    /// Hands out a cancel only once the model has answered, so a cancel that
+    /// arrives during a model call is what the loop must act on.
+    struct CancelAfterModel {
+        model_done: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl ControlSource for CancelAfterModel {
+        fn poll(&mut self) -> Vec<Control> {
+            if self.model_done.get() {
+                vec![Control::Cancel("stop now".to_string())]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    /// Answers with `turn` and marks that the call has returned.
+    struct FlaggingModel {
+        turn: Option<Turn>,
+        model_done: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl ModelClient for FlaggingModel {
+        fn respond(
+            &mut self,
+            _history: &[Message],
+            _plan: Option<&str>,
+            _pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            self.model_done.set(true);
+            self.turn
+                .take()
+                .ok_or_else(|| "script exhausted".to_string())
+        }
+    }
+
+    #[test]
+    fn test_cancel_queued_during_a_model_call_stops_before_its_tools_run() {
+        let model_done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mut model = FlaggingModel {
+            turn: Some(turn_call("run_tests", "{}")),
+            model_done: model_done.clone(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = CancelAfterModel { model_done };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || 0,
+        );
+
+        assert_eq!(out.status, Status::Canceled);
+        assert!(
+            !out.history.iter().any(|m| matches!(
+                m,
+                Message::Observation { output, .. } if output == "ran run_tests"
+            )),
+            "a cancel that arrived during the model call must stop the turn before its tools run"
         );
     }
 
