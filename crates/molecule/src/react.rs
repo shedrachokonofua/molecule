@@ -560,7 +560,14 @@ fn finish(
     plan: Option<String>,
     compaction: &Compaction,
 ) -> Outcome {
-    let mut outcome = finish_pending(status, history, plan, compaction, Vec::new());
+    let completed = status == Status::Completed;
+    let mut outcome = finish_pending(status, history.clone(), plan, compaction, Vec::new());
+    if completed {
+        outcome.session.history.push(Message::Assistant {
+            text: answer.clone(),
+            tool_calls: Vec::new(),
+        });
+    }
     outcome.answer = answer;
     outcome
 }
@@ -3187,6 +3194,75 @@ mod loop_tests {
             m,
             Message::Observation { output, .. } if output == "ran run_tests"
         )));
+    }
+
+    #[test]
+    fn test_a_completed_answer_reaches_the_model_of_a_resumed_run() {
+        let mut first = ScriptedModel {
+            turns: VecDeque::from([final_turn("first done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let first_out = run_with_control(
+            "first task",
+            &config,
+            RunIo {
+                model: &mut first,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || 0,
+        );
+        assert_eq!(first_out.status, Status::Completed);
+
+        let stored = SessionState::decode(&first_out.session.encode()).expect("session round-trips");
+        let mut second = ScriptedModel {
+            turns: VecDeque::from([final_turn("second done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut sink = Recorder::default();
+        let out = run_resumed(
+            "second task",
+            stored,
+            &config,
+            RunIo {
+                model: &mut second,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || 0,
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        let resumed_sees_the_answer = second.seen[0].iter().any(|m| matches!(
+            m,
+            Message::Assistant { text, .. } if text == "first done"
+        ));
+        assert!(
+            resumed_sees_the_answer,
+            "the answer a completed run gave must be in the session the resumed model reads"
+        );
     }
 
     #[test]
