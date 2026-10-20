@@ -13,6 +13,7 @@ mod component {
         generate_all,
     });
 
+    use self::molecule::agent::control as wit_control;
     use self::molecule::agent::events;
     use self::molecule::agent::types::{
         ActionSpace, Delta as WitDelta, DeltaKind as WitDeltaKind, Event, Outcome, Request,
@@ -20,14 +21,13 @@ mod component {
     };
     use self::molecule::model::chat;
     use self::molecule::model::types as model_types;
-    use self::molecule::agent::control as wit_control;
     use self::molecule::policy::check as policy_check;
     use self::molecule::tools::call as tool_call;
     use ::molecule::control::{Control, ControlSource};
     use ::molecule::deltas::{Delta, DeltaKind};
     use ::molecule::react::{
-        self, Bounds, EventSink, ModelClient, PolicyGate, RunConfig, RunIo, StreamPiece,
-        ToolCall, ToolHost, Turn, Verdict,
+        self, Bounds, EventSink, ModelClient, PolicyGate, RunConfig, RunIo, StreamPiece, ToolCall,
+        ToolHost, Turn, Verdict,
     };
     use ::molecule::session::SessionState;
     use serde_json::Value;
@@ -54,7 +54,7 @@ mod component {
             };
 
             let mut model = WitModel {
-                system: req.config.system_prompt.clone(),
+                system: system_prompt_with_skills(&req.config.system_prompt),
                 tools: tool_specs(req.config.action_space, req.config.plan),
             };
             let mut tools = WitTools {
@@ -205,6 +205,19 @@ mod component {
     }
 
     const SUMMARY_PROMPT: &str = "Summarize the work so far in a few short paragraphs: what was asked, what was learned, what was changed, and what remains. Plain text only; do not call tools.";
+
+    /// The configured prompt followed by the skill catalog under `/skills`, if the
+    /// embedder mounted any. Only names and descriptions go in; the model reads a
+    /// skill's files with its tools when a task calls for it.
+    fn system_prompt_with_skills(system: &str) -> String {
+        let skills = ::molecule::skills::scan(std::path::Path::new("/skills"));
+        let catalog = ::molecule::skills::catalog_block(&skills);
+        if catalog.is_empty() {
+            system.to_string()
+        } else {
+            format!("{system}\n\n{catalog}")
+        }
+    }
 
     fn system_content(system: &str, plan: Option<&str>) -> String {
         match plan {

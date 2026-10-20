@@ -213,48 +213,122 @@ async fn test_an_unknown_session_version_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A `read_file` turn that reads the bulky file, so each turn adds about 4,000 bytes
+/// of observation to the history.
+fn read_bulk_turn(id: &str) -> ScriptedTurn {
+    call_turn(id, "read_file", r#"{"path":"/work/bulk.txt"}"#)
+}
+
+/// Writes the 4,000-byte file the compaction tests read.
+fn write_bulk(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::write(dir.join("bulk.txt"), "x".repeat(4_000))
+}
+
 #[tokio::test]
 async fn test_compaction_stubs_the_middle_at_sixty_percent() -> anyhow::Result<()> {
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
-    let model = ScriptedModel::new(vec![
-        call_turn("c0", "ls", r#"{"path":"/work"}"#),
-        call_turn("c1", "ls", r#"{"path":"/work"}"#),
-        text_turn("done"),
-    ]);
+    // A 12,000-token window is 48,000 bytes: 60% is crossed by the sixth read, and
+    // 85% is not reached within these turns, so only the stub stage runs.
+    let model = ScriptedModel::new(
+        (0..8)
+            .map(|i| read_bulk_turn(&format!("c{i}")))
+            .chain([text_turn("done")])
+            .collect(),
+    );
     let host = host_with(model.clone())?;
     let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("a.txt"), "x".repeat(4_000))?;
+    write_bulk(dir.path())?;
 
     let outcome = host
         .run_agent(
             &bytes,
             workspace_in(dir.path()),
-            request("list twice", 4_000, None),
+            request("read repeatedly", 12_000, None),
         )
         .join()
         .await?;
 
     assert_eq!(outcome.status, Status::Completed);
-    let stubbed = model.requests().iter().any(|r| {
-        r.messages
-            .iter()
-            .any(|m| m.content.contains("[output elided to save context]"))
-    });
-    assert!(stubbed, "the run crossed sixty percent, so the model sees a stub");
+    let last = model
+        .requests()
+        .last()
+        .expect("the model was called")
+        .messages
+        .clone();
+    assert!(
+        last.iter()
+            .any(|m| m.content == "[output elided to save context]"),
+        "past sixty percent, the middle reads reach the model as stubs"
+    );
+    assert!(
+        last.iter().any(|m| m.content.starts_with("xxxx")),
+        "the recent reads stay verbatim"
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn test_steering_mid_run_appends_a_user_message_before_the_next_call() -> anyhow::Result<()>
-{
+async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent()
+-> anyhow::Result<()> {
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
-    let model = ScriptedModel::new(vec![call_turn("c0", "ls", r#"{"path":"/work"}"#), text_turn("ok")]);
+    // 85% of 12,000 tokens is 40,800 bytes, which the reads cross on the sixteenth
+    // turn. The fold's summary call is tool-free and takes the next scripted turn,
+    // so that turn is text; the run then ends on a clean answer.
+    let model = ScriptedModel::new(
+        (0..16)
+            .map(|i| read_bulk_turn(&format!("c{i}")))
+            .chain([
+                text_turn("earlier: read bulk.txt repeatedly"),
+                text_turn("done"),
+            ])
+            .collect(),
+    );
     let host = host_with(model.clone())?;
     let dir = tempfile::tempdir()?;
+    write_bulk(dir.path())?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("read repeatedly", 12_000, None),
+        )
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(outcome.answer, "done");
+    let after_fold = model
+        .requests()
+        .last()
+        .expect("the model was called")
+        .messages
+        .clone();
+    assert!(
+        after_fold.iter().any(|m| m
+            .content
+            .contains("Summary of earlier work: earlier: read bulk.txt repeatedly")),
+        "past eighty-five percent, the middle is replaced by the summary"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_steering_mid_run_appends_a_user_message_before_the_next_call() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("c0", "read_file", r#"{"path":"/work/a.txt"}"#),
+        text_turn("ok"),
+    ]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("a.txt"), "hello")?;
 
     let handle = host.run_agent(
         &bytes,
@@ -266,9 +340,11 @@ async fn test_steering_mid_run_appends_a_user_message_before_the_next_call() -> 
 
     assert_eq!(outcome.status, Status::Completed);
     let requests = model.requests();
-    let steered = requests
-        .iter()
-        .any(|r| r.messages.iter().any(|m| m.content.contains("prefer the README")));
+    let steered = requests.iter().any(|r| {
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("prefer the README"))
+    });
     assert!(steered, "the steer reaches the model before the next call");
     Ok(())
 }
@@ -279,11 +355,12 @@ async fn test_cancel_stops_the_run_with_the_canceled_status() -> anyhow::Result<
         return Ok(());
     };
     let model = ScriptedModel::new(vec![
-        call_turn("c0", "ls", r#"{"path":"/work"}"#),
+        call_turn("c0", "read_file", r#"{"path":"/work/a.txt"}"#),
         text_turn("should not finish"),
     ]);
     let host = host_with(model.clone())?;
     let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("a.txt"), "hello")?;
 
     let handle = host.run_agent(
         &bytes,
@@ -302,18 +379,30 @@ async fn test_an_approved_ask_runs_the_tool() -> anyhow::Result<()> {
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
-    let model = ScriptedModel::new(vec![call_turn("c0", "ls", r#"{"path":"/work"}"#), text_turn("ok")]);
+    let model = ScriptedModel::new(vec![
+        call_turn("c0", "read_file", r#"{"path":"/work/a.txt"}"#),
+        text_turn("ok"),
+    ]);
     let host = host_with(model.clone())?;
     let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("a.txt"), "hello")?;
     let handle = host_asking(model.clone(), "c0")?.run_agent(
         &bytes,
         workspace_in(dir.path()),
-        request("list", 100_000, None),
+        request("read", 100_000, None),
     );
     handle.approve("c0", true);
     let outcome = handle.join().await?;
 
     assert_eq!(outcome.status, Status::Completed);
+    let ran = model
+        .requests()
+        .iter()
+        .any(|r| r.messages.iter().any(|m| m.content.contains("hello")));
+    assert!(
+        ran,
+        "the approved read ran and its content reached the model"
+    );
     Ok(())
 }
 
@@ -322,18 +411,26 @@ async fn test_a_denied_ask_returns_the_refusal_to_the_model() -> anyhow::Result<
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
-    let model = ScriptedModel::new(vec![call_turn("c0", "ls", r#"{"path":"/work"}"#), text_turn("ok")]);
+    let model = ScriptedModel::new(vec![
+        call_turn("c0", "read_file", r#"{"path":"/work/a.txt"}"#),
+        text_turn("ok"),
+    ]);
     let host = host_with(model.clone())?;
     let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("a.txt"), "hello")?;
     let handle = host_asking(model.clone(), "c0")?.run_agent(
         &bytes,
         workspace_in(dir.path()),
-        request("list", 100_000, None),
+        request("read", 100_000, None),
     );
     handle.approve("c0", false);
     let outcome = handle.join().await?;
 
-    assert_eq!(outcome.status, Status::Completed, "a denial does not end the run");
+    assert_eq!(
+        outcome.status,
+        Status::Completed,
+        "a denial does not end the run"
+    );
     let requests = model.requests();
     let refused = requests.iter().any(|r| {
         r.messages
@@ -341,6 +438,13 @@ async fn test_a_denied_ask_returns_the_refusal_to_the_model() -> anyhow::Result<
             .any(|m| m.content.contains("approval denied"))
     });
     assert!(refused, "the model sees the denial as the tool result");
+    let ran = requests
+        .iter()
+        .any(|r| r.messages.iter().any(|m| m.content.contains("hello")));
+    assert!(
+        !ran,
+        "a denied read must not run, so its content never reaches the model"
+    );
     Ok(())
 }
 

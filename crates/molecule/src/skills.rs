@@ -31,6 +31,22 @@ fn front_value(front: &str, key: &str) -> Option<String> {
     })
 }
 
+/// Every skill under `root`: each subdirectory with a `SKILL.md` whose front matter
+/// is complete. A missing root has no skills.
+pub fn scan(root: &std::path::Path) -> Vec<Skill> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut skills: Vec<Skill> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| std::fs::read_to_string(entry.path().join("SKILL.md")).ok())
+        .filter_map(|text| parse_front_matter(&text))
+        .collect();
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills
+}
+
 /// The system-prompt block listing `skills`, one line each, in name order. Empty
 /// when there are no skills, so the prompt is unchanged for a run without them.
 pub fn catalog_block(skills: &[Skill]) -> String {
@@ -100,6 +116,36 @@ mod tests {
         assert_eq!(lines[1], "- a: first");
         assert_eq!(lines[2], "- b: second");
         assert_eq!(lines.len(), 3, "one header line and one line per skill");
+    }
+
+    #[test]
+    fn test_scan_lists_each_skill_directory_with_a_valid_skill_md() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let pdf = root.path().join("pdf-tools");
+        std::fs::create_dir_all(&pdf).expect("mkdir");
+        std::fs::write(
+            pdf.join("SKILL.md"),
+            "---\nname: pdf-tools\ndescription: Extract text from PDFs.\n---\n",
+        )
+        .expect("write");
+        let broken = root.path().join("broken");
+        std::fs::create_dir_all(&broken).expect("mkdir");
+        std::fs::write(broken.join("SKILL.md"), "no front matter\n").expect("write");
+        std::fs::create_dir_all(root.path().join("no-file")).expect("mkdir");
+
+        assert_eq!(
+            scan(root.path()),
+            vec![Skill {
+                name: "pdf-tools".to_string(),
+                description: "Extract text from PDFs.".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_scan_of_a_missing_root_finds_no_skills() {
+        let root = tempfile::tempdir().expect("tempdir");
+        assert_eq!(scan(&root.path().join("absent")), Vec::new());
     }
 
     #[test]
