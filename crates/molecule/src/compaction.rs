@@ -125,7 +125,7 @@ pub fn summary_budget(window: u32, _carried_summary: &str) -> u64 {
         + SUMMARY_PROMPT_OVERHEAD_TOKENS
         + u64::from(SUMMARY_MAX_TOKENS);
     let available = u64::from(window).saturating_sub(overhead);
-    recent_share.min(available).max(1)
+    recent_share.min(available)
 }
 
 /// Renders summary source as plain text, retaining role labels and tool call details.

@@ -38,7 +38,7 @@ pub struct Bounds {
     /// The model's context window in tokens; compaction thresholds are shares of it.
     pub context_window: u32,
     /// Tokens every completion carries outside the history: the system prompt,
-    /// the plan and the tool schemas. Pressure counts them against the window.
+    /// and the tool schemas. The current plan is counted separately.
     pub fixed_overhead_tokens: u64,
 }
 
@@ -333,9 +333,12 @@ pub fn run_resumed(
         if let Some(status) = drain_control(control, &mut history, &mut inbox) {
             return finish(status, String::new(), history, plan, &compaction);
         }
+        let mut bounds = config.bounds;
+        bounds.fixed_overhead_tokens +=
+            crate::compaction::estimate_bytes_as_tokens(plan.as_ref().map_or(0, String::len));
         match compact_if_needed(
             &mut history,
-            config.bounds,
+            bounds,
             model,
             &mut compaction,
             &mut |history| {
@@ -539,6 +542,9 @@ fn compact_if_needed(
             let middle_end = crate::compaction::recent_start(history, window);
             let mut summary = compaction.summary.clone();
             let budget = crate::compaction::summary_budget(window, &summary);
+            if budget == 0 {
+                return Err("context window cannot fit the summary request and output".to_string());
+            }
             for chunk in
                 crate::compaction::summary_chunks(&history[middle_start..middle_end], budget)
             {
@@ -1247,6 +1253,39 @@ mod loop_tests {
                 .iter()
                 .any(|m| matches!(m, Message::Nudge(n) if n.contains("plan")))
         );
+    }
+
+    #[test]
+    fn test_fresh_large_plan_triggers_compaction() {
+        let plan = "p".repeat(80_000);
+        let args = serde_json::json!({ "plan": plan }).to_string();
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("update_plan", &args), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: Bounds {
+                context_window: 60_000,
+                ..bounds(5)
+            },
+            plan_enabled: true,
+            answer_schema: None,
+        };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(out.session.stub_passes, 1);
+        assert_eq!(model.seen_plans[0], None);
+        assert_eq!(model.seen_plans[1].as_deref(), Some(plan.as_str()));
+        assert_eq!(config.bounds.fixed_overhead_tokens, 0);
     }
 
     #[test]

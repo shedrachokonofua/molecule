@@ -45,8 +45,7 @@ mod component {
             };
             let system = system_prompt_with_skills(&req.config.system_prompt);
             let tools = tool_specs(req.config.action_space, req.config.plan);
-            let stored_plan_bytes = stored_plan_bytes(req.session.as_deref());
-            let fixed_overhead_tokens = fixed_overhead_tokens(&system, &tools, stored_plan_bytes);
+            let fixed_overhead_tokens = fixed_overhead_tokens(&system, &tools);
             let config = RunConfig {
                 bounds: Bounds {
                     max_turns: req.config.limits.max_turns,
@@ -129,29 +128,13 @@ mod component {
     }
 
     /// Tokens every completion spends before the history: the system prompt with
-    /// its skill catalog, each tool's name, description and parameter schema, and
-    /// the plan the stored session carries. The plan is read once, when the run
-    /// starts, so a plan the run writes later is not counted until the next run.
-    fn fixed_overhead_tokens(
-        system: &str,
-        tools: &[model_types::ToolSpec],
-        stored_plan_bytes: usize,
-    ) -> u64 {
+    /// its skill catalog and each tool's name, description and parameter schema.
+    fn fixed_overhead_tokens(system: &str, tools: &[model_types::ToolSpec]) -> u64 {
         let tool_bytes: usize = tools
             .iter()
             .map(|t| t.name.len() + t.description.len() + t.parameters_json.len())
             .sum();
-        ::molecule::compaction::estimate_bytes_as_tokens(
-            system.len() + tool_bytes + stored_plan_bytes,
-        )
-    }
-
-    /// Bytes of the plan a stored session resumes with, or 0 for a fresh run.
-    fn stored_plan_bytes(session: Option<&[u8]>) -> usize {
-        session
-            .and_then(|bytes| SessionState::decode(bytes).ok())
-            .and_then(|state| state.plan)
-            .map_or(0, |plan| plan.len())
+        ::molecule::compaction::estimate_bytes_as_tokens(system.len() + tool_bytes)
     }
 
     struct WitModel {
