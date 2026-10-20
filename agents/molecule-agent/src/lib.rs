@@ -130,9 +130,8 @@ mod component {
 
     /// Tokens every completion spends before the history: the system prompt with
     /// its skill catalog, each tool's name, description and parameter schema, and
-    /// the plan the stored session carries. A plan the run writes later is not
-    /// reflected until the next run; the window is then checked against the
-    /// history alone for that run's first turn.
+    /// the plan the stored session carries. The plan is read once, when the run
+    /// starts, so a plan the run writes later is not counted until the next run.
     fn fixed_overhead_tokens(
         system: &str,
         tools: &[model_types::ToolSpec],

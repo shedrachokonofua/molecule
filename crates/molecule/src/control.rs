@@ -1,7 +1,7 @@
 //! Control messages the loop applies between steps. The embedder sends them
-//! (steer, approval, cancel) and the loop drains them with `poll` before each
-//! model call and after each tool result. A source that returns nothing is a
-//! run that is never redirected.
+//! (steer, approval, cancel) and the loop drains them with `poll` at the start
+//! of each turn, after compaction, after each model call, and after each tool
+//! result. A source that returns nothing is a run that is never redirected.
 
 /// One control message, mirroring `molecule:agent/types.control`.
 #[derive(Debug, Clone, PartialEq, Eq)]
