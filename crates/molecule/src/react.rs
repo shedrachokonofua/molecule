@@ -342,6 +342,12 @@ pub fn run_resumed(
                 &compaction,
             );
         }
+        if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
+            return finish(Status::Deadline, String::new(), history, plan, &compaction);
+        }
+        if let Some(status) = drain_control(control, &mut history, &mut inbox) {
+            return finish(status, String::new(), history, plan, &compaction);
+        }
 
         let mut coalescer = DeltaCoalescer::default();
         let turn = {
@@ -1820,7 +1826,7 @@ mod loop_tests {
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([vec![], vec![], vec![Control::Steer("use cargo".to_string())]]),
+            batches: VecDeque::from([vec![], vec![], vec![], vec![Control::Steer("use cargo".to_string())]]),
             polls: 0,
         };
         let config = RunConfig {
@@ -1860,7 +1866,7 @@ mod loop_tests {
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([vec![], vec![Control::Cancel("enough".to_string())]]),
+            batches: VecDeque::from([vec![], vec![], vec![], vec![Control::Cancel("enough".to_string())]]),
             polls: 0,
         };
         let config = RunConfig {
@@ -2057,7 +2063,7 @@ mod loop_tests {
         };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([vec![], vec![], vec![Control::Cancel("stop now".to_string())]]),
+            batches: VecDeque::from([vec![], vec![], vec![], vec![], vec![Control::Cancel("stop now".to_string())]]),
             polls: 0,
         };
         let config = RunConfig {
@@ -2173,7 +2179,7 @@ mod loop_tests {
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([vec![], vec![], vec![Control::Cancel("stop now".to_string())]]),
+            batches: VecDeque::from([vec![], vec![], vec![], vec![Control::Cancel("stop now".to_string())]]),
             polls: 0,
         };
         let config = RunConfig {
@@ -2749,6 +2755,90 @@ mod loop_tests {
             model.summary_requests.iter().all(|&t| t <= u64::from(window)),
             "every summary request must fit the window, got {:?}",
             model.summary_requests
+        );
+    }
+
+    /// Summarizes cheaply but advances the shared clock by `cost_ms` per call, so a
+    /// fold can carry the run past its deadline. Counts the completions it answers.
+    struct ClockedSummaryModel {
+        clock: std::rc::Rc<std::cell::Cell<u64>>,
+        cost_ms: u64,
+        turns: VecDeque<Turn>,
+        responds: u32,
+    }
+
+    impl ModelClient for ClockedSummaryModel {
+        fn respond(
+            &mut self,
+            _history: &[Message],
+            _plan: Option<&str>,
+            _pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            self.responds += 1;
+            self.turns
+                .pop_front()
+                .ok_or_else(|| "script exhausted".to_string())
+        }
+
+        fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
+            self.clock.set(self.clock.get() + self.cost_ms);
+            Ok("earlier work".to_string())
+        }
+    }
+
+    #[test]
+    fn test_a_deadline_crossed_during_a_fold_skips_the_next_completion() {
+        let clock = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let read = |id: &str| Turn {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                args_json: format!("{{\"n\":\"{id}\"}}"),
+            }],
+        };
+        let mut turns: VecDeque<Turn> = (0..4).map(|i| read(&format!("c{i}"))).collect();
+        turns.push_back(final_turn("done"));
+        let mut model = ClockedSummaryModel {
+            clock: clock.clone(),
+            cost_ms: 500,
+            turns,
+            responds: 0,
+        };
+        let mut tools = SizedTools { bytes: 10_000 };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 40,
+                deadline_ms: 1_000,
+                context_window: 20_000,
+                fixed_overhead_tokens: 14_000,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let read_clock = clock.clone();
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || read_clock.get(),
+        );
+
+        assert_eq!(out.status, Status::Deadline);
+        assert!(
+            model.responds < 5,
+            "a deadline crossed while summarizing must not start another completion, got {} completions",
+            model.responds
         );
     }
 
