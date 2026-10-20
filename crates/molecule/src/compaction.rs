@@ -38,7 +38,8 @@ pub fn recent_start(history: &[Message], window: u32) -> usize {
     start
 }
 
-/// Replaces the output of every observation in the middle with [`STUB_TEXT`].
+/// Replaces each bulky observation in the middle with [`STUB_TEXT`]. An output no
+/// longer than the stub is kept, since the stub would make the history larger.
 /// The task and the recent window are left verbatim.
 pub fn stub_middle(history: &[Message], window: u32) -> Vec<Message> {
     let start = recent_start(history, window);
@@ -47,8 +48,10 @@ pub fn stub_middle(history: &[Message], window: u32) -> Vec<Message> {
         .enumerate()
         .map(|(i, message)| match message {
             Message::Observation {
-                call_id, is_error, ..
-            } if i < start => Message::Observation {
+                call_id,
+                output,
+                is_error,
+            } if i < start && output.len() > STUB_TEXT.len() => Message::Observation {
                 call_id: call_id.clone(),
                 output: STUB_TEXT.to_string(),
                 is_error: *is_error,
@@ -183,6 +186,29 @@ mod tests {
             Message::Observation { output, .. } if output == "recent output b"
         )));
         assert!(estimate_tokens(&stubbed) < estimate_tokens(&history));
+    }
+
+    #[test]
+    fn test_stubbing_leaves_a_middle_output_no_bulkier_than_its_stub() {
+        let history = vec![
+            Message::User("the task".to_string()),
+            assistant("small"),
+            observation("small", "ok"),
+            assistant("big"),
+            observation("big", &"x".repeat(4_000)),
+            assistant("tail-a"),
+            observation("tail-a", "recent output a"),
+            assistant("tail-b"),
+            observation("tail-b", "recent output b"),
+        ];
+        let stubbed = stub_middle(&history, 1_000);
+
+        assert_eq!(
+            stubbed[2],
+            observation("small", "ok"),
+            "a stub would add bytes to a short output, so only bulky outputs are stubbed"
+        );
+        assert_eq!(stubbed[4], observation("big", STUB_TEXT));
     }
 
     #[test]
