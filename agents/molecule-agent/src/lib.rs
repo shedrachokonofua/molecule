@@ -46,6 +46,7 @@ mod component {
                 bounds: Bounds {
                     max_turns: req.config.limits.max_turns,
                     deadline_ms: req.config.limits.deadline_ms,
+                    context_window: req.config.limits.context_window,
                 },
                 plan_enabled: req.config.plan,
                 answer_schema: schema.as_ref(),
@@ -170,7 +171,29 @@ mod component {
                     .collect(),
             })
         }
+
+        fn summarize(&mut self, history: &[react::Message]) -> Result<String, String> {
+            let mut messages = vec![model_types::Message {
+                role: model_types::Role::System,
+                content: SUMMARY_PROMPT.to_string(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }];
+            messages.extend(history.iter().map(to_wit_message));
+
+            let stream = chat::complete(&chat::ChatRequest {
+                messages,
+                tools: Vec::new(),
+                max_tokens: None,
+                tool_choice: chat::ToolChoice::None,
+            })?;
+            let completion = stream.finish()?;
+            Ok(completion.message.content)
+        }
     }
+
+    const SUMMARY_PROMPT: &str = "Summarize the work so far in a few short paragraphs: what was asked, what was learned, what was changed, and what remains. Plain text only; do not call tools.";
 
     fn system_content(system: &str, plan: Option<&str>) -> String {
         match plan {

@@ -31,6 +31,8 @@ pub const SCHEMA_RETRY: &str =
 pub struct Bounds {
     pub max_turns: u32,
     pub deadline_ms: u64,
+    /// The model's context window in tokens; compaction thresholds are shares of it.
+    pub context_window: u32,
 }
 
 /// How a run ended.
@@ -97,6 +99,13 @@ pub trait ModelClient {
         plan: Option<&str>,
         pieces: &mut dyn FnMut(StreamPiece),
     ) -> Result<Turn, String>;
+
+    /// A tool-free call that summarizes `history` into plain text. Compaction
+    /// uses it to fold the middle of a long run. A model that cannot summarize
+    /// keeps the default, and a fold on it fails the run rather than skipping.
+    fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
+        Err("this model cannot summarize".to_string())
+    }
 }
 
 /// One streamed piece of a model turn: a block of `kind`, appended with `text`.
@@ -289,6 +298,7 @@ pub fn run_with_control(
     let mut stuck = StuckTracker::new();
     let mut plan: Option<String> = None;
     let mut retries_left = 1usize;
+    let mut compaction = Compaction::default();
 
     for _turn in 0..config.bounds.max_turns {
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
@@ -296,6 +306,9 @@ pub fn run_with_control(
         }
         if let Some(status) = drain_control(control, &mut history) {
             return finish(status, String::new(), history);
+        }
+        if let Err(e) = compact_if_needed(&mut history, config.bounds, model, &mut compaction) {
+            return finish(Status::Failed, format!("compaction error: {e}"), history);
         }
 
         let mut coalescer = DeltaCoalescer::default();
@@ -391,6 +404,45 @@ pub fn run_with_control(
 
 fn past_deadline(now: u64, start: u64, deadline_ms: u64) -> bool {
     now.saturating_sub(start) >= deadline_ms
+}
+
+/// Which compaction stages have already run this run. A stage runs once: a fold
+/// keeps the recent window verbatim, so the estimate can stay above its threshold
+/// and would otherwise re-fold every turn.
+#[derive(Default)]
+struct Compaction {
+    stubbed: bool,
+    folded: bool,
+}
+
+/// Compacts the history when its estimated size reaches a threshold: at the stub
+/// threshold the bulky middle outputs are stubbed, at the fold threshold the middle
+/// is summarized by a tool-free model call. Each stage runs at most once per run.
+fn compact_if_needed(
+    history: &mut Vec<Message>,
+    bounds: Bounds,
+    model: &mut dyn ModelClient,
+    compaction: &mut Compaction,
+) -> Result<(), String> {
+    let used = crate::compaction::estimate_tokens(history);
+    match crate::compaction::pressure(used, u64::from(bounds.context_window)) {
+        crate::compaction::Pressure::None => Ok(()),
+        crate::compaction::Pressure::Stub => {
+            if !compaction.stubbed {
+                *history = crate::compaction::stub_middle(history);
+                compaction.stubbed = true;
+            }
+            Ok(())
+        }
+        crate::compaction::Pressure::Fold => {
+            if !compaction.folded {
+                let summary = model.summarize(history)?;
+                *history = crate::compaction::fold_middle(history, &summary);
+                compaction.folded = true;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Applies the control messages waiting now. A steer becomes a user message; a
@@ -841,6 +893,7 @@ mod loop_tests {
         Bounds {
             max_turns,
             deadline_ms: u64::MAX,
+            context_window: u32::MAX,
         }
     }
 
@@ -1229,6 +1282,7 @@ mod loop_tests {
             bounds: Bounds {
                 max_turns: 5,
                 deadline_ms: 10,
+                context_window: u32::MAX,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -1512,6 +1566,7 @@ mod loop_tests {
             bounds: Bounds {
                 max_turns: 5,
                 deadline_ms: 0,
+                context_window: u32::MAX,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -1802,6 +1857,7 @@ mod loop_tests {
             bounds: Bounds {
                 max_turns: 5,
                 deadline_ms: 100,
+                context_window: u32::MAX,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -1829,6 +1885,152 @@ mod loop_tests {
         assert!(out.history.iter().any(|m| matches!(
             m,
             Message::Observation { output, is_error: true, .. } if output == "approval timed out"
+        )));
+    }
+
+    /// Answers tool calls with large outputs until its turns run out, and counts
+    /// how often it was asked to summarize.
+    struct BulkyModel {
+        turns: VecDeque<Turn>,
+        summaries: u32,
+    }
+
+    impl ModelClient for BulkyModel {
+        fn respond(
+            &mut self,
+            _history: &[Message],
+            _plan: Option<&str>,
+            _pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            self.turns
+                .pop_front()
+                .ok_or_else(|| "script exhausted".to_string())
+        }
+
+        fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
+            self.summaries += 1;
+            Ok("read the files".to_string())
+        }
+    }
+
+    struct BulkyTools;
+
+    impl ToolHost for BulkyTools {
+        fn specs(&self) -> Vec<String> {
+            vec!["read_file".to_string()]
+        }
+        fn is_read_only(&self, _name: &str) -> bool {
+            true
+        }
+        fn invoke(&mut self, _call: &ToolCall) -> Result<String, String> {
+            Ok("y".repeat(tools::RESULT_CAP_CHARS))
+        }
+    }
+
+    #[test]
+    fn test_a_run_folds_its_middle_at_the_fold_threshold() {
+        let read = |id: &str| Turn {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                args_json: format!("{{\"n\":\"{id}\"}}"),
+            }],
+        };
+        let mut turns: VecDeque<Turn> = (0..12).map(|i| read(&format!("c{i}"))).collect();
+        turns.push_back(final_turn("done"));
+        let mut model = BulkyModel { turns, summaries: 0 };
+        let mut tools = BulkyTools;
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 40,
+                deadline_ms: u64::MAX,
+                context_window: 20_000,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(
+            model.summaries, 1,
+            "a fold runs once per threshold crossing, not once per turn"
+        );
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Nudge(n) if n.starts_with("Summary of earlier work:")
+        )));
+    }
+
+    #[test]
+    fn test_a_run_in_the_stub_band_stubs_without_summarizing() {
+        let read = |id: &str| Turn {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                args_json: format!("{{\"n\":\"{id}\"}}"),
+            }],
+        };
+        let mut turns: VecDeque<Turn> = (0..8).map(|i| read(&format!("c{i}"))).collect();
+        turns.push_back(final_turn("done"));
+        let mut model = BulkyModel { turns, summaries: 0 };
+        let mut tools = BulkyTools;
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 20,
+                deadline_ms: u64::MAX,
+                context_window: 64_000,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(model.summaries, 0, "the stub band must not summarize");
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, .. } if output == crate::compaction::STUB_TEXT
         )));
     }
 
