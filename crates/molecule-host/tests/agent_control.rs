@@ -61,6 +61,24 @@ fn host_with(model: ScriptedModel) -> anyhow::Result<Host> {
     Ok(Host::new(config))
 }
 
+/// A host whose model is `model` and whose embedder tools come from `tools`.
+fn host_with_tools(
+    model: ScriptedModel,
+    tools: Arc<dyn molecule_host::hooks::ToolProvider>,
+) -> anyhow::Result<Host> {
+    let components = molecule_host::testing::components_dir()
+        .ok_or_else(|| anyhow::anyhow!("components directory missing"))?;
+    let registry = Registry::load(&components)?;
+    let config = HostConfig::new(registry)
+        .limits(Limits {
+            epoch_deadline: Duration::from_secs(600),
+            memory_bytes: 512 * 1024 * 1024,
+        })
+        .model_provider(Arc::new(model))
+        .tool_provider(tools);
+    Ok(Host::new(config))
+}
+
 /// A host whose policy asks for approval of the call with the given `id`. The
 /// ask id is the message the policy returns, so `approve(id, ..)` resolves it.
 fn host_asking(model: ScriptedModel, ask_id: &str) -> anyhow::Result<Host> {
@@ -330,35 +348,72 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
     Ok(())
 }
 
+/// An embedder tool that announces its start and then blocks until released, so a
+/// test can steer while a tool step is in flight.
+struct BlockingProbe {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl molecule_host::hooks::ToolProvider for BlockingProbe {
+    async fn list(&self) -> anyhow::Result<Vec<molecule_host::hooks::ToolSpec>> {
+        Ok(vec![molecule_host::hooks::ToolSpec {
+            name: "probe".to_string(),
+            description: "Reports that it ran.".to_string(),
+            parameters_json: r#"{"type":"object","properties":{}}"#.to_string(),
+        }])
+    }
+
+    async fn invoke(&self, _name: String, _args_json: String) -> anyhow::Result<String> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok("probe done".to_string())
+    }
+}
+
 #[tokio::test]
 async fn test_steering_mid_run_appends_a_user_message_before_the_next_call() -> anyhow::Result<()> {
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
     let model = ScriptedModel::new(vec![
-        call_turn("c0", "read_file", r#"{"path":"/work/a.txt"}"#),
+        call_turn("c0", "probe", "{}"),
         text_turn("ok"),
     ]);
-    let host = host_with(model.clone())?;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let provider = BlockingProbe {
+        started: started.clone(),
+        release: release.clone(),
+    };
+    let host = host_with_tools(model.clone(), Arc::new(provider))?;
     let dir = tempfile::tempdir()?;
-    std::fs::write(dir.path().join("a.txt"), "hello")?;
 
     let handle = host.run_agent(
         &bytes,
         workspace_in(dir.path()),
-        request("look around", 100_000, None),
+        request("run the probe", 100_000, None),
     );
+    started.notified().await;
     handle.steer("prefer the README");
+    release.notify_one();
     let outcome = handle.join().await?;
 
     assert_eq!(outcome.status, Status::Completed);
-    let requests = model.requests();
-    let steered = requests.iter().any(|r| {
-        r.messages
-            .iter()
-            .any(|m| m.content.contains("prefer the README"))
-    });
-    assert!(steered, "the steer reaches the model before the next call");
+    let second_call = model
+        .requests()
+        .get(1)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("the run made no second model call"))?;
+    assert!(
+        second_call.messages.iter().any(|m| {
+            matches!(m.role, molecule_host::hooks::Role::User)
+                && m.content.contains("prefer the README")
+        }),
+        "the steer sent during a tool step must reach the next model call as a user message: {:?}",
+        second_call.messages
+    );
     Ok(())
 }
 
