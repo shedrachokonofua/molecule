@@ -661,6 +661,9 @@ fn run_one(
         Verdict::Deny(reason) => return (tools::cap_result(&reason), true),
         Verdict::Ask(id) => {
             match await_approval(&id, gate.control, gate.inbox, gate.steers, can_run) {
+                Decision::Approved if !can_run() => {
+                    return ("approval timed out".to_string(), true);
+                }
                 Decision::Approved => {}
                 Decision::Denied => return ("approval denied".to_string(), true),
                 Decision::TimedOut => return ("approval timed out".to_string(), true),
@@ -715,9 +718,6 @@ fn await_approval(
     can_run: &mut dyn FnMut() -> bool,
 ) -> Decision {
     loop {
-        if let Some(decision) = take_decision(id, inbox) {
-            return decision;
-        }
         for msg in control.poll() {
             match msg {
                 Control::Cancel(_) => return Decision::Canceled,
@@ -725,11 +725,11 @@ fn await_approval(
                 approval @ Control::Approval { .. } => inbox.push(approval),
             }
         }
-        if let Some(decision) = take_decision(id, inbox) {
-            return decision;
-        }
         if !can_run() {
             return Decision::TimedOut;
+        }
+        if let Some(decision) = take_decision(id, inbox) {
+            return decision;
         }
         std::thread::sleep(APPROVAL_POLL_INTERVAL);
     }
@@ -2345,6 +2345,85 @@ mod loop_tests {
             m,
             Message::Observation { output, is_error: true, .. } if output == "approval timed out"
         )));
+    }
+
+    /// Advances the clock by 10 ms per poll and delivers `approve` on the poll
+    /// that carries the clock past the deadline, the way a decision that lands
+    /// during the wait's final pause does.
+    struct LateApprovalControl {
+        now: std::rc::Rc<std::cell::Cell<u64>>,
+        approve_at_ms: u64,
+        id: String,
+    }
+
+    impl ControlSource for LateApprovalControl {
+        fn poll(&mut self) -> Vec<Control> {
+            self.now.set(self.now.get() + 10);
+            if self.now.get() >= self.approve_at_ms {
+                vec![Control::Approval {
+                    id: self.id.clone(),
+                    approved: true,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn test_an_approval_that_lands_after_the_deadline_never_runs_the_tool() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let now = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let mut control = LateApprovalControl {
+            now: now.clone(),
+            approve_at_ms: 100,
+            id: "id-run_tests".to_string(),
+        };
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 5,
+                deadline_ms: 100,
+                context_window: u32::MAX,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let clock = now.clone();
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || clock.get(),
+        );
+
+        assert_eq!(out.status, Status::Deadline);
+        assert!(
+            !out.history.iter().any(|m| matches!(
+                m,
+                Message::Observation { output, .. } if output == "ran run_tests"
+            )),
+            "an approval decided after the deadline must not run the tool"
+        );
     }
 
     /// Counts its polls and never answers, so an approval wait runs to its deadline.
