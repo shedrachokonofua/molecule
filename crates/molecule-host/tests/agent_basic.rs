@@ -469,6 +469,40 @@ async fn test_bash_space_with_plan_emits_plan_and_runs_shell() -> anyhow::Result
 }
 
 #[tokio::test]
+async fn test_bash_space_read_file_runs_through_the_shell_reader() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("read_file", r#"{"path":"note.txt"}"#),
+        text_turn("read"),
+    ]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("note.txt"), "hello from note\n")?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("read the note", ActionSpace::Bash),
+        )
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    let observation = model.requests()[1]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("id-read_file"))
+        .expect("an observation for the read_file call")
+        .content
+        .clone();
+    assert_eq!(observation, "hello from note\n");
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_repo_fix_edits_the_source_and_the_test_passes() -> anyhow::Result<()> {
     let Some(bytes) = agent_bytes() else {
         return Ok(());

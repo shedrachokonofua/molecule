@@ -25,18 +25,40 @@ pub const UPDATE_PLAN: &str = "update_plan";
 /// Command the host may list so that `grep` runs it instead of the in-process walk.
 const RG: &str = "rg";
 
+/// Command the host may list so that `read_file` in the bash space reads through
+/// the shell's equivalent instead of in process.
+const CAT: &str = "cat";
+
 /// Built-in tool names for the `tools` action space, in the order the spec
 /// lists them.
 pub const TOOLS_ACTION_SPACE: &[&str] = &[BASH, READ_FILE, WRITE_FILE, EDIT_FILE, GLOB, GREP];
 
-/// Built-in tool names for the `bash` action space: the shell only.
+/// Built-in tool names advertised to the model in the `bash` action space: the
+/// shell only.
 pub const BASH_ACTION_SPACE: &[&str] = &[BASH];
 
-/// Built-in tool names visible under an action space. `update_plan` is added
-/// by the loop when the plan is enabled, not here.
+/// Built-in tool names the `bash` space runs when the model calls them anyway.
+/// Reads and searches run as shell equivalents (`cat`, `rg`). Writes are not
+/// accepted: they must pass the read ledger in `Workspace`, which a shell
+/// command would bypass.
+const BASH_ACCEPTED: &[&str] = &[BASH, READ_FILE, GREP];
+
+/// Built-in tool names visible to the model under an action space. `update_plan`
+/// is added by the loop when the plan is enabled, not here.
 pub fn builtin_names(bash_only: bool) -> &'static [&'static str] {
     if bash_only {
         BASH_ACTION_SPACE
+    } else {
+        TOOLS_ACTION_SPACE
+    }
+}
+
+/// Built-in tool names the dispatcher runs under an action space. This is wider
+/// than `builtin_names` for the `bash` space, where a call to `read_file` or
+/// `grep` must run rather than be refused as an unknown tool.
+pub fn accepted_names(bash_only: bool) -> &'static [&'static str] {
+    if bash_only {
+        BASH_ACCEPTED
     } else {
         TOOLS_ACTION_SPACE
     }
@@ -603,8 +625,8 @@ impl Builtins {
         Self::with_space(files, host, false)
     }
 
-    /// Dispatcher for the `bash` action space: only `bash` is exposed, and
-    /// file operations are done by the shell.
+    /// Dispatcher for the `bash` action space: `bash` is the only tool the model
+    /// is offered, and `read_file` and `grep` are translated to shell equivalents.
     pub fn bash_only(files: Workspace, host: std::sync::Arc<dyn crate::bash::CommandHost>) -> Self {
         Self::with_space(files, host, true)
     }
@@ -631,9 +653,9 @@ impl Builtins {
         self.bash_only
     }
 
-    /// Whether `name` is a built-in tool exposed in this action space.
+    /// Whether `name` is a built-in tool this dispatcher runs.
     pub fn handles(&self, name: &str) -> bool {
-        builtin_names(self.bash_only).contains(&name)
+        accepted_names(self.bash_only).contains(&name)
     }
 
     /// Runs built-in `name` with JSON `args_json`. The `Ok` text is the
@@ -652,7 +674,14 @@ impl Builtins {
         };
         match name {
             BASH => self.run_bash(&arg("command")?),
-            READ_FILE => self.files.read_file(&arg("path")?),
+            READ_FILE => {
+                let path = arg("path")?;
+                if self.bash_only && self.host.commands().iter().any(|c| c == CAT) {
+                    self.run_cat(&path)
+                } else {
+                    self.files.read_file(&path)
+                }
+            }
             WRITE_FILE => self.files.write_file(&arg("path")?, &arg("content")?),
             EDIT_FILE => {
                 let path = arg("path")?;
@@ -701,6 +730,24 @@ impl Builtins {
                 Some(text)
             }
             Err(e) => Some(format!("checker {command} failed to run: {e}")),
+        }
+    }
+
+    /// Runs `cat` through the host on the confined path. Its stdout is the file's
+    /// text, so a `read_file` call in the bash space returns what the shell would.
+    fn run_cat(&self, path: &str) -> Result<String, String> {
+        let root = self.files.root().to_string_lossy().into_owned();
+        let target = self.files.resolve(path)?;
+        let args = vec![target.to_string_lossy().into_owned()];
+        let out =
+            self.runtime
+                .block_on(self.host.spawn(CAT, args, Vec::new(), root, Vec::new()))?;
+        match out.exit_code {
+            0 => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+            code => Err(format!(
+                "cat failed with exit code {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            )),
         }
     }
 
@@ -1015,25 +1062,107 @@ mod builtin_dispatch_tests {
     }
 
     #[test]
-    fn test_bash_only_space_refuses_native_file_tools() {
+    fn test_bash_only_space_accepts_file_reads_and_searches_but_not_writes() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "content").unwrap();
-        let mut b =
-            Builtins::bash_only(Workspace::new(dir.path()), std::sync::Arc::new(NoCommands));
+        let b = Builtins::bash_only(Workspace::new(dir.path()), Arc::new(NoCommands));
         assert!(b.handles(BASH));
-        assert!(!b.handles(READ_FILE));
-        assert!(!b.handles(GREP));
-        assert!(b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).is_err());
+        assert!(b.handles(READ_FILE));
+        assert!(b.handles(GREP));
+        assert!(!b.handles(WRITE_FILE));
+        assert!(!b.handles(EDIT_FILE));
     }
 
     #[test]
-    fn test_bash_only_space_translates_read_file_to_shell() {
+    fn test_bash_only_space_runs_shell_commands() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), "content\n").unwrap();
-        let mut b =
-            Builtins::bash_only(Workspace::new(dir.path()), std::sync::Arc::new(NoCommands));
+        let mut b = Builtins::bash_only(Workspace::new(dir.path()), Arc::new(NoCommands));
         let out = b.invoke(BASH, r#"{"command":"cat a.txt"}"#).unwrap();
         assert_eq!(out, "content\n");
+    }
+
+    #[test]
+    fn test_bash_only_read_file_runs_cat_on_the_host_at_the_resolved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::listing(&["cat"], "content\n", 0);
+        let mut b = Builtins::bash_only(Workspace::new(dir.path()), host.clone());
+        let out = b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).unwrap();
+        assert_eq!(out, "content\n");
+        assert_eq!(host.spawned(), ["cat"]);
+        assert_eq!(
+            host.spawned_args(),
+            [vec![
+                dir.path().join("a.txt").to_string_lossy().into_owned()
+            ]]
+        );
+    }
+
+    #[test]
+    fn test_bash_only_read_file_reports_cat_failure_as_an_error_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::listing(&["cat"], "", 1);
+        let mut b = Builtins::bash_only(Workspace::new(dir.path()), host);
+        let err = b.invoke(READ_FILE, r#"{"path":"absent.txt"}"#).unwrap_err();
+        assert!(err.contains("cat failed with exit code 1"), "got: {err}");
+    }
+
+    #[test]
+    fn test_bash_only_read_file_refuses_a_path_outside_the_workspace_without_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::listing(&["cat"], "secret", 0);
+        let mut b = Builtins::bash_only(Workspace::new(dir.path()), host.clone());
+        let err = b
+            .invoke(READ_FILE, r#"{"path":"/etc/passwd"}"#)
+            .unwrap_err();
+        assert!(err.contains("outside the workspace"), "got: {err}");
+        assert!(host.spawned().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_bash_only_read_file_refuses_a_symlink_without_spawning() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "outside").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&secret, dir.path().join("link.txt")).unwrap();
+        let host = FakeHost::listing(&["cat"], "outside", 0);
+        let mut b = Builtins::bash_only(Workspace::new(dir.path()), host.clone());
+        let err = b.invoke(READ_FILE, r#"{"path":"link.txt"}"#).unwrap_err();
+        assert!(err.contains("symbolic link"), "got: {err}");
+        assert!(host.spawned().is_empty());
+    }
+
+    #[test]
+    fn test_bash_only_read_file_reads_in_process_when_host_lacks_cat() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "content\n").unwrap();
+        let mut b = Builtins::bash_only(Workspace::new(dir.path()), Arc::new(NoCommands));
+        assert_eq!(
+            b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).unwrap(),
+            "content\n"
+        );
+    }
+
+    #[test]
+    fn test_bash_only_grep_spawns_rg_when_host_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::listing(&["rg"], "a.txt:7:from rg\n", 0);
+        let mut b = Builtins::bash_only(Workspace::new(dir.path()), host.clone());
+        let out = b.invoke(GREP, r#"{"pattern":"needle"}"#).unwrap();
+        assert_eq!(out, "a.txt:7:from rg\n");
+        assert_eq!(host.spawned(), ["rg"]);
+    }
+
+    #[test]
+    fn test_bash_only_grep_searches_in_process_when_host_lacks_rg() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle here\n").unwrap();
+        let mut b = Builtins::bash_only(Workspace::new(dir.path()), Arc::new(NoCommands));
+        assert_eq!(
+            b.invoke(GREP, r#"{"pattern":"needle"}"#).unwrap(),
+            "a.txt:1:needle here\n"
+        );
     }
 
     #[test]

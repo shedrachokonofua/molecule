@@ -334,8 +334,10 @@ mod component {
     }
 
     impl ToolHost for WitTools {
+        /// Every name the loop may run, which is wider than the advertised set in
+        /// the bash space: a `read_file` or `grep` call there is accepted too.
         fn specs(&self) -> Vec<String> {
-            let mut names: Vec<String> = ::molecule::tools::builtin_names(self.bash_only())
+            let mut names: Vec<String> = ::molecule::tools::accepted_names(self.bash_only())
                 .iter()
                 .map(|n| n.to_string())
                 .collect();
