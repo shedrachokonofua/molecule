@@ -74,11 +74,9 @@ mod component {
 
             let stored = match &req.session {
                 Some(bytes) => {
-                    SessionState::decode(bytes)
-                        .map_err(|e| format!("request session: {e}"))?
-                        .history
+                    SessionState::decode(bytes).map_err(|e| format!("request session: {e}"))?
                 }
-                None => Vec::new(),
+                None => SessionState::default(),
             };
             let mut control = WitControl;
             let outcome = react::run_resumed(

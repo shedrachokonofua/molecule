@@ -289,14 +289,14 @@ pub fn run_with_control(
     io: RunIo<'_>,
     now_ms: &mut dyn FnMut() -> u64,
 ) -> Outcome {
-    run_resumed(input, Vec::new(), config, io, now_ms)
+    run_resumed(input, SessionState::default(), config, io, now_ms)
 }
 
-/// Runs the loop from a stored transcript. The new `input` is appended as a user
-/// message after `stored`; an empty `stored` is a fresh run.
+/// Runs the loop from a stored session. The new `input` is appended as a user
+/// message after the stored transcript; a default `stored` is a fresh run.
 pub fn run_resumed(
     input: &str,
-    stored: Vec<Message>,
+    stored: SessionState,
     config: &RunConfig<'_>,
     io: RunIo<'_>,
     now_ms: &mut dyn FnMut() -> u64,
@@ -309,28 +309,30 @@ pub fn run_resumed(
         control,
     } = io;
     let start = now_ms();
-    let mut history = stored;
+    let mut history = stored.history;
     history.push(Message::User(input.to_string()));
     let mut stuck = StuckTracker::new();
-    let mut plan: Option<String> = None;
+    let mut plan: Option<String> = stored.plan;
     let mut retries_left = 1usize;
-    let mut compaction = Compaction::default();
+    let mut compaction =
+        Compaction::from_session(&stored.summary, stored.stub_passes, stored.fold_passes);
     let mut canceled = false;
     let mut inbox: Vec<Control> = Vec::new();
     let mut steers: Vec<String> = Vec::new();
 
     for _turn in 0..config.bounds.max_turns {
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-            return finish(Status::Deadline, String::new(), history, &compaction);
+            return finish(Status::Deadline, String::new(), history, plan, &compaction);
         }
         if let Some(status) = drain_control(control, &mut history, &mut inbox) {
-            return finish(status, String::new(), history, &compaction);
+            return finish(status, String::new(), history, plan, &compaction);
         }
         if let Err(e) = compact_if_needed(&mut history, config.bounds, model, &mut compaction) {
             return finish(
                 Status::Failed,
                 format!("compaction error: {e}"),
                 history,
+                plan,
                 &compaction,
             );
         }
@@ -353,7 +355,7 @@ pub fn run_resumed(
             sink.delta(delta);
         }
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-            return finish(Status::Deadline, String::new(), history, &compaction);
+            return finish(Status::Deadline, String::new(), history, plan, &compaction);
         }
         let turn = match turn {
             Ok(turn) => turn,
@@ -362,6 +364,7 @@ pub fn run_resumed(
                     Status::Failed,
                     format!("model error: {e}"),
                     history,
+                    plan,
                     &compaction,
                 );
             }
@@ -369,7 +372,7 @@ pub fn run_resumed(
 
         if turn.tool_calls.is_empty() {
             match check_answer(&turn.text, config.answer_schema) {
-                Ok(()) => return finish(Status::Completed, turn.text, history, &compaction),
+                Ok(()) => return finish(Status::Completed, turn.text, history, plan, &compaction),
                 Err(_) if retries_left > 0 => {
                     retries_left -= 1;
                     history.push(Message::Assistant {
@@ -379,7 +382,7 @@ pub fn run_resumed(
                     history.push(Message::Nudge(SCHEMA_RETRY.to_string()));
                     continue;
                 }
-                Err(e) => return finish(Status::Failed, e, history, &compaction),
+                Err(e) => return finish(Status::Failed, e, history, plan, &compaction),
             }
         }
 
@@ -424,20 +427,20 @@ pub fn run_resumed(
         }
         history.extend(steers.drain(..).map(Message::User));
         if canceled {
-            return finish_pending(Status::Canceled, history, &compaction, pending);
+            return finish_pending(Status::Canceled, history, plan, &compaction, pending);
         }
         if !pending.is_empty() {
-            return finish_pending(Status::Deadline, history, &compaction, pending);
+            return finish_pending(Status::Deadline, history, plan, &compaction, pending);
         }
         if stop {
-            return finish(Status::Stuck, String::new(), history, &compaction);
+            return finish(Status::Stuck, String::new(), history, plan, &compaction);
         }
         if nudge {
             history.push(Message::Nudge(STUCK_NUDGE.to_string()));
         }
     }
 
-    finish(Status::MaxTurns, String::new(), history, &compaction)
+    finish(Status::MaxTurns, String::new(), history, plan, &compaction)
 }
 
 fn past_deadline(now: u64, start: u64, deadline_ms: u64) -> bool {
@@ -452,6 +455,18 @@ struct Compaction {
     stubbed: bool,
     folded: bool,
     summary: String,
+}
+
+impl Compaction {
+    /// The stages a stored session already ran, so a resumed run does not repeat
+    /// them and its outcome still reports them.
+    fn from_session(summary: &str, stub_passes: u32, fold_passes: u32) -> Self {
+        Self {
+            stubbed: stub_passes > 0,
+            folded: fold_passes > 0,
+            summary: summary.to_string(),
+        }
+    }
 }
 
 /// Compacts the history when its estimated size reaches a threshold: at the stub
@@ -507,9 +522,10 @@ fn finish(
     status: Status,
     answer: String,
     history: Vec<Message>,
+    plan: Option<String>,
     compaction: &Compaction,
 ) -> Outcome {
-    let mut outcome = finish_pending(status, history, compaction, Vec::new());
+    let mut outcome = finish_pending(status, history, plan, compaction, Vec::new());
     outcome.answer = answer;
     outcome
 }
@@ -519,6 +535,7 @@ fn finish(
 fn finish_pending(
     status: Status,
     history: Vec<Message>,
+    plan: Option<String>,
     compaction: &Compaction,
     pending: Vec<String>,
 ) -> Outcome {
@@ -528,7 +545,7 @@ fn finish_pending(
         session: SessionState {
             history: history.clone(),
             summary: compaction.summary.clone(),
-            plan: None,
+            plan,
             stub_passes: u32::from(compaction.stubbed),
             fold_passes: u32::from(compaction.folded),
             pending_call_ids: pending,
@@ -2442,13 +2459,17 @@ mod loop_tests {
 
     #[test]
     fn test_a_resumed_run_keeps_the_stored_transcript_and_adds_the_input_once() {
-        let stored = vec![
+        let transcript = vec![
             Message::User("first task".to_string()),
             Message::Assistant {
                 text: "did it".to_string(),
                 tool_calls: Vec::new(),
             },
         ];
+        let stored = SessionState {
+            history: transcript.clone(),
+            ..SessionState::default()
+        };
         let mut model = ScriptedModel {
             turns: VecDeque::from([final_turn("second done")]),
             seen: Vec::new(),
@@ -2470,7 +2491,7 @@ mod loop_tests {
 
         let out = run_resumed(
             "second task",
-            stored.clone(),
+            stored,
             &config,
             RunIo {
                 model: &mut model,
@@ -2486,7 +2507,7 @@ mod loop_tests {
         );
 
         assert_eq!(out.status, Status::Completed);
-        assert_eq!(&out.history[..2], stored.as_slice());
+        assert_eq!(&out.history[..2], transcript.as_slice());
         assert_eq!(out.history[2], Message::User("second task".to_string()));
         let seen_first_call = &model.seen[0];
         assert_eq!(
@@ -2494,6 +2515,63 @@ mod loop_tests {
             3,
             "the model sees stored turns plus the new input"
         );
+    }
+
+    #[test]
+    fn test_a_resumed_run_keeps_the_stored_summary_plan_and_counters() {
+        let stored = SessionState {
+            history: vec![Message::User("first task".to_string())],
+            summary: "earlier: read the files".to_string(),
+            plan: Some("1. finish".to_string()),
+            stub_passes: 1,
+            fold_passes: 1,
+            pending_call_ids: Vec::new(),
+        };
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([final_turn("second done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: true,
+            answer_schema: None,
+        };
+        let mut control = NoControl;
+        let mut clock = 0u64;
+
+        let out = run_resumed(
+            "second task",
+            stored,
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(
+            model.seen_plans[0].as_deref(),
+            Some("1. finish"),
+            "the stored plan is injected into the resumed run"
+        );
+        assert_eq!(out.session.summary, "earlier: read the files");
+        assert_eq!(out.session.plan.as_deref(), Some("1. finish"));
+        assert_eq!(out.session.stub_passes, 1);
+        assert_eq!(out.session.fold_passes, 1);
     }
 
     struct AskPolicy {
