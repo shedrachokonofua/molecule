@@ -24,6 +24,9 @@ pub const NUDGE_AFTER_IDENTICAL_CALLS: usize = 5;
 pub const STOP_AFTER_IDENTICAL_FAILURES: usize = 8;
 
 pub const STUCK_NUDGE: &str = "You have made the same call several times in a row without progress. Try a different approach.";
+/// The observation for a call a stop left unrun. It keeps the call paired with a
+/// result, so the transcript stays valid for the model on the next run.
+pub const NOT_RUN: &str = "not run: the turn stopped before this call";
 pub const SCHEMA_RETRY: &str =
     "Your answer did not match the required JSON schema. Reply again with JSON that matches it.";
 
@@ -412,6 +415,11 @@ pub fn run_resumed(
         for (call, observation) in turn.tool_calls.iter().zip(observations) {
             let Some((output, is_error)) = observation else {
                 pending.push(call.id.clone());
+                history.push(Message::Observation {
+                    call_id: call.id.clone(),
+                    output: NOT_RUN.to_string(),
+                    is_error: true,
+                });
                 continue;
             };
             history.push(Message::Observation {
@@ -2098,7 +2106,8 @@ mod loop_tests {
         assert!(
             !out.history.iter().any(|m| matches!(
                 m,
-                Message::Observation { call_id, .. } if call_id == "b"
+                Message::Observation { call_id, output, .. }
+                    if call_id == "b" && output == "ran run_tests"
             )),
             "the second call must not run after a cancel between the two results"
         );
@@ -2154,6 +2163,75 @@ mod loop_tests {
         );
 
         assert_eq!(out.session.pending_call_ids, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn test_a_stopped_turn_keeps_every_call_paired_with_an_observation() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                Turn {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "a".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{}".to_string(),
+                        },
+                        ToolCall {
+                            id: "b".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{\"n\":2}".to_string(),
+                        },
+                    ],
+                },
+                final_turn("never"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([vec![], vec![Control::Cancel("stop now".to_string())]]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        for call in out
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant { tool_calls, .. } => Some(tool_calls),
+                _ => None,
+            })
+            .flatten()
+        {
+            assert!(
+                out.history.iter().any(|m| matches!(
+                    m,
+                    Message::Observation { call_id, .. } if call_id == &call.id
+                )),
+                "call {} has no observation, so a resumed run would send it unpaired",
+                call.id
+            );
+        }
     }
 
     fn run_steered(
