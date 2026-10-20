@@ -405,11 +405,11 @@ pub fn run_resumed(
         );
         let mut stop = false;
         let mut nudge = false;
-        let mut out_of_time = false;
+        let mut pending: Vec<String> = Vec::new();
         for (call, observation) in turn.tool_calls.iter().zip(observations) {
             let Some((output, is_error)) = observation else {
-                out_of_time = true;
-                break;
+                pending.push(call.id.clone());
+                continue;
             };
             history.push(Message::Observation {
                 call_id: call.id.clone(),
@@ -424,10 +424,10 @@ pub fn run_resumed(
         }
         history.extend(steers.drain(..).map(Message::User));
         if canceled {
-            return finish(Status::Canceled, String::new(), history, &compaction);
+            return finish_pending(Status::Canceled, history, &compaction, pending);
         }
-        if out_of_time {
-            return finish(Status::Deadline, String::new(), history, &compaction);
+        if !pending.is_empty() {
+            return finish_pending(Status::Deadline, history, &compaction, pending);
         }
         if stop {
             return finish(Status::Stuck, String::new(), history, &compaction);
@@ -509,16 +509,29 @@ fn finish(
     history: Vec<Message>,
     compaction: &Compaction,
 ) -> Outcome {
+    let mut outcome = finish_pending(status, history, compaction, Vec::new());
+    outcome.answer = answer;
+    outcome
+}
+
+/// Ends a run whose last turn left `pending` calls unanswered. They are named in
+/// the session so a resumed run knows which calls never produced an observation.
+fn finish_pending(
+    status: Status,
+    history: Vec<Message>,
+    compaction: &Compaction,
+    pending: Vec<String>,
+) -> Outcome {
     Outcome {
         status,
-        answer,
+        answer: String::new(),
         session: SessionState {
             history: history.clone(),
             summary: compaction.summary.clone(),
             plan: None,
             stub_passes: u32::from(compaction.stubbed),
             fold_passes: u32::from(compaction.folded),
-            pending_call_ids: Vec::new(),
+            pending_call_ids: pending,
         },
         history,
     }
@@ -564,9 +577,22 @@ fn run_calls(
                 return results;
             }
             results[idx] = Some(run_one(&calls[idx], &available, gate, can_run));
+            poll_after_result(gate);
         }
     }
     results
+}
+
+/// Applies the control that arrives after a tool result (§2.3). A cancel sets
+/// `canceled`; a steer is kept for the next step; an approval waits in the inbox.
+fn poll_after_result(gate: &mut Gate<'_>) {
+    for msg in gate.control.poll() {
+        match msg {
+            Control::Cancel(_) => *gate.canceled = true,
+            Control::Steer(text) => gate.steers.push(text),
+            approval @ Control::Approval { .. } => gate.inbox.push(approval),
+        }
+    }
 }
 
 /// The names a call may use this run. `update_plan` is present only when the
@@ -2000,6 +2026,117 @@ mod loop_tests {
             policy.asks, 1,
             "the second call of the turn must not even be asked about"
         );
+    }
+
+    #[test]
+    fn test_cancel_between_tool_results_stops_the_next_call_of_the_turn() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                Turn {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "a".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{}".to_string(),
+                        },
+                        ToolCall {
+                            id: "b".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{\"n\":2}".to_string(),
+                        },
+                    ],
+                },
+                final_turn("never"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([vec![], vec![Control::Cancel("stop now".to_string())]]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Canceled);
+        assert!(
+            !out.history.iter().any(|m| matches!(
+                m,
+                Message::Observation { call_id, .. } if call_id == "b"
+            )),
+            "the second call must not run after a cancel between the two results"
+        );
+    }
+
+    #[test]
+    fn test_a_canceled_turn_records_its_unanswered_calls_as_pending() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                Turn {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "a".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{}".to_string(),
+                        },
+                        ToolCall {
+                            id: "b".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{\"n\":2}".to_string(),
+                        },
+                    ],
+                },
+                final_turn("never"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([vec![], vec![Control::Cancel("stop now".to_string())]]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.session.pending_call_ids, vec!["b".to_string()]);
     }
 
     fn run_steered(
