@@ -322,6 +322,25 @@ mod tests {
     }
 
     #[test]
+    fn test_recent_window_keeps_the_last_two_turns_when_each_turn_has_many_calls() {
+        let mut history = vec![Message::User("the task".to_string())];
+        for turn in 0..4 {
+            let ids: Vec<String> = (0..4).map(|call| format!("t{turn}c{call}")).collect();
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            history.push(assistant_calls(&refs));
+            for id in &refs {
+                history.push(observation(id, &"x".repeat(4_000)));
+            }
+        }
+        let folded = fold_middle(&history, "summary", 12_000);
+
+        assert!(
+            folded.ends_with(&history[11..]),
+            "the window holds the last two four-call turns verbatim, not only the newest"
+        );
+    }
+
+    #[test]
     fn test_folding_an_empty_history_yields_nothing() {
         assert!(fold_middle(&[], "summary", 10_000).is_empty());
     }
