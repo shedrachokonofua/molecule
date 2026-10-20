@@ -29,6 +29,7 @@ mod component {
         self, Bounds, EventSink, ModelClient, PolicyGate, RunConfig, RunIo, StreamPiece,
         ToolCall, ToolHost, Turn, Verdict,
     };
+    use ::molecule::session::SessionState;
     use serde_json::Value;
 
     struct Agent;
@@ -71,9 +72,18 @@ mod component {
             let mut sink = WitSink;
             let mut clock = MonotonicClock::default();
 
+            let stored = match &req.session {
+                Some(bytes) => {
+                    SessionState::decode(bytes)
+                        .map_err(|e| format!("request session: {e}"))?
+                        .history
+                }
+                None => Vec::new(),
+            };
             let mut control = WitControl;
-            let outcome = react::run_with_control(
+            let outcome = react::run_resumed(
                 &req.input,
+                stored,
                 &config,
                 RunIo {
                     model: &mut model,
@@ -84,6 +94,7 @@ mod component {
                 },
                 &mut || clock.now_ms(),
             );
+            let session = outcome.session.encode();
 
             Ok(Outcome {
                 status: match outcome.status {
@@ -94,7 +105,7 @@ mod component {
                     react::Status::MaxTurns | react::Status::Deadline => WitStatus::Stuck,
                 },
                 answer: outcome.answer,
-                session: Vec::new(),
+                session,
                 usage: model_types::Usage {
                     input_tokens: 0,
                     output_tokens: 0,

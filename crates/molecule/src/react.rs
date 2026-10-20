@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use crate::control::{Control, ControlSource, NoControl};
 use crate::deltas::{Delta, DeltaCoalescer, DeltaKind};
+use crate::session::SessionState;
 use crate::tools::{self, MAX_PARALLEL_READ_ONLY};
 
 /// Message id stamped on model deltas for the turn in progress.
@@ -239,6 +240,8 @@ pub struct Outcome {
     pub status: Status,
     pub answer: String,
     pub history: Vec<Message>,
+    /// The state a later run resumes from. The agent encodes it as the session blob.
+    pub session: SessionState,
 }
 
 /// The collaborators one run talks to. Bundled so the entry points stay small;
@@ -286,6 +289,18 @@ pub fn run_with_control(
     io: RunIo<'_>,
     now_ms: &mut dyn FnMut() -> u64,
 ) -> Outcome {
+    run_resumed(input, Vec::new(), config, io, now_ms)
+}
+
+/// Runs the loop from a stored transcript. The new `input` is appended as a user
+/// message after `stored`; an empty `stored` is a fresh run.
+pub fn run_resumed(
+    input: &str,
+    stored: Vec<Message>,
+    config: &RunConfig<'_>,
+    io: RunIo<'_>,
+    now_ms: &mut dyn FnMut() -> u64,
+) -> Outcome {
     let RunIo {
         model,
         tools,
@@ -294,7 +309,8 @@ pub fn run_with_control(
         control,
     } = io;
     let start = now_ms();
-    let mut history = vec![Message::User(input.to_string())];
+    let mut history = stored;
+    history.push(Message::User(input.to_string()));
     let mut stuck = StuckTracker::new();
     let mut plan: Option<String> = None;
     let mut retries_left = 1usize;
@@ -303,13 +319,13 @@ pub fn run_with_control(
 
     for _turn in 0..config.bounds.max_turns {
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-            return finish(Status::Deadline, String::new(), history);
+            return finish(Status::Deadline, String::new(), history, &compaction);
         }
         if let Some(status) = drain_control(control, &mut history) {
-            return finish(status, String::new(), history);
+            return finish(status, String::new(), history, &compaction);
         }
         if let Err(e) = compact_if_needed(&mut history, config.bounds, model, &mut compaction) {
-            return finish(Status::Failed, format!("compaction error: {e}"), history);
+            return finish(Status::Failed, format!("compaction error: {e}"), history, &compaction);
         }
 
         let mut coalescer = DeltaCoalescer::default();
@@ -330,16 +346,16 @@ pub fn run_with_control(
             sink.delta(delta);
         }
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-            return finish(Status::Deadline, String::new(), history);
+            return finish(Status::Deadline, String::new(), history, &compaction);
         }
         let turn = match turn {
             Ok(turn) => turn,
-            Err(e) => return finish(Status::Failed, format!("model error: {e}"), history),
+            Err(e) => return finish(Status::Failed, format!("model error: {e}"), history, &compaction),
         };
 
         if turn.tool_calls.is_empty() {
             match check_answer(&turn.text, config.answer_schema) {
-                Ok(()) => return finish(Status::Completed, turn.text, history),
+                Ok(()) => return finish(Status::Completed, turn.text, history, &compaction),
                 Err(_) if retries_left > 0 => {
                     retries_left -= 1;
                     history.push(Message::Assistant {
@@ -349,7 +365,7 @@ pub fn run_with_control(
                     history.push(Message::Nudge(SCHEMA_RETRY.to_string()));
                     continue;
                 }
-                Err(e) => return finish(Status::Failed, e, history),
+                Err(e) => return finish(Status::Failed, e, history, &compaction),
             }
         }
 
@@ -391,20 +407,20 @@ pub fn run_with_control(
             }
         }
         if canceled {
-            return finish(Status::Canceled, String::new(), history);
+            return finish(Status::Canceled, String::new(), history, &compaction);
         }
         if out_of_time {
-            return finish(Status::Deadline, String::new(), history);
+            return finish(Status::Deadline, String::new(), history, &compaction);
         }
         if stop {
-            return finish(Status::Stuck, String::new(), history);
+            return finish(Status::Stuck, String::new(), history, &compaction);
         }
         if nudge {
             history.push(Message::Nudge(STUCK_NUDGE.to_string()));
         }
     }
 
-    finish(Status::MaxTurns, String::new(), history)
+    finish(Status::MaxTurns, String::new(), history, &compaction)
 }
 
 fn past_deadline(now: u64, start: u64, deadline_ms: u64) -> bool {
@@ -418,6 +434,7 @@ fn past_deadline(now: u64, start: u64, deadline_ms: u64) -> bool {
 struct Compaction {
     stubbed: bool,
     folded: bool,
+    summary: String,
 }
 
 /// Compacts the history when its estimated size reaches a threshold: at the stub
@@ -443,6 +460,7 @@ fn compact_if_needed(
             if !compaction.folded {
                 let summary = model.summarize(history)?;
                 *history = crate::compaction::fold_middle(history, &summary);
+                compaction.summary = summary;
                 compaction.folded = true;
             }
             Ok(())
@@ -464,10 +482,23 @@ fn drain_control(control: &mut dyn ControlSource, history: &mut Vec<Message>) ->
     None
 }
 
-fn finish(status: Status, answer: String, history: Vec<Message>) -> Outcome {
+fn finish(
+    status: Status,
+    answer: String,
+    history: Vec<Message>,
+    compaction: &Compaction,
+) -> Outcome {
     Outcome {
         status,
         answer,
+        session: SessionState {
+            history: history.clone(),
+            summary: compaction.summary.clone(),
+            plan: None,
+            stub_passes: u32::from(compaction.stubbed),
+            fold_passes: u32::from(compaction.folded),
+            pending_call_ids: Vec::new(),
+        },
         history,
     }
 }
@@ -2014,6 +2045,11 @@ mod loop_tests {
             model.summaries, 1,
             "a fold runs once per threshold crossing, not once per turn"
         );
+        assert_eq!(
+            out.session.summary, "read the files",
+            "the outcome carries the summary so the next run can resume from it"
+        );
+        assert_eq!(out.session.fold_passes, 1);
         assert!(out.history.iter().any(|m| matches!(
             m,
             Message::Nudge(n) if n.starts_with("Summary of earlier work:")
@@ -2115,6 +2151,61 @@ mod loop_tests {
             m,
             Message::Observation { output, .. } if output == "ran run_tests"
         )));
+    }
+
+    #[test]
+    fn test_a_resumed_run_keeps_the_stored_transcript_and_adds_the_input_once() {
+        let stored = vec![
+            Message::User("first task".to_string()),
+            Message::Assistant {
+                text: "did it".to_string(),
+                tool_calls: Vec::new(),
+            },
+        ];
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([final_turn("second done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut control = NoControl;
+        let mut clock = 0u64;
+
+        let out = run_resumed(
+            "second task",
+            stored.clone(),
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(&out.history[..2], stored.as_slice());
+        assert_eq!(
+            out.history[2],
+            Message::User("second task".to_string())
+        );
+        let seen_first_call = &model.seen[0];
+        assert_eq!(seen_first_call.len(), 3, "the model sees stored turns plus the new input");
     }
 
     struct AskPolicy {
