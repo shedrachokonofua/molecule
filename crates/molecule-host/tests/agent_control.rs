@@ -219,10 +219,10 @@ fn read_bulk_turn(id: &str) -> ScriptedTurn {
     call_turn(id, "read_file", r#"{"path":"/work/bulk.txt"}"#)
 }
 
-/// A `write_file` turn whose arguments carry about 4,000 bytes. Stubbing replaces
+/// A `write_file` turn whose arguments carry 4,100 bytes. Stubbing replaces
 /// only tool outputs, so this bulk stays in the history and reaches the fold threshold.
 fn write_bulk_args_turn(id: &str, path: &str) -> ScriptedTurn {
-    let args = serde_json::json!({ "path": path, "content": "x".repeat(4_000) }).to_string();
+    let args = serde_json::json!({ "path": path, "content": "x".repeat(4_100) }).to_string();
     call_turn(id, "write_file", &args)
 }
 
@@ -282,14 +282,17 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
-    // 85% of 12,000 tokens is 40,800 bytes. The writes' arguments reach that
-    // mark on the eleventh call; the fold's summary call takes the next scripted
-    // turn, so the summary is scripted there, and the final answer comes last.
+    // 85% of 12,000 tokens is 40,800 bytes. Each write adds about 4,068 bytes of
+    // arguments and observation, so the tenth write crosses the mark and the first
+    // fold's summary call takes the next scripted turn. The fold leaves the window
+    // at its threshold again after six more writes, so a second fold summarizes
+    // there, and the final answer comes last.
     let model = ScriptedModel::new(
         (0..10)
             .map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt"))
             .chain([text_turn("earlier: wrote out.txt repeatedly")])
             .chain((10..16).map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt")))
+            .chain([text_turn("earlier: wrote out.txt repeatedly, again")])
             .chain([text_turn("done")])
             .collect(),
     );
@@ -317,8 +320,8 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
     assert!(
         after_fold.iter().any(|m| m
             .content
-            .contains("Summary of earlier work: earlier: wrote out.txt repeatedly")),
-        "past eighty-five percent, the middle is replaced by the summary"
+            .contains("Summary of earlier work: earlier: wrote out.txt repeatedly, again")),
+        "past eighty-five percent, the middle is replaced by the latest summary"
     );
     Ok(())
 }
