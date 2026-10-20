@@ -606,7 +606,8 @@ fn assert_protocol_valid_requests(requests: &[molecule_host::hooks::ChatRequest]
 }
 
 #[tokio::test]
-async fn test_large_system_prompt_triggers_compaction_with_compactable_history() -> anyhow::Result<()> {
+async fn test_large_system_prompt_triggers_compaction_with_compactable_history()
+-> anyhow::Result<()> {
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
