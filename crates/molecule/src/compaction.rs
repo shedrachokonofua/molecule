@@ -131,7 +131,12 @@ const BYTES_PER_TOKEN: f64 = 4.0;
 
 /// Rough token count of a history: about four bytes per token, rounded up.
 pub fn estimate_tokens(history: &[Message]) -> u64 {
-    let bytes: usize = history.iter().map(message_bytes).sum();
+    estimate_bytes_as_tokens(history.iter().map(message_bytes).sum())
+}
+
+/// The token estimate for `bytes` of request text outside the history, such as
+/// the system prompt and tool schemas. Uses the same rule as [`estimate_tokens`].
+pub fn estimate_bytes_as_tokens(bytes: usize) -> u64 {
     bytes.div_ceil(4) as u64
 }
 

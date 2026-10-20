@@ -37,6 +37,9 @@ pub struct Bounds {
     pub deadline_ms: u64,
     /// The model's context window in tokens; compaction thresholds are shares of it.
     pub context_window: u32,
+    /// Tokens every completion carries outside the history: the system prompt,
+    /// the plan and the tool schemas. Pressure counts them against the window.
+    pub fixed_overhead_tokens: u64,
 }
 
 /// How a run ended.
@@ -494,7 +497,7 @@ fn compact_if_needed(
     compaction: &mut Compaction,
 ) -> Result<(), String> {
     let window = bounds.context_window;
-    let used = crate::compaction::estimate_tokens(history);
+    let used = crate::compaction::estimate_tokens(history) + bounds.fixed_overhead_tokens;
     match crate::compaction::pressure(used, u64::from(window)) {
         crate::compaction::Pressure::None => Ok(()),
         crate::compaction::Pressure::Stub => {
@@ -1058,6 +1061,7 @@ mod loop_tests {
             max_turns,
             deadline_ms: u64::MAX,
             context_window: u32::MAX,
+            fixed_overhead_tokens: 0,
         }
     }
 
@@ -1447,6 +1451,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 10,
                 context_window: u32::MAX,
+                fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -1731,6 +1736,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 0,
                 context_window: u32::MAX,
+                fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -2320,6 +2326,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 100,
                 context_window: u32::MAX,
+                fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -2400,6 +2407,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 100,
                 context_window: u32::MAX,
+                fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -2545,6 +2553,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 50,
                 context_window: u32::MAX,
+                fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -2611,6 +2620,78 @@ mod loop_tests {
         }
     }
 
+    /// Every call returns `bytes` of output, so a test sets history size directly.
+    struct SizedTools {
+        bytes: usize,
+    }
+
+    impl ToolHost for SizedTools {
+        fn specs(&self) -> Vec<String> {
+            vec!["read_file".to_string()]
+        }
+        fn is_read_only(&self, _name: &str) -> bool {
+            true
+        }
+        fn invoke(&mut self, _call: &ToolCall) -> Result<String, String> {
+            Ok("y".repeat(self.bytes))
+        }
+    }
+
+    #[test]
+    fn test_fixed_request_overhead_counts_toward_the_fold_threshold() {
+        let read = |id: &str| Turn {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                args_json: format!("{{\"n\":\"{id}\"}}"),
+            }],
+        };
+        let mut turns: VecDeque<Turn> = (0..4).map(|i| read(&format!("c{i}"))).collect();
+        turns.push_back(final_turn("done"));
+        let mut model = BulkyModel {
+            turns,
+            summaries: 0,
+        };
+        let mut tools = SizedTools { bytes: 10_000 };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 40,
+                deadline_ms: u64::MAX,
+                context_window: 20_000,
+                fixed_overhead_tokens: 6_000,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert!(
+            out.session.stub_passes >= 1,
+            "fixed overhead must count toward pressure, so the stub threshold is reached even though the history alone stays under it"
+        );
+    }
+
     #[test]
     fn test_a_run_folds_its_middle_at_the_fold_threshold() {
         let read = |id: &str| Turn {
@@ -2636,6 +2717,7 @@ mod loop_tests {
                 max_turns: 40,
                 deadline_ms: u64::MAX,
                 context_window: 20_000,
+                fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -2703,6 +2785,7 @@ mod loop_tests {
                 max_turns: 40,
                 deadline_ms: u64::MAX,
                 context_window: 100_000,
+                fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -2781,6 +2864,7 @@ mod loop_tests {
             max_turns: 1,
             deadline_ms: u64::MAX,
             context_window: 12_000,
+            fixed_overhead_tokens: 0,
         };
 
         compact_if_needed(&mut history, bounds, &mut model, &mut compaction)
@@ -2817,6 +2901,7 @@ mod loop_tests {
                 max_turns: 20,
                 deadline_ms: u64::MAX,
                 context_window: 64_000,
+                fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
             answer_schema: None,
