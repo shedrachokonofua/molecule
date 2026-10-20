@@ -6,6 +6,7 @@
 //! in the agent component. Deltas are forwarded to an [`EventSink`] and never
 //! enter the history.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Instant;
 
@@ -41,7 +42,7 @@ pub enum Status {
     Deadline,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -49,7 +50,7 @@ pub struct ToolCall {
 }
 
 /// One message in the history the loop keeps. Deltas are never stored here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
     User(String),
     Assistant {
