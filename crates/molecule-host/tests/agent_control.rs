@@ -383,7 +383,6 @@ async fn test_an_approved_ask_runs_the_tool() -> anyhow::Result<()> {
         call_turn("c0", "read_file", r#"{"path":"/work/a.txt"}"#),
         text_turn("ok"),
     ]);
-    let host = host_with(model.clone())?;
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("a.txt"), "hello")?;
     let handle = host_asking(model.clone(), "c0")?.run_agent(
@@ -415,7 +414,6 @@ async fn test_a_denied_ask_returns_the_refusal_to_the_model() -> anyhow::Result<
         call_turn("c0", "read_file", r#"{"path":"/work/a.txt"}"#),
         text_turn("ok"),
     ]);
-    let host = host_with(model.clone())?;
     let dir = tempfile::tempdir()?;
     std::fs::write(dir.path().join("a.txt"), "hello")?;
     let handle = host_asking(model.clone(), "c0")?.run_agent(
