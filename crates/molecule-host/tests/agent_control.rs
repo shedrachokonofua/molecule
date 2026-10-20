@@ -313,9 +313,15 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
     let model = ScriptedModel::new(
         (0..10)
             .map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt"))
-            .chain([text_turn("earlier: wrote out.txt repeatedly")])
+            .chain([
+                text_turn("earlier: wrote out.txt repeatedly"),
+                text_turn("earlier: wrote out.txt repeatedly"),
+            ])
             .chain((10..16).map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt")))
-            .chain([text_turn("earlier: wrote out.txt repeatedly, again")])
+            .chain([
+                text_turn("earlier: wrote out.txt repeatedly, again"),
+                text_turn("earlier: wrote out.txt repeatedly, again"),
+            ])
             .chain([text_turn("done")])
             .collect(),
     );
