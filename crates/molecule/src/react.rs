@@ -333,14 +333,30 @@ pub fn run_resumed(
         if let Some(status) = drain_control(control, &mut history, &mut inbox) {
             return finish(status, String::new(), history, plan, &compaction);
         }
-        if let Err(e) = compact_if_needed(&mut history, config.bounds, model, &mut compaction) {
-            return finish(
-                Status::Failed,
-                format!("compaction error: {e}"),
-                history,
-                plan,
-                &compaction,
-            );
+        match compact_if_needed(
+            &mut history,
+            config.bounds,
+            model,
+            &mut compaction,
+            &mut |history| {
+                if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
+                    Some(Status::Deadline)
+                } else {
+                    drain_control(control, history, &mut inbox)
+                }
+            },
+        ) {
+            Ok(Some(status)) => return finish(status, String::new(), history, plan, &compaction),
+            Ok(None) => {}
+            Err(e) => {
+                return finish(
+                    Status::Failed,
+                    format!("compaction error: {e}"),
+                    history,
+                    plan,
+                    &compaction,
+                );
+            }
         }
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
             return finish(Status::Deadline, String::new(), history, plan, &compaction);
@@ -501,22 +517,24 @@ fn compact_if_needed(
     bounds: Bounds,
     model: &mut dyn ModelClient,
     compaction: &mut Compaction,
-) -> Result<(), String> {
+    check_stop: &mut dyn FnMut(&mut Vec<Message>) -> Option<Status>,
+) -> Result<Option<Status>, String> {
     let window = bounds.context_window;
     let used = crate::compaction::estimate_tokens(history) + bounds.fixed_overhead_tokens;
     match crate::compaction::pressure(used, u64::from(window)) {
-        crate::compaction::Pressure::None => Ok(()),
+        crate::compaction::Pressure::None => Ok(None),
         crate::compaction::Pressure::Stub => {
             *history = crate::compaction::stub_middle(history, window);
             compaction.stub_passes += 1;
-            Ok(())
+            Ok(None)
         }
         crate::compaction::Pressure::Fold => {
             // With no turns beyond the running summary there is nothing to fold, and
             // a fold would add no summary note while still counting as a pass.
             if crate::compaction::recent_start(history, window) <= compaction.first_unsummarized() {
-                return Ok(());
+                return Ok(None);
             }
+            let original_len = history.len();
             let middle_start = compaction.first_unsummarized();
             let middle_end = crate::compaction::recent_start(history, window);
             let mut summary = compaction.summary.clone();
@@ -524,15 +542,25 @@ fn compact_if_needed(
             for chunk in
                 crate::compaction::summary_chunks(&history[middle_start..middle_end], budget)
             {
+                if let Some(status) = check_stop(history) {
+                    return Ok(Some(status));
+                }
                 let mut request = Vec::with_capacity(chunk.len() + 1);
                 request.push(Message::Nudge(format!("Summary so far: {summary}")));
                 request.extend(chunk);
                 summary = crate::compaction::enforce_summary_bound(&model.summarize(&request)?);
             }
-            *history = crate::compaction::fold_middle(history, &summary, window);
+            if let Some(status) = check_stop(history) {
+                return Ok(Some(status));
+            }
+            // Steers received during summarization are not covered by this fold.
+            let mut folded =
+                crate::compaction::fold_middle(&history[..original_len], &summary, window);
+            folded.extend(history.drain(original_len..));
+            *history = folded;
             compaction.summary = summary;
             compaction.fold_passes += 1;
-            Ok(())
+            Ok(None)
         }
     }
 }
@@ -2822,6 +2850,101 @@ mod loop_tests {
     }
 
     #[test]
+    fn test_summary_chunks_stop_on_deadline_without_partial_fold() {
+        assert_summary_chunks_stop(false);
+    }
+
+    #[test]
+    fn test_summary_chunks_stop_on_cancel_without_losing_steers() {
+        assert_summary_chunks_stop(true);
+    }
+
+    fn assert_summary_chunks_stop(cancel: bool) {
+        let clock = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut model = ClockedSummaryModel {
+            clock: clock.clone(),
+            cost_ms: 1,
+            turns: VecDeque::new(),
+            responds: 0,
+        };
+        let mut history = vec![
+            Message::User("task".to_string()),
+            Message::User("x".repeat(100_000)),
+        ];
+        for _ in 0..4 {
+            history.push(Message::Assistant {
+                text: "recent".to_string(),
+                tool_calls: Vec::new(),
+            });
+        }
+        let mut tools = SizedTools { bytes: 0 };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        struct CancelAfterSummary(std::rc::Rc<std::cell::Cell<u64>>, bool);
+        impl ControlSource for CancelAfterSummary {
+            fn poll(&mut self) -> Vec<Control> {
+                if self.1 && self.0.get() > 0 {
+                    vec![
+                        Control::Steer("keep this steer".to_string()),
+                        Control::Cancel("stop".to_string()),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+        let mut control = CancelAfterSummary(clock.clone(), cancel);
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 2,
+                deadline_ms: if cancel { u64::MAX } else { 1 },
+                context_window: 20_000,
+                fixed_overhead_tokens: 14_000,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let out = run_resumed(
+            "new input",
+            SessionState {
+                history: history.clone(),
+                ..SessionState::default()
+            },
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || clock.get(),
+        );
+        assert_eq!(
+            out.status,
+            if cancel {
+                Status::Canceled
+            } else {
+                Status::Deadline
+            }
+        );
+        assert_eq!(
+            clock.get(),
+            1,
+            "a stop must prevent the second summary call"
+        );
+        assert_eq!(out.session.fold_passes, 0);
+        assert!(out.session.summary.is_empty());
+        let mut expected = history;
+        expected.push(Message::User("new input".to_string()));
+        if cancel {
+            expected.push(Message::User("keep this steer".to_string()));
+        }
+        assert_eq!(out.session.history, expected);
+        assert_eq!(model.responds, 0);
+    }
+
+    #[test]
     fn test_a_deadline_crossed_during_a_fold_skips_the_next_completion() {
         let clock = std::rc::Rc::new(std::cell::Cell::new(0u64));
         let read = |id: &str| Turn {
@@ -3106,8 +3229,14 @@ mod loop_tests {
             fixed_overhead_tokens: 0,
         };
 
-        compact_if_needed(&mut history, bounds, &mut model, &mut compaction)
-            .expect("a fold with no middle cannot fail");
+        compact_if_needed(
+            &mut history,
+            bounds,
+            &mut model,
+            &mut compaction,
+            &mut |_| None,
+        )
+        .expect("a fold with no middle cannot fail");
 
         assert_eq!(
             model.summaries, 0,

@@ -117,121 +117,54 @@ pub fn fold_middle(history: &[Message], summary: &str, window: u32) -> Vec<Messa
     folded
 }
 
-/// The token budget of one summary request: the verbatim recent window's share of
-/// the window, minus space reserved for the carried summary and prompt overhead.
-pub fn summary_budget(window: u32, carried_summary: &str) -> u64 {
+/// The token budget of one summary request, reserving the maximum carried summary,
+/// prompt overhead, and summary output even when the initial summary is empty.
+pub fn summary_budget(window: u32, _carried_summary: &str) -> u64 {
     let recent_share = (f64::from(window) * RECENT_FRACTION) as u64;
-    let overhead = estimate_bytes_as_tokens(carried_summary.len())
+    let overhead = estimate_bytes_as_tokens(MAX_SUMMARY_BYTES)
         + SUMMARY_PROMPT_OVERHEAD_TOKENS
         + u64::from(SUMMARY_MAX_TOKENS);
     let available = u64::from(window).saturating_sub(overhead);
     recent_share.min(available).max(1)
 }
 
-/// Splits `messages` into consecutive runs, each within `budget_tokens`, so a
-/// fold can summarize a middle larger than the window one chunk at a time. A
-/// message larger than the budget is split into parts that fit `budget_tokens`.
-pub fn summary_chunks(messages: &[Message], budget_tokens: u64) -> Vec<Vec<Message>> {
-    let budget_tokens = budget_tokens.max(1);
-    let budget_bytes = (budget_tokens * 4) as usize;
-    let mut chunks = Vec::new();
-    let mut current_chunk: Vec<Message> = Vec::new();
-    let mut used_tokens = 0u64;
-
+/// Renders summary source as plain text, retaining role labels and tool call details.
+pub fn render_summary_source(messages: &[Message]) -> String {
+    let mut transcript = String::new();
     for message in messages {
-        let msg_bytes = message_bytes(message);
-        let msg_tokens = estimate_bytes_as_tokens(msg_bytes);
-
-        if msg_tokens <= budget_tokens {
-            if !current_chunk.is_empty() && used_tokens + msg_tokens > budget_tokens {
-                chunks.push(std::mem::take(&mut current_chunk));
-                used_tokens = 0;
-            }
-            current_chunk.push(message.clone());
-            used_tokens += msg_tokens;
-        } else {
-            if !current_chunk.is_empty() {
-                chunks.push(std::mem::take(&mut current_chunk));
-                used_tokens = 0;
-            }
-            let parts = split_oversized_message(message, budget_bytes);
-            for part in parts {
-                let part_tokens = estimate_bytes_as_tokens(message_bytes(&part));
-                if !current_chunk.is_empty() && used_tokens + part_tokens > budget_tokens {
-                    chunks.push(std::mem::take(&mut current_chunk));
-                    used_tokens = 0;
+        match message {
+            Message::User(text) => transcript.push_str(&format!("User: {text}\n")),
+            Message::Nudge(text) => transcript.push_str(&format!("System note: {text}\n")),
+            Message::Assistant { text, tool_calls } => {
+                transcript.push_str(&format!("Assistant: {text}"));
+                for call in tool_calls {
+                    transcript.push_str(&format!(
+                        "\nTool call {}: {} {}",
+                        call.id, call.name, call.args_json
+                    ));
                 }
-                current_chunk.push(part);
-                used_tokens += part_tokens;
+                transcript.push('\n');
+            }
+            Message::Observation {
+                call_id, output, ..
+            } => {
+                transcript.push_str(&format!("Tool result {call_id}: {output}\n"));
             }
         }
     }
-    if !current_chunk.is_empty() {
-        chunks.push(current_chunk);
-    }
-    chunks
+    transcript
 }
 
-fn split_oversized_message(message: &Message, max_bytes: usize) -> Vec<Message> {
-    let max_bytes = max_bytes.max(1);
-    match message {
-        Message::Observation {
-            call_id,
-            output,
-            is_error,
-        } => {
-            let mut parts = Vec::new();
-            let mut start = 0;
-            while start < output.len() {
-                let mut end = (start + max_bytes).min(output.len());
-                while !output.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if end == start {
-                    end = output[start..]
-                        .chars()
-                        .next()
-                        .map(|c| start + c.len_utf8())
-                        .unwrap_or(output.len());
-                }
-                parts.push(Message::Observation {
-                    call_id: call_id.clone(),
-                    output: output[start..end].to_string(),
-                    is_error: *is_error,
-                });
-                start = end;
-            }
-            parts
-        }
-        Message::User(text) => split_text(text, max_bytes)
-            .into_iter()
-            .map(Message::User)
-            .collect(),
-        Message::Nudge(text) => split_text(text, max_bytes)
-            .into_iter()
-            .map(Message::Nudge)
-            .collect(),
-        Message::Assistant { text, tool_calls } => {
-            if text.len() > max_bytes {
-                let text_parts = split_text(text, max_bytes);
-                let num_parts = text_parts.len();
-                text_parts
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, t)| Message::Assistant {
-                        text: t,
-                        tool_calls: if i + 1 == num_parts {
-                            tool_calls.clone()
-                        } else {
-                            Vec::new()
-                        },
-                    })
-                    .collect()
-            } else {
-                vec![message.clone()]
-            }
-        }
-    }
+/// Splits rendered source into bounded plain-text user fragments. Consumers must
+/// use their text verbatim rather than render the fragments as role messages again.
+pub fn summary_chunks(messages: &[Message], budget_tokens: u64) -> Vec<Vec<Message>> {
+    let budget_bytes = usize::try_from(budget_tokens.max(1))
+        .unwrap_or(usize::MAX)
+        .saturating_mul(4);
+    split_text(&render_summary_source(messages), budget_bytes)
+        .into_iter()
+        .map(|text| vec![Message::User(text)])
+        .collect()
 }
 
 fn split_text(text: &str, max_bytes: usize) -> Vec<String> {
@@ -363,8 +296,7 @@ mod tests {
                 estimate_tokens(chunk)
             );
         }
-        let rejoined: Vec<Message> = chunks.into_iter().flatten().collect();
-        assert_eq!(rejoined, middle, "chunks must cover the middle in order");
+        assert_eq!(chunk_text(&chunks), render_summary_source(&middle));
     }
 
     #[test]
@@ -385,17 +317,67 @@ mod tests {
                 estimate_tokens(chunk)
             );
         }
-        let huge_reconstructed: String = chunks
+        assert_eq!(chunk_text(&chunks), render_summary_source(&middle));
+    }
+
+    fn chunk_text(chunks: &[Vec<Message>]) -> String {
+        chunks
             .iter()
-            .flat_map(|c| c.iter())
-            .filter_map(|m| match m {
-                Message::Observation {
-                    call_id, output, ..
-                } if call_id == "big" => Some(output.as_str()),
-                _ => None,
+            .flatten()
+            .map(|message| match message {
+                Message::User(text) => text.as_str(),
+                _ => panic!("summary chunks must contain plain text fragments"),
             })
-            .collect();
-        assert_eq!(huge_reconstructed, "x".repeat(40_000));
+            .collect()
+    }
+
+    #[test]
+    fn test_summary_chunks_split_oversized_tool_arguments() {
+        let middle = vec![Message::Assistant {
+            text: "calling tool".to_string(),
+            tool_calls: vec![crate::react::ToolCall {
+                id: "call-id".to_string(),
+                name: "tool-name".to_string(),
+                args_json: "x".repeat(40_000),
+            }],
+        }];
+        let chunks = summary_chunks(&middle, 100);
+        assert!(chunks.len() > 100);
+        assert!(chunks.iter().all(|chunk| estimate_tokens(chunk) <= 100));
+        let rendered = chunk_text(&chunks);
+        assert_eq!(rendered, render_summary_source(&middle));
+        assert!(rendered.contains("Tool call call-id: tool-name "));
+        assert!(rendered.ends_with(&format!("{}\n", "x".repeat(40_000))));
+    }
+
+    #[test]
+    fn test_summary_chunks_budget_includes_labels_and_call_ids() {
+        let middle = vec![
+            assistant(&"id".repeat(100)),
+            observation(&"id".repeat(100), "ok"),
+        ];
+        let chunks = summary_chunks(&middle, 4);
+        assert!(chunks.len() > 20);
+        assert!(chunks.iter().all(|chunk| estimate_tokens(chunk) <= 4));
+        assert_eq!(chunk_text(&chunks), render_summary_source(&middle));
+        assert!(chunk_text(&chunks).contains("Tool result "));
+    }
+
+    #[test]
+    fn test_summary_budget_reserves_room_for_a_growing_summary() {
+        let window = 3_000;
+        let budget = summary_budget(window, "");
+        assert_eq!(
+            budget,
+            summary_budget(window, &"x".repeat(MAX_SUMMARY_BYTES))
+        );
+        assert!(
+            budget
+                + estimate_bytes_as_tokens(MAX_SUMMARY_BYTES)
+                + SUMMARY_PROMPT_OVERHEAD_TOKENS
+                + u64::from(SUMMARY_MAX_TOKENS)
+                <= u64::from(window)
+        );
     }
 
     #[test]

@@ -210,37 +210,16 @@ mod component {
         }
 
         fn summarize(&mut self, history: &[react::Message]) -> Result<String, String> {
-            let mut transcript = String::new();
-            for msg in history {
-                match msg {
-                    react::Message::User(text) => {
-                        transcript.push_str("User: ");
-                        transcript.push_str(text);
-                        transcript.push('\n');
+            let transcript: String = history
+                .iter()
+                .map(|message| match message {
+                    // Compaction has already rendered and bounded these fragments.
+                    react::Message::User(text) => text.clone(),
+                    other => {
+                        ::molecule::compaction::render_summary_source(std::slice::from_ref(other))
                     }
-                    react::Message::Nudge(text) => {
-                        transcript.push_str("System note: ");
-                        transcript.push_str(text);
-                        transcript.push('\n');
-                    }
-                    react::Message::Assistant { text, tool_calls } => {
-                        transcript.push_str("Assistant: ");
-                        transcript.push_str(text);
-                        for call in tool_calls {
-                            transcript.push_str(&format!(
-                                "\nTool call {}: {} {}",
-                                call.id, call.name, call.args_json
-                            ));
-                        }
-                        transcript.push('\n');
-                    }
-                    react::Message::Observation {
-                        call_id, output, ..
-                    } => {
-                        transcript.push_str(&format!("Tool result {call_id}: {output}\n"));
-                    }
-                }
-            }
+                })
+                .collect();
             let messages = vec![
                 model_types::Message {
                     role: model_types::Role::System,
