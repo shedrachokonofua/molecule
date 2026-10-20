@@ -299,6 +299,7 @@ pub fn run_with_control(
     let mut plan: Option<String> = None;
     let mut retries_left = 1usize;
     let mut compaction = Compaction::default();
+    let mut canceled = false;
 
     for _turn in 0..config.bounds.max_turns {
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
@@ -366,6 +367,7 @@ pub fn run_with_control(
                 sink,
                 plan: &mut plan,
                 control,
+                canceled: &mut canceled,
             },
             &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
         );
@@ -387,6 +389,9 @@ pub fn run_with_control(
                 StuckAction::Nudge => nudge = true,
                 StuckAction::None => {}
             }
+        }
+        if canceled {
+            return finish(Status::Canceled, String::new(), history);
         }
         if out_of_time {
             return finish(Status::Deadline, String::new(), history);
@@ -529,6 +534,7 @@ struct Gate<'a> {
     sink: &'a mut dyn EventSink,
     plan: &'a mut Option<String>,
     control: &'a mut dyn ControlSource,
+    canceled: &'a mut bool,
 }
 
 fn run_one(
@@ -543,9 +549,13 @@ fn run_one(
     match gate.policy.check(call) {
         Verdict::Deny(reason) => return (tools::cap_result(&reason), true),
         Verdict::Ask(id) => match await_approval(&id, gate.control, can_run) {
-            Some(true) => {}
-            Some(false) => return ("approval denied".to_string(), true),
-            None => return ("approval timed out".to_string(), true),
+            Decision::Approved => {}
+            Decision::Denied => return ("approval denied".to_string(), true),
+            Decision::TimedOut => return ("approval timed out".to_string(), true),
+            Decision::Canceled => {
+                *gate.canceled = true;
+                return ("run canceled while awaiting approval".to_string(), true);
+            }
         },
         Verdict::Allow => {}
     }
@@ -567,23 +577,38 @@ fn run_one(
     }
 }
 
-/// Polls for the decision on `id` until one arrives or `can_run` refuses. Returns
-/// `None` when the deadline passes first, so the call never runs undecided.
+/// How an `ask` was resolved. Only `Approved` lets the call run.
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Approved,
+    Denied,
+    TimedOut,
+    Canceled,
+}
+
+/// Polls for the decision on `id` until one arrives, the run is canceled, or
+/// `can_run` refuses. A cancel is reported, not discarded, so the run stops.
 fn await_approval(
     id: &str,
     control: &mut dyn ControlSource,
     can_run: &mut dyn FnMut() -> bool,
-) -> Option<bool> {
+) -> Decision {
     loop {
         for msg in control.poll() {
-            if let Control::Approval { id: got, approved } = msg
-                && got == id
-            {
-                return Some(approved);
+            match msg {
+                Control::Approval { id: got, approved } if got == id => {
+                    return if approved {
+                        Decision::Approved
+                    } else {
+                        Decision::Denied
+                    };
+                }
+                Control::Cancel(_) => return Decision::Canceled,
+                _ => {}
             }
         }
         if !can_run() {
-            return None;
+            return Decision::TimedOut;
         }
     }
 }
@@ -1608,12 +1633,21 @@ mod loop_tests {
         );
     }
 
+    /// Hands out `batches` one per poll. Polling past the script fails the test,
+    /// so a wait that never gets its decision ends in a clear failure, not a hang.
     struct Scripted {
         batches: VecDeque<Vec<Control>>,
+        polls: u32,
     }
 
     impl ControlSource for Scripted {
         fn poll(&mut self) -> Vec<Control> {
+            self.polls += 1;
+            assert!(
+                self.polls <= 1_000,
+                "control was polled {} times with the script exhausted",
+                self.polls
+            );
             self.batches.pop_front().unwrap_or_default()
         }
     }
@@ -1633,6 +1667,7 @@ mod loop_tests {
         let mut sink = Recorder::default();
         let mut control = Scripted {
             batches: VecDeque::from([vec![], vec![Control::Steer("use cargo".to_string())]]),
+            polls: 0,
         };
         let config = RunConfig {
             bounds: bounds(5),
@@ -1672,6 +1707,7 @@ mod loop_tests {
         let mut sink = Recorder::default();
         let mut control = Scripted {
             batches: VecDeque::from([vec![], vec![Control::Cancel("enough".to_string())]]),
+            polls: 0,
         };
         let config = RunConfig {
             bounds: bounds(5),
@@ -1716,6 +1752,7 @@ mod loop_tests {
                     approved: true,
                 }],
             ]),
+            polls: 0,
         };
         let config = RunConfig {
             bounds: bounds(5),
@@ -1763,6 +1800,7 @@ mod loop_tests {
                     approved: false,
                 }],
             ]),
+            polls: 0,
         };
         let config = RunConfig {
             bounds: bounds(5),
@@ -2031,6 +2069,51 @@ mod loop_tests {
         assert!(out.history.iter().any(|m| matches!(
             m,
             Message::Observation { output, .. } if output == crate::compaction::STUB_TEXT
+        )));
+    }
+
+    #[test]
+    fn test_cancel_during_an_approval_wait_is_not_lost() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("never")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([
+                vec![],
+                vec![Control::Cancel("stop now".to_string())],
+            ]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Canceled);
+        assert!(!out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, .. } if output == "ran run_tests"
         )));
     }
 
