@@ -219,6 +219,13 @@ fn read_bulk_turn(id: &str) -> ScriptedTurn {
     call_turn(id, "read_file", r#"{"path":"/work/bulk.txt"}"#)
 }
 
+/// A `write_file` turn whose arguments carry about 4,000 bytes. Stubbing replaces
+/// only tool outputs, so this bulk stays in the history and reaches the fold threshold.
+fn write_bulk_args_turn(id: &str, path: &str) -> ScriptedTurn {
+    let args = serde_json::json!({ "path": path, "content": "x".repeat(4_000) }).to_string();
+    call_turn(id, "write_file", &args)
+}
+
 /// Writes the 4,000-byte file the compaction tests read.
 fn write_bulk(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::write(dir.join("bulk.txt"), "x".repeat(4_000))
@@ -275,16 +282,15 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
-    // 85% of 12,000 tokens is 40,800 bytes, which the reads cross on the sixteenth
-    // turn. The fold's summary call is tool-free and takes the next scripted turn,
-    // so that turn is text; the run then ends on a clean answer.
+    // 85% of 12,000 tokens is 40,800 bytes. The writes' arguments reach that
+    // mark on the eleventh call; the fold's summary call takes the next scripted
+    // turn, so the summary is scripted there, and the final answer comes last.
     let model = ScriptedModel::new(
-        (0..16)
-            .map(|i| read_bulk_turn(&format!("c{i}")))
-            .chain([
-                text_turn("earlier: read bulk.txt repeatedly"),
-                text_turn("done"),
-            ])
+        (0..10)
+            .map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt"))
+            .chain([text_turn("earlier: wrote out.txt repeatedly")])
+            .chain((10..16).map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt")))
+            .chain([text_turn("done")])
             .collect(),
     );
     let host = host_with(model.clone())?;
@@ -311,7 +317,7 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
     assert!(
         after_fold.iter().any(|m| m
             .content
-            .contains("Summary of earlier work: earlier: read bulk.txt repeatedly")),
+            .contains("Summary of earlier work: earlier: wrote out.txt repeatedly")),
         "past eighty-five percent, the middle is replaced by the summary"
     );
     Ok(())

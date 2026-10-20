@@ -2533,6 +2533,36 @@ mod loop_tests {
     }
 
     #[test]
+    fn test_a_fold_with_no_middle_turns_makes_no_summary_call() {
+        let mut model = BulkyModel {
+            turns: VecDeque::new(),
+            summaries: 0,
+        };
+        let mut history = vec![
+            Message::User("task".to_string()),
+            Message::Assistant {
+                text: "x".repeat(44_000),
+                tool_calls: Vec::new(),
+            },
+            Message::User("next".to_string()),
+        ];
+        let mut compaction = Compaction::default();
+        let bounds = Bounds {
+            max_turns: 1,
+            deadline_ms: u64::MAX,
+            context_window: 12_000,
+        };
+
+        compact_if_needed(&mut history, bounds, &mut model, &mut compaction)
+            .expect("a fold with no middle cannot fail");
+
+        assert_eq!(
+            model.summaries, 0,
+            "a history whose recent window already holds every turn has no middle to summarize"
+        );
+    }
+
+    #[test]
     fn test_a_run_in_the_stub_band_stubs_without_summarizing() {
         let read = |id: &str| Turn {
             text: String::new(),
