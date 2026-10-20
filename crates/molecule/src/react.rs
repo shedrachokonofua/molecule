@@ -521,7 +521,9 @@ fn compact_if_needed(
             let middle_end = crate::compaction::recent_start(history, window);
             let budget = crate::compaction::summary_budget(window);
             let mut summary = compaction.summary.clone();
-            for chunk in crate::compaction::summary_chunks(&history[middle_start..middle_end], budget) {
+            for chunk in
+                crate::compaction::summary_chunks(&history[middle_start..middle_end], budget)
+            {
                 let mut request = Vec::with_capacity(chunk.len() + 1);
                 request.push(Message::Nudge(format!("Summary so far: {summary}")));
                 request.extend(chunk.iter().cloned());
@@ -1833,7 +1835,12 @@ mod loop_tests {
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([vec![], vec![], vec![], vec![Control::Steer("use cargo".to_string())]]),
+            batches: VecDeque::from([
+                vec![],
+                vec![],
+                vec![],
+                vec![Control::Steer("use cargo".to_string())],
+            ]),
             polls: 0,
         };
         let config = RunConfig {
@@ -1873,7 +1880,12 @@ mod loop_tests {
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([vec![], vec![], vec![], vec![Control::Cancel("enough".to_string())]]),
+            batches: VecDeque::from([
+                vec![],
+                vec![],
+                vec![],
+                vec![Control::Cancel("enough".to_string())],
+            ]),
             polls: 0,
         };
         let config = RunConfig {
@@ -2070,7 +2082,13 @@ mod loop_tests {
         };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([vec![], vec![], vec![], vec![], vec![Control::Cancel("stop now".to_string())]]),
+            batches: VecDeque::from([
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![Control::Cancel("stop now".to_string())],
+            ]),
             polls: 0,
         };
         let config = RunConfig {
@@ -2186,7 +2204,12 @@ mod loop_tests {
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([vec![], vec![], vec![], vec![Control::Cancel("stop now".to_string())]]),
+            batches: VecDeque::from([
+                vec![],
+                vec![],
+                vec![],
+                vec![Control::Cancel("stop now".to_string())],
+            ]),
             polls: 0,
         };
         let config = RunConfig {
@@ -2683,7 +2706,9 @@ mod loop_tests {
             let tokens = crate::compaction::estimate_tokens(history);
             self.summary_requests.push(tokens);
             if tokens > self.limit_tokens {
-                return Err(format!("summary request of {tokens} tokens exceeds the window"));
+                return Err(format!(
+                    "summary request of {tokens} tokens exceeds the window"
+                ));
             }
             Ok("read three large files".to_string())
         }
@@ -2759,7 +2784,10 @@ mod loop_tests {
             out.answer
         );
         assert!(
-            model.summary_requests.iter().all(|&t| t <= u64::from(window)),
+            model
+                .summary_requests
+                .iter()
+                .all(|&t| t <= u64::from(window)),
             "every summary request must fit the window, got {:?}",
             model.summary_requests
         );
@@ -3229,7 +3257,8 @@ mod loop_tests {
         );
         assert_eq!(first_out.status, Status::Completed);
 
-        let stored = SessionState::decode(&first_out.session.encode()).expect("session round-trips");
+        let stored =
+            SessionState::decode(&first_out.session.encode()).expect("session round-trips");
         let mut second = ScriptedModel {
             turns: VecDeque::from([final_turn("second done")]),
             seen: Vec::new(),
@@ -3255,10 +3284,12 @@ mod loop_tests {
         );
 
         assert_eq!(out.status, Status::Completed);
-        let resumed_sees_the_answer = second.seen[0].iter().any(|m| matches!(
-            m,
-            Message::Assistant { text, .. } if text == "first done"
-        ));
+        let resumed_sees_the_answer = second.seen[0].iter().any(|m| {
+            matches!(
+                m,
+                Message::Assistant { text, .. } if text == "first done"
+            )
+        });
         assert!(
             resumed_sees_the_answer,
             "the answer a completed run gave must be in the session the resumed model reads"

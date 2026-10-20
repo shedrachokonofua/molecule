@@ -377,10 +377,7 @@ async fn test_steering_mid_run_appends_a_user_message_before_the_next_call() -> 
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
-    let model = ScriptedModel::new(vec![
-        call_turn("c0", "probe", "{}"),
-        text_turn("ok"),
-    ]);
+    let model = ScriptedModel::new(vec![call_turn("c0", "probe", "{}"), text_turn("ok")]);
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let provider = BlockingProbe {
