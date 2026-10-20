@@ -1,0 +1,5 @@
+   Compiling molecule v0.1.0 (/workspace/crates/molecule)
+   Compiling molecule-agent v0.1.0 (/workspace/agents/molecule-agent)
+    Finished `release` profile [optimized] target(s) in 35.46s
+built target/components/molecule-agent.wasm (6716105 bytes)
+AGENT_BUILD_EXIT=0
