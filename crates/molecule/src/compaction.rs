@@ -14,17 +14,34 @@ use crate::react::Message;
 /// the transcript, so the call and its result stay paired.
 pub const STUB_TEXT: &str = "[output elided to save context]";
 
-/// Index of the first message in the recent window: the last
-/// `MIN_RECENT_TURNS` messages, or more if that is the larger share of the
-/// window. The task (index 0) is never part of the middle.
-fn recent_start(history: &[Message]) -> usize {
-    history.len().saturating_sub(MIN_RECENT_TURNS * 2)
+/// Index of the first message in the recent window: the newest messages that fit
+/// in [`RECENT_FRACTION`] of the window, and at least the last `MIN_RECENT_TURNS`
+/// turns. The window starts on an assistant call, never on an observation, so a
+/// result is never separated from its call. The task (index 0) is never part of
+/// the middle.
+fn recent_start(history: &[Message], window: u32) -> usize {
+    let budget = (f64::from(window) * RECENT_FRACTION * BYTES_PER_TOKEN) as usize;
+    let floor = history.len().saturating_sub(MIN_RECENT_TURNS * 2).max(1);
+    let mut start = history.len();
+    let mut used = 0usize;
+    while start > 1 {
+        let bytes = message_bytes(&history[start - 1]);
+        if start - 1 < floor && used + bytes > budget {
+            break;
+        }
+        used += bytes;
+        start -= 1;
+    }
+    while start > 1 && matches!(history[start], Message::Observation { .. }) {
+        start -= 1;
+    }
+    start
 }
 
 /// Replaces the output of every observation in the middle with [`STUB_TEXT`].
 /// The task and the recent window are left verbatim.
-pub fn stub_middle(history: &[Message]) -> Vec<Message> {
-    let start = recent_start(history);
+pub fn stub_middle(history: &[Message], window: u32) -> Vec<Message> {
+    let start = recent_start(history, window);
     history
         .iter()
         .enumerate()
@@ -43,14 +60,16 @@ pub fn stub_middle(history: &[Message]) -> Vec<Message> {
 
 /// Replaces the middle of the history with one summary note. The task and the
 /// recent window stay verbatim.
-pub fn fold_middle(history: &[Message], summary: &str) -> Vec<Message> {
-    let start = recent_start(history);
+pub fn fold_middle(history: &[Message], summary: &str, window: u32) -> Vec<Message> {
+    let start = recent_start(history, window);
     let mut folded = Vec::with_capacity(history.len());
     if let Some(task) = history.first() {
         folded.push(task.clone());
     }
     if start > 1 {
-        folded.push(Message::Nudge(format!("Summary of earlier work: {summary}")));
+        folded.push(Message::Nudge(format!(
+            "Summary of earlier work: {summary}"
+        )));
     }
     folded.extend(history[start.max(1)..].iter().cloned());
     folded
@@ -87,6 +106,9 @@ pub fn pressure(used: u64, window: u64) -> Pressure {
         Pressure::None
     }
 }
+
+/// Bytes per token in the rough estimate used for every threshold.
+const BYTES_PER_TOKEN: f64 = 4.0;
 
 /// Rough token count of a history: about four bytes per token, rounded up.
 pub fn estimate_tokens(history: &[Message]) -> u64 {
@@ -149,7 +171,7 @@ mod tests {
     #[test]
     fn test_stubbing_replaces_bulky_middle_outputs_and_keeps_the_task_and_tail() {
         let history = long_history(4, 4_000);
-        let stubbed = stub_middle(&history);
+        let stubbed = stub_middle(&history, 10_000);
 
         assert_eq!(stubbed[0], Message::User("the task".to_string()));
         assert!(stubbed.iter().any(|m| matches!(
@@ -166,7 +188,7 @@ mod tests {
     #[test]
     fn test_stubbing_keeps_the_call_ids_so_the_transcript_stays_paired() {
         let history = long_history(2, 4_000);
-        let stubbed = stub_middle(&history);
+        let stubbed = stub_middle(&history, 10_000);
         let ids: Vec<&str> = stubbed
             .iter()
             .filter_map(|m| match m {
@@ -180,7 +202,7 @@ mod tests {
     #[test]
     fn test_fold_drops_the_oldest_middle_turns_into_the_summary() {
         let history = long_history(6, 4_000);
-        let folded = fold_middle(&history, "earlier: read six files");
+        let folded = fold_middle(&history, "earlier: read six files", 10_000);
 
         assert_eq!(folded[0], Message::User("the task".to_string()));
         assert_eq!(
@@ -194,9 +216,39 @@ mod tests {
     #[test]
     fn test_fold_keeps_the_recent_window_verbatim() {
         let history = long_history(6, 4_000);
-        let folded = fold_middle(&history, "summary");
+        let folded = fold_middle(&history, "summary", 10_000);
         let tail = &history[history.len() - 4..];
         assert!(folded.ends_with(tail));
+    }
+
+    #[test]
+    fn test_recent_window_holds_thirty_percent_of_the_window() {
+        // 30% of 12,000 tokens is 14,400 bytes: the 52-byte tail and three 4,000-byte
+        // turns fit, a fourth does not.
+        let history = long_history(10, 4_000);
+        let stubbed = stub_middle(&history, 12_000);
+
+        let verbatim_bulk = stubbed
+            .iter()
+            .filter(|m| matches!(m, Message::Observation { output, .. } if output.len() == 4_000))
+            .count();
+        assert_eq!(verbatim_bulk, 3);
+    }
+
+    #[test]
+    fn test_recent_window_is_the_newest_turns_that_fit_and_starts_on_a_call() {
+        let history = long_history(10, 4_000);
+        let folded = fold_middle(&history, "summary", 12_000);
+
+        assert_eq!(
+            folded.len(),
+            2 + (history.len() - 15),
+            "the task, the summary, then the window from index 15"
+        );
+        assert!(
+            matches!(folded[2], Message::Assistant { .. }),
+            "the window begins on a call, so no result is orphaned"
+        );
     }
 
     #[test]

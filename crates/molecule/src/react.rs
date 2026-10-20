@@ -316,16 +316,23 @@ pub fn run_resumed(
     let mut retries_left = 1usize;
     let mut compaction = Compaction::default();
     let mut canceled = false;
+    let mut inbox: Vec<Control> = Vec::new();
+    let mut steers: Vec<String> = Vec::new();
 
     for _turn in 0..config.bounds.max_turns {
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
             return finish(Status::Deadline, String::new(), history, &compaction);
         }
-        if let Some(status) = drain_control(control, &mut history) {
+        if let Some(status) = drain_control(control, &mut history, &mut inbox) {
             return finish(status, String::new(), history, &compaction);
         }
         if let Err(e) = compact_if_needed(&mut history, config.bounds, model, &mut compaction) {
-            return finish(Status::Failed, format!("compaction error: {e}"), history, &compaction);
+            return finish(
+                Status::Failed,
+                format!("compaction error: {e}"),
+                history,
+                &compaction,
+            );
         }
 
         let mut coalescer = DeltaCoalescer::default();
@@ -350,7 +357,14 @@ pub fn run_resumed(
         }
         let turn = match turn {
             Ok(turn) => turn,
-            Err(e) => return finish(Status::Failed, format!("model error: {e}"), history, &compaction),
+            Err(e) => {
+                return finish(
+                    Status::Failed,
+                    format!("model error: {e}"),
+                    history,
+                    &compaction,
+                );
+            }
         };
 
         if turn.tool_calls.is_empty() {
@@ -383,6 +397,8 @@ pub fn run_resumed(
                 sink,
                 plan: &mut plan,
                 control,
+                inbox: &mut inbox,
+                steers: &mut steers,
                 canceled: &mut canceled,
             },
             &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
@@ -406,6 +422,7 @@ pub fn run_resumed(
                 StuckAction::None => {}
             }
         }
+        history.extend(steers.drain(..).map(Message::User));
         if canceled {
             return finish(Status::Canceled, String::new(), history, &compaction);
         }
@@ -451,7 +468,7 @@ fn compact_if_needed(
         crate::compaction::Pressure::None => Ok(()),
         crate::compaction::Pressure::Stub => {
             if !compaction.stubbed {
-                *history = crate::compaction::stub_middle(history);
+                *history = crate::compaction::stub_middle(history, bounds.context_window);
                 compaction.stubbed = true;
             }
             Ok(())
@@ -459,7 +476,7 @@ fn compact_if_needed(
         crate::compaction::Pressure::Fold => {
             if !compaction.folded {
                 let summary = model.summarize(history)?;
-                *history = crate::compaction::fold_middle(history, &summary);
+                *history = crate::compaction::fold_middle(history, &summary, bounds.context_window);
                 compaction.summary = summary;
                 compaction.folded = true;
             }
@@ -469,14 +486,18 @@ fn compact_if_needed(
 }
 
 /// Applies the control messages waiting now. A steer becomes a user message; a
-/// cancel ends the run. An approval that arrives with no `ask` waiting is dropped,
-/// since nothing is left to resolve.
-fn drain_control(control: &mut dyn ControlSource, history: &mut Vec<Message>) -> Option<Status> {
+/// cancel ends the run. An approval is kept in `inbox` until the `ask` it answers
+/// asks for it: the embedder may decide before the loop reaches the call.
+fn drain_control(
+    control: &mut dyn ControlSource,
+    history: &mut Vec<Message>,
+    inbox: &mut Vec<Control>,
+) -> Option<Status> {
     for msg in control.poll() {
         match msg {
             Control::Steer(text) => history.push(Message::User(text)),
             Control::Cancel(_) => return Some(Status::Canceled),
-            Control::Approval { .. } => {}
+            approval @ Control::Approval { .. } => inbox.push(approval),
         }
     }
     None
@@ -539,7 +560,7 @@ fn run_calls(
     let mut results: Vec<Option<(String, bool)>> = vec![None; calls.len()];
     for batch in plan_batches(calls, |name| gate.tools.is_read_only(name)) {
         for idx in batch {
-            if !can_run() {
+            if *gate.canceled || !can_run() {
                 return results;
             }
             results[idx] = Some(run_one(&calls[idx], &available, gate, can_run));
@@ -565,6 +586,8 @@ struct Gate<'a> {
     sink: &'a mut dyn EventSink,
     plan: &'a mut Option<String>,
     control: &'a mut dyn ControlSource,
+    inbox: &'a mut Vec<Control>,
+    steers: &'a mut Vec<String>,
     canceled: &'a mut bool,
 }
 
@@ -579,15 +602,17 @@ fn run_one(
     }
     match gate.policy.check(call) {
         Verdict::Deny(reason) => return (tools::cap_result(&reason), true),
-        Verdict::Ask(id) => match await_approval(&id, gate.control, can_run) {
-            Decision::Approved => {}
-            Decision::Denied => return ("approval denied".to_string(), true),
-            Decision::TimedOut => return ("approval timed out".to_string(), true),
-            Decision::Canceled => {
-                *gate.canceled = true;
-                return ("run canceled while awaiting approval".to_string(), true);
+        Verdict::Ask(id) => {
+            match await_approval(&id, gate.control, gate.inbox, gate.steers, can_run) {
+                Decision::Approved => {}
+                Decision::Denied => return ("approval denied".to_string(), true),
+                Decision::TimedOut => return ("approval timed out".to_string(), true),
+                Decision::Canceled => {
+                    *gate.canceled = true;
+                    return ("run canceled while awaiting approval".to_string(), true);
+                }
             }
-        },
+        }
         Verdict::Allow => {}
     }
     if call.name == tools::UPDATE_PLAN {
@@ -617,30 +642,48 @@ enum Decision {
     Canceled,
 }
 
-/// Polls for the decision on `id` until one arrives, the run is canceled, or
-/// `can_run` refuses. A cancel is reported, not discarded, so the run stops.
+/// Waits for the decision on `id`: first from `inbox`, where an early decision
+/// may already wait, then by polling until one arrives, the run is canceled, or
+/// `can_run` refuses. A cancel is reported, not discarded, so the run stops. A
+/// steer that arrives meanwhile is kept for the next step.
 fn await_approval(
     id: &str,
     control: &mut dyn ControlSource,
+    inbox: &mut Vec<Control>,
+    steers: &mut Vec<String>,
     can_run: &mut dyn FnMut() -> bool,
 ) -> Decision {
     loop {
+        if let Some(decision) = take_decision(id, inbox) {
+            return decision;
+        }
         for msg in control.poll() {
             match msg {
-                Control::Approval { id: got, approved } if got == id => {
-                    return if approved {
-                        Decision::Approved
-                    } else {
-                        Decision::Denied
-                    };
-                }
                 Control::Cancel(_) => return Decision::Canceled,
-                _ => {}
+                Control::Steer(text) => steers.push(text),
+                approval @ Control::Approval { .. } => inbox.push(approval),
             }
+        }
+        if let Some(decision) = take_decision(id, inbox) {
+            return decision;
         }
         if !can_run() {
             return Decision::TimedOut;
         }
+    }
+}
+
+/// Removes and returns the decision for `id` from `inbox`, if one is waiting.
+fn take_decision(id: &str, inbox: &mut Vec<Control>) -> Option<Decision> {
+    let at = inbox
+        .iter()
+        .position(|msg| matches!(msg, Control::Approval { id: got, .. } if got == id))?;
+    match inbox.remove(at) {
+        Control::Approval { approved: true, .. } => Some(Decision::Approved),
+        Control::Approval {
+            approved: false, ..
+        } => Some(Decision::Denied),
+        _ => None,
     }
 }
 
@@ -1855,6 +1898,110 @@ mod loop_tests {
         )));
     }
 
+    #[test]
+    fn test_approval_that_arrives_before_its_ask_still_resolves_it() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([vec![Control::Approval {
+                id: "id-run_tests".to_string(),
+                approved: true,
+            }]]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, is_error: false, .. } if output == "ran run_tests"
+        )));
+    }
+
+    #[test]
+    fn test_cancel_during_an_approval_stops_the_rest_of_the_turn() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                Turn {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "a".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{}".to_string(),
+                        },
+                        ToolCall {
+                            id: "b".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{\"n\":2}".to_string(),
+                        },
+                    ],
+                },
+                final_turn("never"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([vec![], vec![Control::Cancel("stop now".to_string())]]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Canceled);
+        assert_eq!(
+            policy.asks, 1,
+            "the second call of the turn must not even be asked about"
+        );
+    }
+
     fn run_steered(
         model: &mut ScriptedModel,
         tools: &mut Tools,
@@ -2008,7 +2155,10 @@ mod loop_tests {
         };
         let mut turns: VecDeque<Turn> = (0..12).map(|i| read(&format!("c{i}"))).collect();
         turns.push_back(final_turn("done"));
-        let mut model = BulkyModel { turns, summaries: 0 };
+        let mut model = BulkyModel {
+            turns,
+            summaries: 0,
+        };
         let mut tools = BulkyTools;
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
@@ -2068,7 +2218,10 @@ mod loop_tests {
         };
         let mut turns: VecDeque<Turn> = (0..8).map(|i| read(&format!("c{i}"))).collect();
         turns.push_back(final_turn("done"));
-        let mut model = BulkyModel { turns, summaries: 0 };
+        let mut model = BulkyModel {
+            turns,
+            summaries: 0,
+        };
         let mut tools = BulkyTools;
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
@@ -2125,10 +2278,7 @@ mod loop_tests {
         };
         let mut sink = Recorder::default();
         let mut control = Scripted {
-            batches: VecDeque::from([
-                vec![],
-                vec![Control::Cancel("stop now".to_string())],
-            ]),
+            batches: VecDeque::from([vec![], vec![Control::Cancel("stop now".to_string())]]),
             polls: 0,
         };
         let config = RunConfig {
@@ -2200,12 +2350,13 @@ mod loop_tests {
 
         assert_eq!(out.status, Status::Completed);
         assert_eq!(&out.history[..2], stored.as_slice());
-        assert_eq!(
-            out.history[2],
-            Message::User("second task".to_string())
-        );
+        assert_eq!(out.history[2], Message::User("second task".to_string()));
         let seen_first_call = &model.seen[0];
-        assert_eq!(seen_first_call.len(), 3, "the model sees stored turns plus the new input");
+        assert_eq!(
+            seen_first_call.len(),
+            3,
+            "the model sees stored turns plus the new input"
+        );
     }
 
     struct AskPolicy {
