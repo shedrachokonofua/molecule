@@ -173,3 +173,4 @@ async fn test_task_tool_is_absent_at_zero_depth() {
         "a run at depth 0 must never offer task"
     );
 }
+

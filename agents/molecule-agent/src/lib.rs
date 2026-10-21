@@ -17,7 +17,7 @@ mod component {
     use self::molecule::agent::events;
     use self::molecule::agent::types::{
         ActionSpace, Delta as WitDelta, DeltaKind as WitDeltaKind, Event, Outcome, Request,
-        Status as WitStatus,
+        Status as WitStatus, WorkspaceMode as WitWorkspaceMode,
     };
     use self::molecule::model::chat;
     use self::molecule::model::types as model_types;
@@ -44,7 +44,11 @@ mod component {
                 None => None,
             };
             let system = system_prompt_with_skills(&req.config.system_prompt);
-            let tools = tool_specs(req.config.action_space, req.config.plan);
+            let tools = tool_specs(
+                req.config.action_space,
+                req.config.plan,
+                req.config.limits.spawn_depth_remaining,
+            );
             let fixed_overhead_tokens = fixed_overhead_tokens(&system, &tools);
             let config = RunConfig {
                 bounds: Bounds {
@@ -68,6 +72,7 @@ mod component {
                     ::molecule::tools::Builtins::new(workspace(), std::sync::Arc::new(WitHost))
                 },
                 embedder: tool_call::list().into_iter().map(|t| t.name).collect(),
+                spawn_depth_remaining: req.config.limits.spawn_depth_remaining,
             };
             let mut policy = WitPolicy;
             let mut sink = WitSink;
@@ -297,7 +302,11 @@ mod component {
     /// Built-in tools are executed by the SDK's shell and file layer; embedder
     /// tools are forwarded to the host. `update_plan` is advertised only when the
     /// plan is enabled, since the loop refuses it otherwise.
-    fn tool_specs(action_space: ActionSpace, plan_enabled: bool) -> Vec<model_types::ToolSpec> {
+    fn tool_specs(
+        action_space: ActionSpace,
+        plan_enabled: bool,
+        spawn_depth_remaining: u32,
+    ) -> Vec<model_types::ToolSpec> {
         let bash_only = matches!(action_space, ActionSpace::Bash);
         let mut names: Vec<&str> = ::molecule::tools::builtin_names(bash_only).to_vec();
         if plan_enabled {
@@ -311,6 +320,15 @@ mod component {
                 parameters_json: builtin_parameters(name).to_string(),
             })
             .collect();
+        if let Some((name, description, parameters)) =
+            ::molecule::task::task_tool_spec(spawn_depth_remaining)
+        {
+            specs.push(model_types::ToolSpec {
+                name: name.to_string(),
+                description: description.to_string(),
+                parameters_json: parameters.to_string(),
+            });
+        }
         specs.extend(tool_call::list());
         specs
     }
@@ -412,6 +430,7 @@ mod component {
     struct WitTools {
         builtins: ::molecule::tools::Builtins,
         embedder: Vec<String>,
+        spawn_depth_remaining: u32,
     }
 
     impl ToolHost for WitTools {
@@ -422,6 +441,9 @@ mod component {
                 .iter()
                 .map(|n| n.to_string())
                 .collect();
+            if self.spawn_depth_remaining > 0 {
+                names.push(::molecule::task::TASK.to_string());
+            }
             names.extend(self.embedder.iter().cloned());
             names
         }
@@ -436,6 +458,60 @@ mod component {
             } else {
                 tool_call::invoke(&call.name, &call.args_json)
             }
+        }
+
+        fn is_fan_out(&self, name: &str) -> bool {
+            name == ::molecule::task::TASK
+        }
+
+        fn invoke_group(&mut self, calls: &[ToolCall]) -> Vec<(String, bool)> {
+            ::molecule::task::fan_out(&mut WitSubagents, calls)
+        }
+    }
+
+    /// Starts subagents through the host's `molecule:agent/spawn`. The host runs
+    /// each child in its own store, so the SDK's batch only has to spawn them all
+    /// before waiting on any.
+    struct WitSubagents;
+
+    struct WitChild(self::molecule::agent::spawn::Subagent);
+
+    impl ::molecule::task::ChildRun for WitChild {
+        fn wait(&mut self) -> Result<::molecule::task::SubagentOutcome, String> {
+            let outcome = self.0.wait()?;
+            Ok(::molecule::task::SubagentOutcome {
+                answer: outcome.answer,
+                status: match outcome.status {
+                    WitStatus::Completed => ::molecule::task::ChildStatus::Completed,
+                    WitStatus::Canceled => ::molecule::task::ChildStatus::Canceled,
+                    WitStatus::Failed => ::molecule::task::ChildStatus::Failed,
+                    WitStatus::Stuck => ::molecule::task::ChildStatus::Stuck,
+                },
+                usage: ::molecule::task::SubagentUsage {
+                    input_tokens: outcome.usage.input_tokens,
+                    output_tokens: outcome.usage.output_tokens,
+                },
+            })
+        }
+    }
+
+    impl ::molecule::task::SubagentHost for WitSubagents {
+        fn spawn(
+            &mut self,
+            request: &::molecule::task::TaskRequest,
+        ) -> Result<Box<dyn ::molecule::task::ChildRun>, String> {
+            let child = self::molecule::agent::spawn::spawn(&self::molecule::agent::types::SpawnRequest {
+                description: request.description.clone(),
+                prompt: request.prompt.clone(),
+                agent: request.agent.clone(),
+                workspace: Some(match request.workspace {
+                    ::molecule::task::WorkspaceKind::Shared => WitWorkspaceMode::Shared,
+                    ::molecule::task::WorkspaceKind::ReadOnly => WitWorkspaceMode::ReadOnly,
+                    ::molecule::task::WorkspaceKind::Scratch => WitWorkspaceMode::Scratch,
+                }),
+                subpath: None,
+            })?;
+            Ok(Box::new(WitChild(child)))
         }
     }
 
