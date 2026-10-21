@@ -34,9 +34,22 @@ const AGENT: &str = "molecule-agent.wasm";
 /// embedder is a general agent over the workspace.
 const DEFAULT_SYSTEM_PROMPT: &str = "You are a careful coding agent working in the workspace at /work. Use your tools to complete the task, verify your work, and answer concisely.";
 
-/// `molecule run`.
+/// `molecule`: a reference embedder for molecule agents.
 #[derive(Debug, Parser)]
-#[command(name = "molecule", version, about = "Run a molecule agent")]
+#[command(name = "molecule", version, about = "Run molecule agents")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum Command {
+    /// Run an agent on a task in a workspace.
+    Run(Args),
+}
+
+/// `molecule run`.
+#[derive(Debug, clap::Args)]
 pub struct Args {
     /// The task for the agent.
     pub task: String,
@@ -115,7 +128,9 @@ impl std::fmt::Display for ActionSpaceArg {
 
 /// Entry point: parse `argv`, run, exit nonzero when the run did not complete.
 pub fn run() -> anyhow::Result<()> {
-    let args = Args::parse();
+    let Cli {
+        command: Command::Run(args),
+    } = Cli::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -160,11 +175,18 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
     let agent_bytes = std::fs::read(&agent_path)?;
 
     let store = FileSessionStore {
-        path: args.session.as_ref().map(|path| path.clone()),
+        path: args.session.clone(),
     };
 
     let steer = Arc::new(StdinSteer::default());
     steer.spawn_reader();
+    let interrupt = Arc::new(Interrupt::default());
+    tokio::spawn(interrupt.clone().listen());
+
+    let control: Arc<dyn ControlSource> = Arc::new(Controls {
+        steer: steer.clone(),
+        interrupt: interrupt.clone(),
+    });
 
     let config = HostConfig::new(registry)
         .limits(Limits {
@@ -173,7 +195,7 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
         })
         .model_provider(provider)
         .event_sink(Arc::new(StderrSink::default()))
-        .control_source(steer)
+        .control_source(control)
         .policy_hook(Arc::new(Allow))
         .session_store(Arc::new(store.clone()));
     let host = Host::new(config);
@@ -207,23 +229,14 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
         session: store.load_latest(),
     };
 
-    let handle = Arc::new(host.run_agent(&agent_bytes, workspace, request));
-    tokio::spawn(handle_signals(handle.clone()));
-
-    let outcome = {
-        let joined = Arc::try_unwrap(handle).map_err(|_| {
-            anyhow::anyhow!("signal task still holds the run handle")
-        })?;
-        joined.join().await?
-    };
-    if !outcome.answer.is_empty() {
+    let handle = host.run_agent(&agent_bytes, workspace, request);
+    let outcome = handle.join().await?;
+    if matches!(outcome.status, Status::Completed) && !outcome.answer.is_empty() {
         let mut stdout = std::io::stdout().lock();
         writeln!(stdout, "{}", outcome.answer)?;
         stdout.flush()?;
     }
-    if !store.path.is_none() {
-        store.save_latest(&outcome.session)?;
-    }
+    store.save_latest(&outcome.session)?;
     if !matches!(outcome.status, Status::Completed) {
         eprintln!("run ended: {}", status_text(&outcome.status));
     }
@@ -269,6 +282,11 @@ pub struct FileSessionStore {
 }
 
 impl FileSessionStore {
+    /// A store backed by `path`, or no file at all when `None`.
+    pub fn new(path: Option<PathBuf>) -> Self {
+        Self { path }
+    }
+
     /// The blob stored by a previous run, if any.
     pub fn load_latest(&self) -> Option<Vec<u8>> {
         std::fs::read(self.path.as_ref()?).ok()
@@ -382,44 +400,59 @@ impl PolicyHook for Allow {
     }
 }
 
-/// Every stdin line becomes a steer, read on a blocking thread and drained by
-/// the agent's control poll.
+/// Stdin lines and the interrupt flag, handed to the run as one control source.
+/// The agent polls control only between steps, so a cancel is applied at the
+/// next step; the host's grace-period kill covers a step that never yields.
+struct Controls {
+    steer: Arc<StdinSteer>,
+    interrupt: Arc<Interrupt>,
+}
+
+#[async_trait::async_trait]
+impl ControlSource for Controls {
+    async fn poll(&self) -> Vec<Control> {
+        let mut out = self.steer.drain();
+        if self.interrupt.take_cancel() {
+            out.push(Control::Cancel("interrupted by user".to_string()));
+        }
+        out
+    }
+}
+
+/// Every stdin line becomes a steer. The reader is a detached thread, not a
+/// blocking task, so runtime shutdown never waits on a stdin that stays open.
 #[derive(Default)]
 struct StdinSteer {
-    pending: tokio::sync::Mutex<Vec<String>>,
+    pending: std::sync::Mutex<Vec<String>>,
 }
 
 impl StdinSteer {
-    /// Reads stdin lines for the whole run and queues each as a steer. EOF or
-    /// a read error just ends the stream.
     fn spawn_reader(self: &Arc<Self>) {
         let steer = self.clone();
-        tokio::task::spawn_blocking(move || {
+        std::thread::spawn(move || {
             use std::io::BufRead;
-            let stdin = std::io::stdin();
-            for line in stdin.lock().lines() {
-                match line {
-                    Ok(line) => {
-                        let line = line.trim().to_string();
-                        if !line.is_empty() {
-                            steer.push(line);
-                        }
-                    }
-                    Err(_) => break,
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                let line = line.trim().to_string();
+                if !line.is_empty() {
+                    steer.push(line);
                 }
             }
         });
     }
 
     fn push(&self, line: String) {
-        self.pending.blocking_lock().push(line);
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(line);
     }
-}
 
-#[async_trait::async_trait]
-impl ControlSource for StdinSteer {
-    async fn poll(&self) -> Vec<Control> {
-        let mut pending = self.pending.lock().await;
+    fn drain(&self) -> Vec<Control> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::take(&mut *pending)
             .into_iter()
             .map(Control::Steer)
@@ -427,22 +460,29 @@ impl ControlSource for StdinSteer {
     }
 }
 
-/// Ctrl-C cancels the run cooperatively: the host applies it at the next step
-/// and hard-kills after its grace period if the agent never yields. A second
-/// Ctrl-C kills outright.
-async fn handle_signals(handle: Arc<molecule_host::run::RunHandle>) {
-    let mut interrupts = 0u32;
-    loop {
-        if tokio::signal::ctrl_c().await.is_err() {
-            return;
+/// Ctrl-C: the first press asks the run to cancel, delivered through control;
+/// a second press kills the process, since a run stuck in a model stream has
+/// no step boundary to reach.
+#[derive(Default)]
+struct Interrupt {
+    presses: std::sync::atomic::AtomicU32,
+    cancel_delivered: std::sync::atomic::AtomicBool,
+}
+
+impl Interrupt {
+    async fn listen(self: Arc<Self>) {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if self.presses.fetch_add(1, Ordering::SeqCst) == 0 {
+                eprintln!("interrupted: canceling (press Ctrl-C again to kill)");
+            } else {
+                eprintln!("killed");
+                std::process::exit(130);
+            }
         }
-        interrupts += 1;
-        if interrupts == 1 {
-            eprintln!("interrupted: canceling (press Ctrl-C again to kill)");
-            handle.cancel("interrupted");
-        } else {
-            eprintln!("killed");
-            std::process::exit(130);
-        }
+    }
+
+    fn take_cancel(&self) -> bool {
+        self.presses.load(Ordering::SeqCst) > 0
+            && !self.cancel_delivered.swap(true, Ordering::SeqCst)
     }
 }

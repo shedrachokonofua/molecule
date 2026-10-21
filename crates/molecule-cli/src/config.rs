@@ -74,9 +74,8 @@ impl ModelConfig {
                 _ => return Ok(Self::default()),
             },
         };
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            anyhow::anyhow!("cannot read config file {}: {e}", path.display())
-        })?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("cannot read config file {}: {e}", path.display()))?;
         let file: ConfigFile = toml::from_str(&text)
             .map_err(|e| anyhow::anyhow!("cannot parse config file {}: {e}", path.display()))?;
         Ok(Self {
@@ -157,9 +156,11 @@ mod tests {
     fn test_an_explicit_missing_file_is_an_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let err = ModelConfig::load(Some(&dir.path().join("nope.toml")))
-            .err()
-            .expect("missing explicit file fails");
-        assert!(format!("{err:#}").contains("cannot read config file"), "{err:#}");
+            .expect_err("missing explicit file fails");
+        assert!(
+            format!("{err:#}").contains("cannot read config file"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -186,8 +187,7 @@ mod tests {
     fn test_a_missing_url_is_reported_as_such() {
         let err = ModelConfig::default()
             .require_url()
-            .err()
-            .expect("no url fails");
+            .expect_err("no url fails");
         assert!(format!("{err:#}").contains("--model"), "{err:#}");
     }
 

@@ -35,6 +35,10 @@ pub fn client() -> anyhow::Result<reqwest::Client> {
         .build()?)
 }
 
+/// Sent as the `model` field when no `--model-name` or config `name` is set;
+/// endpoints that serve a single model accept any name here.
+const DEFAULT_MODEL_NAME: &str = "default";
+
 /// Builds the provider `config` describes: `api` picks the dialect and the
 /// request shape, `api_key_env` names the environment variable holding the key.
 pub fn provider(
@@ -44,15 +48,19 @@ pub fn provider(
     model_name: Option<String>,
     api_key_env: Option<&str>,
 ) -> anyhow::Result<Arc<dyn ModelProvider>> {
-    let api_key = api_key_env
-        .map(std::env::var)
-        .transpose()
-        .map_err(|e| anyhow::anyhow!("api key environment variable: {e}"))?;
+    let api_key = match api_key_env {
+        Some(var) => Some(
+            std::env::var(var)
+                .map_err(|e| anyhow::anyhow!("api key environment variable {var}: {e}"))?,
+        ),
+        None => None,
+    };
+    let model_name = model_name.unwrap_or_else(|| DEFAULT_MODEL_NAME.to_string());
     let base = url.trim_end_matches('/');
     Ok(match api {
         crate::config::Api::Openai => Arc::new(OpenAi {
             endpoint: format!("{base}/chat/completions"),
-            model_name: model_name.unwrap_or_default(),
+            model_name,
             api_key,
             client,
         }),
@@ -64,7 +72,7 @@ pub fn provider(
             };
             Arc::new(Anthropic {
                 endpoint,
-                model_name: model_name.unwrap_or_default(),
+                model_name,
                 api_key,
                 client,
             })
@@ -104,8 +112,11 @@ impl ModelProvider for OpenAi {
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
-        let response = req.send().await?.error_for_status()?;
-        Ok(Box::new(SseStream::new(response.bytes_stream(), OpenAiWire)))
+        let response = check_status(req.send().await?).await?;
+        Ok(Box::new(SseStream::new(
+            response.bytes_stream(),
+            OpenAiWire,
+        )))
     }
 }
 
@@ -146,9 +157,23 @@ impl ModelProvider for Anthropic {
         if let Some(key) = &self.api_key {
             req = req.header("x-api-key", key);
         }
-        let response = req.send().await?.error_for_status()?;
-        Ok(Box::new(SseStream::new(response.bytes_stream(), AnthropicWire)))
+        let response = check_status(req.send().await?).await?;
+        Ok(Box::new(SseStream::new(
+            response.bytes_stream(),
+            AnthropicWire,
+        )))
     }
+}
+
+/// A non-success reply becomes an error carrying the endpoint's own message:
+/// the body is the only place a provider says why a request was refused.
+async fn check_status(response: reqwest::Response) -> anyhow::Result<reqwest::Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    anyhow::bail!("model endpoint returned {status}: {}", body.trim())
 }
 
 fn openai_tools(tools: &[ToolSpec]) -> serde_json::Value {
@@ -194,7 +219,8 @@ fn openai_messages(messages: &[Message]) -> serde_json::Value {
     serde_json::Value::Array(
         messages
             .iter()
-            .filter_map(|m| match m.role {
+            .filter_map(|m| {
+                match m.role {
                 Role::System => Some(serde_json::json!({ "role": "system", "content": m.content })),
                 Role::User => Some(serde_json::json!({ "role": "user", "content": m.content })),
                 Role::Assistant => {
@@ -227,6 +253,7 @@ fn openai_messages(messages: &[Message]) -> serde_json::Value {
                 Role::Tool => m.tool_call_id.as_ref().map(|id| {
                     serde_json::json!({ "role": "tool", "tool_call_id": id, "content": m.content })
                 }),
+            }
             })
             .collect(),
     )
@@ -337,7 +364,8 @@ impl Accumulated {
                 output_tokens: self.output_tokens,
             },
         }
-    }}
+    }
+}
 
 /// One dialect's event mapping. Stateless: the stream owns the accumulation.
 trait Wire: Send + Sync {
@@ -359,16 +387,16 @@ impl Wire for OpenAiWire {
         }
         if let Some(usage) = data.get("usage").filter(|u| !u.is_null()) {
             acc.input_tokens = usage.get("prompt_tokens").and_then(as_u64).unwrap_or(0);
-            acc.output_tokens = usage
-                .get("completion_tokens")
-                .and_then(as_u64)
-                .unwrap_or(0);
+            acc.output_tokens = usage.get("completion_tokens").and_then(as_u64).unwrap_or(0);
         }
         let Some(choice) = data.get("choices").and_then(|c| c.get(0)) else {
             return Mapped::Nothing;
         };
         let block = choice.get("index").and_then(as_u32).unwrap_or(0);
-        if let Some(calls) = choice.pointer("/delta/tool_calls").and_then(|c| c.as_array()) {
+        if let Some(calls) = choice
+            .pointer("/delta/tool_calls")
+            .and_then(|c| c.as_array())
+        {
             for call in calls {
                 let id = call.get("id").and_then(|v| v.as_str()).unwrap_or_default();
                 let name = call
@@ -563,20 +591,21 @@ struct SseEvent {
     data: serde_json::Value,
 }
 
-/// Incremental SSE frame splitter: bytes in, complete frames out.
+/// Incremental SSE frame splitter: bytes in, complete frames out. Bytes stay
+/// raw until a frame ends, so a multibyte character split across network
+/// chunks decodes intact.
 #[derive(Default)]
 struct SseParser {
-    buf: String,
+    buf: Vec<u8>,
     queue: std::collections::VecDeque<SseEvent>,
 }
 
 impl SseParser {
     fn feed(&mut self, bytes: &[u8]) {
-        self.buf.push_str(&String::from_utf8_lossy(bytes));
+        self.buf.extend_from_slice(bytes);
         while let Some(end) = find_frame_end(&self.buf) {
-            let frame = self.buf[..end].to_string();
-            self.buf.drain(..end);
-            if let Some(event) = parse_frame(&frame) {
+            let frame: Vec<u8> = self.buf.drain(..end).collect();
+            if let Some(event) = parse_frame(&String::from_utf8_lossy(&frame)) {
                 self.queue.push_back(event);
             }
         }
@@ -587,7 +616,7 @@ impl SseParser {
     fn flush(&mut self) {
         if !self.buf.is_empty() {
             let frame = std::mem::take(&mut self.buf);
-            if let Some(event) = parse_frame(&frame) {
+            if let Some(event) = parse_frame(&String::from_utf8_lossy(&frame)) {
                 self.queue.push_back(event);
             }
         }
@@ -600,13 +629,12 @@ impl SseParser {
 
 /// Index just past the first blank line — two adjacent line terminators — or
 /// `None` while the frame is still partial.
-fn find_frame_end(buf: &str) -> Option<usize> {
-    let bytes = buf.as_bytes();
+fn find_frame_end(buf: &[u8]) -> Option<usize> {
     let mut i = 0;
     let mut broke = false;
-    while i < bytes.len() {
-        let next = match bytes[i] {
-            b'\r' if bytes.get(i + 1) == Some(&b'\n') => i + 2,
+    while i < buf.len() {
+        let next = match buf[i] {
+            b'\r' if buf.get(i + 1) == Some(&b'\n') => i + 2,
             b'\r' | b'\n' => i + 1,
             _ => {
                 broke = false;
@@ -654,7 +682,7 @@ fn parse_frame(frame: &str) -> Option<SseEvent> {
 /// out. `finish` drains what is left, so a guest that never calls `next` still
 /// gets a completion.
 struct SseStream<W: Wire> {
-    bytes: stream::BoxStream<'static, anyhow::Result<Vec<u8>>>,
+    bytes: tokio::sync::Mutex<stream::BoxStream<'static, anyhow::Result<Vec<u8>>>>,
     parser: SseParser,
     wire: W,
     acc: Accumulated,
@@ -662,10 +690,6 @@ struct SseStream<W: Wire> {
     /// A failure the server ended the stream with, re-raised by `finish`.
     error: Option<anyhow::Error>,
 }
-
-// The pinned byte stream is Send but not Sync; the stream is only ever
-// driven from one task, which its Send+Sync bound on `W` already assumes.
-unsafe impl<W: Wire> Sync for SseStream<W> {}
 
 impl<W: Wire> SseStream<W> {
     fn new(
@@ -676,7 +700,7 @@ impl<W: Wire> SseStream<W> {
             .map(|chunk| chunk.map(|b| b.to_vec()).map_err(Into::into))
             .boxed();
         Self {
-            bytes,
+            bytes: tokio::sync::Mutex::new(bytes),
             parser: SseParser::default(),
             wire,
             acc: Accumulated::default(),
@@ -685,12 +709,13 @@ impl<W: Wire> SseStream<W> {
         }
     }
 
-    /// Next mapped event, buffering bytes until one frame is complete.
+    /// Next event, buffering bytes until one frame is complete.
     async fn next_event(&mut self) -> anyhow::Result<Option<SseEvent>> {
         if let Some(event) = self.parser.pop() {
             return Ok(Some(event));
         }
-        while let Some(chunk) = self.bytes.next().await {
+        let bytes = self.bytes.get_mut();
+        while let Some(chunk) = bytes.next().await {
             self.parser.feed(&chunk?);
             if let Some(event) = self.parser.pop() {
                 return Ok(Some(event));
@@ -763,7 +788,10 @@ mod tests {
     #[test]
     fn test_a_frame_split_across_chunks_reassembles_into_one_event() {
         let mut parser = SseParser::default();
-        assert!(feed(&mut parser, "data: {\"a\"").is_empty(), "partial frame yields nothing");
+        assert!(
+            feed(&mut parser, "data: {\"a\"").is_empty(),
+            "partial frame yields nothing"
+        );
         let events = feed(&mut parser, ": 1}\n\ndata: {\"b\": 2}\n\n");
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].1, serde_json::json!({ "a": 1 }));
@@ -819,14 +847,6 @@ mod tests {
         }
         let completion = stream.finish().await;
         (deltas, completion)
-    }
-
-    fn text(s: &str) -> ModelDelta {
-        ModelDelta {
-            block: 0,
-            kind: ModelDeltaKind::Text,
-            text: s.to_string(),
-        }
     }
 
     #[tokio::test]
@@ -963,7 +983,8 @@ data: {"type":"message_stop"}
 
     #[tokio::test]
     async fn test_anthropic_error_event_fails_the_completion() {
-        let sse = "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n";
+        let sse =
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n";
         let (_, completion) = run_wire(AnthropicWire, sse).await;
         let err = completion.expect_err("error event must fail");
         assert!(format!("{err:#}").contains("overloaded"), "{err:#}");
