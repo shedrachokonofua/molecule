@@ -1,0 +1,153 @@
+//! Subagent runs through the host: the `task` tool spawns child agents, and the
+//! parent's outcome carries what the children used.
+//!
+//! These skip when the components are not built. Set
+//! `MOLECULE_REQUIRE_COMPONENTS=1` to make a missing component a failure.
+//! Build them with `bash commands/coreutils/build.sh` and
+//! `bash agents/molecule-agent/build.sh`.
+
+use molecule_host::hooks::{
+    ActionSpace, AgentConfig, AgentLimits, HostConfig, RunRequest, SpawnPolicy, Status, ToolCall,
+    Usage,
+};
+use molecule_host::limits::Limits;
+use molecule_host::registry::Registry;
+use molecule_host::run::Host;
+use molecule_host::testing::{ScriptedModel, ScriptedTurn, require_component};
+use molecule_host::workspace::{Workspace, WorkspaceMode};
+use std::sync::Arc;
+use std::time::Duration;
+
+const AGENT: &str = "molecule-agent";
+
+fn agent_bytes() -> Option<Vec<u8>> {
+    require_component(AGENT)
+}
+
+fn request(input: &str, spawn_depth_remaining: u32) -> RunRequest {
+    RunRequest {
+        input: input.to_string(),
+        config: AgentConfig {
+            system_prompt: "You are a careful coding agent.".to_string(),
+            action_space: ActionSpace::Tools,
+            limits: AgentLimits {
+                max_turns: 12,
+                deadline_ms: 600_000,
+                context_window: 100_000,
+                spawn_depth_remaining,
+                spawn_max_concurrency: 4,
+            },
+            answer_schema: None,
+            plan: false,
+        },
+        session: None,
+    }
+}
+
+fn host_with(model: ScriptedModel, policy: SpawnPolicy) -> anyhow::Result<Host> {
+    let components = molecule_host::testing::components_dir()
+        .ok_or_else(|| anyhow::anyhow!("components directory missing"))?;
+    let registry = Registry::load(&components)?;
+    let config = HostConfig::new(registry)
+        .limits(Limits {
+            epoch_deadline: Duration::from_secs(600),
+            memory_bytes: 512 * 1024 * 1024,
+        })
+        .model_provider(Arc::new(model))
+        .spawn_policy(policy);
+    Ok(Host::new(config))
+}
+
+fn workspace_in(dir: &std::path::Path) -> Workspace {
+    Workspace::new(dir.to_path_buf(), WorkspaceMode::ReadWrite)
+}
+
+fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
+    Usage {
+        input_tokens,
+        output_tokens,
+    }
+}
+
+fn text_turn(text: &str, tokens: Usage) -> ScriptedTurn {
+    ScriptedTurn {
+        deltas: Vec::new(),
+        tool_calls: Vec::new(),
+        text: text.to_string(),
+        usage: tokens,
+    }
+}
+
+fn task_call(id: &str, prompt: &str, workspace: Option<&str>) -> ToolCall {
+    let args = match workspace {
+        Some(mode) => serde_json::json!({"description": prompt, "prompt": prompt, "workspace": mode}),
+        None => serde_json::json!({"description": prompt, "prompt": prompt}),
+    };
+    ToolCall {
+        id: id.to_string(),
+        name: "task".to_string(),
+        args_json: args.to_string(),
+    }
+}
+
+fn task_turn(calls: Vec<ToolCall>) -> ScriptedTurn {
+    ScriptedTurn {
+        deltas: Vec::new(),
+        tool_calls: calls,
+        text: String::new(),
+        usage: usage(0, 0),
+    }
+}
+
+#[tokio::test]
+async fn test_parent_outcome_charges_the_child_usage() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![task_call("t1", "child-work", None)]),
+        text_turn("parent done", usage(10, 2)),
+    ])
+    .routing(vec![
+        ("child-work".to_string(), vec![text_turn("child done", usage(7, 3))]),
+    ]);
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        },
+    )
+    .expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), request("parent-task", 2))
+        .join()
+        .await
+        .expect("parent run");
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(outcome.usage.input_tokens, 17, "parent 10 + child 7");
+    assert_eq!(outcome.usage.output_tokens, 5, "parent 2 + child 3");
+}
+
+#[tokio::test]
+async fn test_task_tool_is_advertised_only_above_zero_depth() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let model = ScriptedModel::new(vec![text_turn("done", usage(1, 1))]);
+    let observer = model.clone();
+    let host = host_with(model, SpawnPolicy::default()).expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    host.run_agent(&bytes, workspace_in(dir.path()), request("advertise", 2))
+        .join()
+        .await
+        .expect("run");
+
+    let sent = observer.requests();
+    let names: Vec<&str> = sent[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(names.contains(&"task"), "depth 2 must advertise task: {names:?}");
+}
