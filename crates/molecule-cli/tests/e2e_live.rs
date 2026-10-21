@@ -95,9 +95,9 @@ fn live_endpoint_fixes_and_resumes() {
         .arg(&session)
         .arg(
             "add 2 3 must print 5 in this repo and it does not. \
-             Run `source ./test.sh` to see the failure, fix the bug in \
-             src.sh, run `source ./test.sh` again to verify, and answer \
-             with what the bug was.",
+             Run `source /work/test.sh` to see the failure, fix the bug in \
+             /work/src.sh, run `source /work/test.sh` again to verify, and \
+             answer with what the bug was.",
         )
         .output()
         .unwrap();
