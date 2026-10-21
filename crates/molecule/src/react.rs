@@ -136,6 +136,25 @@ pub trait ToolHost {
     fn specs(&self) -> Vec<String>;
     fn is_read_only(&self, name: &str) -> bool;
     fn invoke(&mut self, call: &ToolCall) -> Result<String, String>;
+
+    /// Whether `name` is a tool whose calls run as one concurrent group (for
+    /// example `task`, whose children the host runs in parallel). Such calls
+    /// are batched like read-only ones but run through `invoke_group`.
+    fn is_fan_out(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// Run a group of fan-out calls and return one `(observation, is_error)`
+    /// per call, in order. The default runs them one by one through `invoke`.
+    fn invoke_group(&mut self, calls: &[ToolCall]) -> Vec<(String, bool)> {
+        calls
+            .iter()
+            .map(|call| match self.invoke(call) {
+                Ok(out) => (out, false),
+                Err(e) => (e, true),
+            })
+            .collect()
+    }
 }
 
 /// Policy boundary: every call is checked before it runs.
@@ -632,23 +651,38 @@ fn finish_pending(
     }
 }
 
+/// How a call may be scheduled within a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchClass {
+    /// May share a batch with other read-only calls and run in parallel.
+    ReadOnly,
+    /// May share a batch with other fan-out calls; the group runs through `invoke_group`.
+    FanOut,
+    /// Always a batch of its own, run in order.
+    Serial,
+}
+
 /// Splits a turn's call indices into execution batches. A batch of up to
-/// `MAX_PARALLEL_READ_ONLY` consecutive read-only calls may run in parallel; a
-/// mutating call always forms a batch of its own so that writes stay serial and
-/// in order.
-pub fn plan_batches(calls: &[ToolCall], is_read_only: impl Fn(&str) -> bool) -> Vec<Vec<usize>> {
+/// `MAX_PARALLEL_READ_ONLY` consecutive read-only calls, or of consecutive
+/// fan-out calls, may run together; any other call forms a batch of its own so
+/// that writes stay serial and in order.
+fn plan_batches(calls: &[ToolCall], class_of: impl Fn(&str) -> BatchClass) -> Vec<Vec<usize>> {
     let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut open: Option<BatchClass> = None;
     for (idx, call) in calls.iter().enumerate() {
-        let read_only = is_read_only(&call.name);
+        let class = class_of(&call.name);
         match batches.last_mut() {
             Some(batch)
-                if read_only
-                    && batch.len() < MAX_PARALLEL_READ_ONLY
-                    && batch.iter().all(|&i| is_read_only(&calls[i].name)) =>
+                if class != BatchClass::Serial
+                    && open == Some(class)
+                    && batch.len() < MAX_PARALLEL_READ_ONLY =>
             {
                 batch.push(idx);
             }
-            _ => batches.push(vec![idx]),
+            _ => {
+                batches.push(vec![idx]);
+                open = Some(class);
+            }
         }
     }
     batches
@@ -657,7 +691,8 @@ pub fn plan_batches(calls: &[ToolCall], is_read_only: impl Fn(&str) -> bool) -> 
 /// Runs one turn's calls and returns one entry per call, in call order. An entry
 /// is `None` when `can_run` refused the call, so the caller can tell a skipped
 /// call from one that ran. Each batch from `plan_batches` runs in order; calls in
-/// a batch run against the same tool state.
+/// a read-only batch run against the same tool state. A fan-out batch is admitted
+/// call by call, then its admitted calls run together through `invoke_group`.
 fn run_calls(
     calls: &[ToolCall],
     plan_enabled: bool,
@@ -666,16 +701,53 @@ fn run_calls(
 ) -> Vec<Option<(String, bool)>> {
     let available = available_tools(gate.tools.specs(), plan_enabled);
     let mut results: Vec<Option<(String, bool)>> = vec![None; calls.len()];
-    for batch in plan_batches(calls, |name| gate.tools.is_read_only(name)) {
+    for batch in plan_batches(calls, |name| batch_class(gate.tools, name)) {
+        if batch_class(gate.tools, &calls[batch[0]].name) != BatchClass::FanOut {
+            for idx in batch {
+                if *gate.canceled || !can_run() {
+                    return results;
+                }
+                results[idx] = Some(run_one(&calls[idx], &available, gate, can_run));
+                poll_after_result(gate);
+            }
+            continue;
+        }
+        let mut admitted: Vec<usize> = Vec::new();
         for idx in batch {
             if *gate.canceled || !can_run() {
-                return results;
+                break;
             }
-            results[idx] = Some(run_one(&calls[idx], &available, gate, can_run));
+            match admit(&calls[idx], &available, gate, can_run) {
+                Admission::Run => admitted.push(idx),
+                Admission::Refused(observation) => results[idx] = Some(observation),
+            }
             poll_after_result(gate);
         }
+        if *gate.canceled || !can_run() {
+            return results;
+        }
+        let group: Vec<ToolCall> = admitted.iter().map(|&idx| calls[idx].clone()).collect();
+        if group.is_empty() {
+            continue;
+        }
+        let outputs = gate.tools.invoke_group(&group);
+        for (&idx, (output, is_error)) in admitted.iter().zip(outputs) {
+            emit_tool_output(gate.sink, &calls[idx], &output);
+            results[idx] = Some((tools::cap_result(&output), is_error));
+        }
+        poll_after_result(gate);
     }
     results
+}
+
+fn batch_class(tools: &dyn ToolHost, name: &str) -> BatchClass {
+    if tools.is_fan_out(name) {
+        BatchClass::FanOut
+    } else if tools.is_read_only(name) {
+        BatchClass::ReadOnly
+    } else {
+        BatchClass::Serial
+    }
 }
 
 /// Applies the control that arrives after a tool result (§2.3). A cancel sets
@@ -718,26 +790,8 @@ fn run_one(
     gate: &mut Gate<'_>,
     can_run: &mut dyn FnMut() -> bool,
 ) -> (String, bool) {
-    if !available.iter().any(|name| name == &call.name) {
-        return (tools::unknown_tool_observation(&call.name, available), true);
-    }
-    match gate.policy.check(call) {
-        Verdict::Deny(reason) => return (tools::cap_result(&reason), true),
-        Verdict::Ask(id) => {
-            match await_approval(&id, gate.control, gate.inbox, gate.steers, can_run) {
-                Decision::Approved if !can_run() => {
-                    return ("approval timed out".to_string(), true);
-                }
-                Decision::Approved => {}
-                Decision::Denied => return ("approval denied".to_string(), true),
-                Decision::TimedOut => return ("approval timed out".to_string(), true),
-                Decision::Canceled => {
-                    *gate.canceled = true;
-                    return ("run canceled while awaiting approval".to_string(), true);
-                }
-            }
-        }
-        Verdict::Allow => {}
+    if let Admission::Refused(observation) = admit(call, available, gate, can_run) {
+        return observation;
     }
     if call.name == tools::UPDATE_PLAN {
         let text = plan_text(&call.args_json);
@@ -755,6 +809,50 @@ fn run_one(
             (tools::cap_result(&e), true)
         }
     }
+}
+
+/// Whether a call may execute: it must name an available tool, and the policy
+/// must allow it, after any `ask` is approved.
+enum Admission {
+    Run,
+    Refused((String, bool)),
+}
+
+fn admit(
+    call: &ToolCall,
+    available: &[String],
+    gate: &mut Gate<'_>,
+    can_run: &mut dyn FnMut() -> bool,
+) -> Admission {
+    if !available.iter().any(|name| name == &call.name) {
+        return Admission::Refused((tools::unknown_tool_observation(&call.name, available), true));
+    }
+    match gate.policy.check(call) {
+        Verdict::Deny(reason) => return Admission::Refused((tools::cap_result(&reason), true)),
+        Verdict::Ask(id) => {
+            match await_approval(&id, gate.control, gate.inbox, gate.steers, can_run) {
+                Decision::Approved if !can_run() => {
+                    return Admission::Refused(("approval timed out".to_string(), true));
+                }
+                Decision::Approved => {}
+                Decision::Denied => {
+                    return Admission::Refused(("approval denied".to_string(), true));
+                }
+                Decision::TimedOut => {
+                    return Admission::Refused(("approval timed out".to_string(), true));
+                }
+                Decision::Canceled => {
+                    *gate.canceled = true;
+                    return Admission::Refused((
+                        "run canceled while awaiting approval".to_string(),
+                        true,
+                    ));
+                }
+            }
+        }
+        Verdict::Allow => {}
+    }
+    Admission::Run
 }
 
 /// How an `ask` was resolved. Only `Approved` lets the call run.
@@ -958,9 +1056,15 @@ mod tests {
             .enumerate()
             .map(|(i, n)| call(n, &format!("{i}")))
             .collect();
-        let read_only = |name: &str| name != "write_file";
+        let class_of = |name: &str| {
+            if name == "write_file" {
+                BatchClass::Serial
+            } else {
+                BatchClass::ReadOnly
+            }
+        };
 
-        let batches = plan_batches(&calls, read_only);
+        let batches = plan_batches(&calls, class_of);
 
         assert_eq!(batches, vec![vec![0, 1, 2], vec![3], vec![4, 5]]);
     }
@@ -970,10 +1074,29 @@ mod tests {
         let calls: Vec<ToolCall> = (0..10)
             .map(|i| call("read_file", &format!("{i}")))
             .collect();
-        let batches = plan_batches(&calls, |_| true);
+        let batches = plan_batches(&calls, |_| BatchClass::ReadOnly);
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].len(), MAX_PARALLEL_READ_ONLY);
         assert_eq!(batches[1].len(), 2);
+    }
+
+    #[test]
+    fn test_fan_out_calls_batch_together_and_apart_from_reads() {
+        let names = ["task", "task", "read_file", "task"];
+        let calls: Vec<ToolCall> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| call(n, &format!("{i}")))
+            .collect();
+        let class_of = |name: &str| match name {
+            "task" => BatchClass::FanOut,
+            "read_file" => BatchClass::ReadOnly,
+            _ => BatchClass::Serial,
+        };
+
+        let batches = plan_batches(&calls, class_of);
+
+        assert_eq!(batches, vec![vec![0, 1], vec![2], vec![3]]);
     }
 
     #[test]

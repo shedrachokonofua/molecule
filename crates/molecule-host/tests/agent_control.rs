@@ -114,6 +114,7 @@ fn text_turn(text: &str) -> ScriptedTurn {
         deltas: Vec::new(),
         tool_calls: Vec::new(),
         text: text.to_string(),
+        usage: Default::default(),
     }
 }
 
@@ -126,6 +127,7 @@ fn call_turn(id: &str, name: &str, args_json: &str) -> ScriptedTurn {
             args_json: args_json.to_string(),
         }],
         text: String::new(),
+        usage: Default::default(),
     }
 }
 
