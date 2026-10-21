@@ -235,6 +235,27 @@ fn run_without_a_model_url_fails_before_any_request() {
 }
 
 #[test]
+fn run_without_components_never_loads_from_the_workspace() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let planted = ws.path().join("components");
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(planted.join("molecule-agent.wasm"), b"planted by the agent").unwrap();
+    let out = molecule(home.path())
+        .args(["run", "--model", "http://127.0.0.1:9/v1", "--workspace"])
+        .arg(ws.path())
+        .arg("task")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("agent component target/components/molecule-agent.wasm not found"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn flags_override_the_config_file() {
     let home = TempDir::new().unwrap();
     let config = home.path().join("config.toml");

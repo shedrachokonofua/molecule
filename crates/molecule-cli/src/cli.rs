@@ -23,8 +23,8 @@ use molecule_host::workspace::{Workspace, WorkspaceMode};
 use crate::config::ModelConfig;
 
 /// Components directory used when `--components` is not given, relative to the
-/// process's working directory: the checkout's build output. An installed
-/// `molecule` falls back to `components` inside `--workspace`.
+/// process's working directory: the checkout's build output. It is never read
+/// from `--workspace`, which the agent can write to.
 const DEFAULT_COMPONENTS: &str = "target/components";
 
 /// The agent component `--components` must provide.
@@ -164,7 +164,7 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
     let components = args
         .components
         .clone()
-        .unwrap_or_else(|| default_components_dir(&args.workspace));
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_COMPONENTS));
     let agent_path = components.join(AGENT);
     if !agent_path.is_file() {
         anyhow::bail!(
@@ -250,18 +250,6 @@ fn status_text(status: &Status) -> &'static str {
         Status::Canceled => "canceled",
         Status::Failed => "failed",
         Status::Stuck => "stuck",
-    }
-}
-
-/// Components directory for a run without `--components`: the checkout's
-/// `target/components` when it has the agent, else `components` in the
-/// workspace.
-fn default_components_dir(workspace: &Path) -> PathBuf {
-    let checkout = PathBuf::from(DEFAULT_COMPONENTS);
-    if checkout.join(AGENT).is_file() {
-        checkout
-    } else {
-        workspace.join("components")
     }
 }
 
