@@ -56,6 +56,14 @@ pub struct RunState {
     pub spawn_policy: SpawnPolicy,
     pub max_children: usize,
     pub max_streams: usize,
+    /// Subagent levels this run may still start; a child of this run gets one less.
+    pub depth_remaining: u32,
+    /// The agent component bytes a child runs when it names no other agent.
+    pub agent_bytes: Arc<Vec<u8>>,
+    /// Bounds how many children of this run execute at once.
+    pub concurrency: Arc<tokio::sync::Semaphore>,
+    /// Model usage from this run and every descendant, charged as completions finish.
+    pub usage: Arc<std::sync::Mutex<crate::hooks::Usage>>,
     resources: tokio::sync::Mutex<RunResources>,
 }
 
@@ -81,6 +89,13 @@ impl RunState {
             spawn_policy: SpawnPolicy::default(),
             max_children: DEFAULT_MAX_CHILDREN,
             max_streams: DEFAULT_MAX_STREAMS,
+            depth_remaining: 0,
+            agent_bytes: Arc::new(Vec::new()),
+            concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
+            usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+            })),
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
@@ -115,10 +130,43 @@ impl RunState {
             git_remote: config.git_remote.clone(),
             session_store: config.session_store.clone(),
             spawn_policy: config.spawn_policy,
+            depth_remaining: config.spawn_policy.max_depth,
+            agent_bytes: Arc::new(Vec::new()),
+            concurrency: Arc::new(tokio::sync::Semaphore::new(max_children)),
+            usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+            })),
             max_children,
             max_streams: DEFAULT_MAX_STREAMS,
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
+    }
+
+    /// State for a child run: its own workspace and depth, sharing the parent's
+    /// usage total and concurrency gate so every descendant is charged to the root.
+    pub fn child_state(&self, workspace: Workspace, depth_remaining: u32) -> Self {
+        let mut child = Self::new(
+            workspace,
+            self.registry.clone(),
+            self.limits,
+            self.event_path.clone(),
+        );
+        child.model_provider = self.model_provider.clone();
+        child.tool_provider = self.tool_provider.clone();
+        child.policy_hook = self.policy_hook.clone();
+        child.control_source = self.control_source.clone();
+        child.event_sink = self.event_sink.clone();
+        child.git_remote = self.git_remote.clone();
+        child.session_store = self.session_store.clone();
+        child.spawn_policy = self.spawn_policy;
+        child.max_children = self.max_children;
+        child.max_streams = self.max_streams;
+        child.depth_remaining = depth_remaining;
+        child.agent_bytes = self.agent_bytes.clone();
+        child.concurrency = self.concurrency.clone();
+        child.usage = self.usage.clone();
+        child
     }
 
     pub fn with_max_children(mut self, max: usize) -> Self {

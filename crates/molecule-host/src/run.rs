@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -10,7 +11,7 @@ use crate::bindings;
 use crate::hooks::{
     ApprovalPayload, Control, ControlSource, Event, EventSink, HostConfig, Outcome, RunRequest,
 };
-use crate::limits::MemoryLimiter;
+use crate::limits::{Limits, MemoryLimiter};
 use crate::linker::{RunState, add_to_linker, add_wasi_to_linker};
 use crate::workspace::Workspace;
 
@@ -260,6 +261,80 @@ impl WasiView for AgentStoreState {
     }
 }
 
+/// Everything one agent execution needs beyond its engine and component.
+pub(crate) struct AgentExecution {
+    pub workspace: Workspace,
+    pub skills_dir: Option<PathBuf>,
+    pub run_state: Arc<RunState>,
+    pub limits: Limits,
+    pub request: RunRequest,
+    pub deadline_at: std::time::Instant,
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
+/// Run one agent component in a fresh store until it returns or the deadline
+/// passes. Root runs and subagent children share this path, so both get the same
+/// isolation, limits and cancel behavior.
+pub(crate) async fn execute_agent(
+    engine: &wasmtime::Engine,
+    component: &Component,
+    execution: AgentExecution,
+) -> anyhow::Result<Outcome> {
+    let AgentExecution {
+        workspace,
+        skills_dir,
+        run_state,
+        limits,
+        request,
+        deadline_at,
+        cancel_flag,
+    } = execution;
+    let mut linker = Linker::<AgentStoreState>::new(engine);
+    add_wasi_to_linker(&mut linker)?;
+    add_to_linker(&mut linker, |s| s.run_state.clone())?;
+
+    let mut builder = WasiCtxBuilder::new();
+    let effective_skills = skills_dir.as_deref().or_else(|| workspace.skills_dir());
+    let effective_ws = workspace
+        .clone()
+        .with_skills_dir(effective_skills.map(std::path::Path::to_path_buf));
+    effective_ws.apply_to_wasi(&mut builder)?;
+    let wasi_ctx = builder.build();
+
+    let state = AgentStoreState {
+        ctx: wasi_ctx,
+        table: ResourceTable::new(),
+        limiter: MemoryLimiter::new(limits.memory_bytes),
+        run_state,
+    };
+
+    let mut store = Store::new(engine, state);
+    store.limiter(|s| &mut s.limiter);
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_ctx| {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(wasmtime::Error::msg("run canceled"));
+        }
+        if std::time::Instant::now() >= deadline_at {
+            return Err(wasmtime::Error::msg("epoch deadline exceeded"));
+        }
+        Ok(UpdateDeadline::YieldCustom(
+            1,
+            Box::pin(tokio::task::yield_now()),
+        ))
+    });
+
+    let agent = bindings::Agent::instantiate_async(&mut store, component, &linker).await?;
+    let run_res = agent
+        .molecule_agent_run()
+        .call_run(&mut store, &request)
+        .await?;
+    match run_res {
+        Ok(outcome) => Ok(outcome),
+        Err(err_msg) => anyhow::bail!("agent error: {err_msg}"),
+    }
+}
+
 /// Molecule host runtime embedding wasmtime.
 pub struct Host {
     config: HostConfig,
@@ -314,6 +389,7 @@ impl Host {
         let (event_sink, event_rx) = event_channel(self.config.event_sink.clone());
 
         let mut run_state = RunState::from_config(&self.config, workspace.clone(), "root");
+        run_state.agent_bytes = Arc::new(component_bytes.clone());
         run_state.control_source = combined_control;
         run_state.event_sink = event_sink;
         let run_state = Arc::new(run_state);
@@ -336,51 +412,20 @@ impl Host {
             let _kill_sender = kill_tx_for_task;
             let execution = async {
                 let component = Component::from_binary(&engine_for_task, &component_bytes)?;
-                let mut linker = Linker::<AgentStoreState>::new(&engine_for_task);
-                add_wasi_to_linker(&mut linker)?;
-                add_to_linker(&mut linker, |s| s.run_state.clone())?;
-
-                let mut builder = WasiCtxBuilder::new();
-                let effective_skills = skills_dir.as_deref().or_else(|| workspace.skills_dir());
-                let effective_ws = workspace
-                    .clone()
-                    .with_skills_dir(effective_skills.map(std::path::Path::to_path_buf));
-                effective_ws.apply_to_wasi(&mut builder)?;
-                let wasi_ctx = builder.build();
-
-                let state = AgentStoreState {
-                    ctx: wasi_ctx,
-                    table: ResourceTable::new(),
-                    limiter: MemoryLimiter::new(limits.memory_bytes),
+                execute_agent(
+                &engine_for_task,
+                &component,
+                AgentExecution {
+                    workspace,
+                    skills_dir,
                     run_state,
-                };
-
-                let mut store = Store::new(&engine_for_task, state);
-                store.limiter(|s| &mut s.limiter);
-                store.set_epoch_deadline(1);
-                store.epoch_deadline_callback(move |_ctx| {
-                    if cancel_flag_store.load(Ordering::Relaxed) {
-                        return Err(wasmtime::Error::msg("run canceled"));
-                    }
-                    if std::time::Instant::now() >= deadline_at {
-                        return Err(wasmtime::Error::msg("epoch deadline exceeded"));
-                    }
-                    Ok(UpdateDeadline::YieldCustom(
-                        1,
-                        Box::pin(tokio::task::yield_now()),
-                    ))
-                });
-
-                let agent =
-                    bindings::Agent::instantiate_async(&mut store, &component, &linker).await?;
-                let run_res = agent
-                    .molecule_agent_run()
-                    .call_run(&mut store, &request)
-                    .await?;
-                match run_res {
-                    Ok(outcome) => Ok(outcome),
-                    Err(err_msg) => anyhow::bail!("agent error: {err_msg}"),
-                }
+                    limits,
+                    request,
+                    deadline_at,
+                    cancel_flag: cancel_flag_store,
+                },
+                )
+                .await
             };
             let res = guard_execution(execution, kill_rx, kill_deadline).await;
 

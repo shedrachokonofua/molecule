@@ -151,3 +151,25 @@ async fn test_task_tool_is_advertised_only_above_zero_depth() {
     let names: Vec<&str> = sent[0].tools.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"task"), "depth 2 must advertise task: {names:?}");
 }
+
+#[tokio::test]
+async fn test_task_tool_is_absent_at_zero_depth() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let model = ScriptedModel::new(vec![text_turn("done", usage(1, 1))]);
+    let observer = model.clone();
+    let host = host_with(model, SpawnPolicy::default()).expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    host.run_agent(&bytes, workspace_in(dir.path()), request("no-depth", 0))
+        .join()
+        .await
+        .expect("run");
+
+    let sent = observer.requests();
+    assert!(
+        sent.iter().all(|r| r.tools.iter().all(|t| t.name != "task")),
+        "a run at depth 0 must never offer task"
+    );
+}

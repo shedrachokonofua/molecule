@@ -1,0 +1,138 @@
+//! Subagent spawning: a parent run starts child agent runs and waits for their
+//! outcomes. A child runs in a fresh store with its own limits, its usage is
+//! charged to the parent, and its deadline never outlives the parent's.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use wasmtime::component::Component;
+
+use crate::bindings::molecule::agent::spawn::SpawnRequest;
+use crate::bindings::molecule::agent::types::{
+    ActionSpace, Config, Limits as AgentLimits, Outcome, Request, Usage, WorkspaceMode as WitWorkspaceMode,
+};
+use crate::linker::RunState;
+use crate::run::{AgentExecution, execute_agent};
+use crate::workspace::{Workspace, WorkspaceMode};
+
+/// A started child. `wait` yields its outcome once the child has ended.
+pub struct ChildHandle {
+    join: tokio::task::JoinHandle<anyhow::Result<Outcome>>,
+}
+
+impl ChildHandle {
+    pub async fn wait(self) -> Result<Outcome, String> {
+        match self.join.await {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("subagent task failed: {e}")),
+        }
+    }
+}
+
+/// Map a WIT workspace request onto a child workspace. `Shared` reuses the
+/// parent's directory, `ReadOnly` is the parallel default, and `Scratch` is an
+/// empty temporary directory the caller keeps alive for the child's lifetime.
+/// A subpath narrows any of them through `Workspace::subdir`, which rejects
+/// anything that escapes the base.
+pub fn child_workspace(
+    parent: &Workspace,
+    mode: WitWorkspaceMode,
+    subpath: Option<&str>,
+) -> anyhow::Result<(Workspace, Option<tempfile::TempDir>)> {
+    let (base, scratch) = match mode {
+        WitWorkspaceMode::Shared => (parent.clone(), None),
+        WitWorkspaceMode::ReadOnly => (
+            Workspace::new(parent.root().to_path_buf(), WorkspaceMode::ReadOnly),
+            None,
+        ),
+        WitWorkspaceMode::Scratch => {
+            let dir = tempfile::tempdir()?;
+            let ws = Workspace::new(dir.path().to_path_buf(), WorkspaceMode::ReadWrite);
+            (ws, Some(dir))
+        }
+    };
+    let workspace = match subpath {
+        Some(rel) => base.subdir(rel)?,
+        None => base,
+    };
+    Ok((workspace, scratch))
+}
+
+/// The request a child starts with: the spawn's prompt, one level less depth,
+/// and the policy's concurrency for its own children.
+fn child_request(req: &SpawnRequest, depth_remaining: u32, max_concurrency: u32) -> Request {
+    Request {
+        input: req.prompt.clone(),
+        config: Config {
+            system_prompt: String::new(),
+            action_space: ActionSpace::Tools,
+            limits: AgentLimits {
+                max_turns: 40,
+                deadline_ms: 900_000,
+                context_window: 200_000,
+                spawn_depth_remaining: depth_remaining,
+                spawn_max_concurrency: max_concurrency,
+            },
+            answer_schema: None,
+            plan: false,
+        },
+        session: None,
+    }
+}
+
+/// Start a child run for `req` under `parent`. Depth is checked by the caller;
+/// this queues on the parent's concurrency gate, then runs the child on its own
+/// task. The child's deadline is the parent's remaining deadline, so a child can
+/// never outlive the run that started it.
+pub async fn spawn_child(
+    parent: &Arc<RunState>,
+    req: SpawnRequest,
+    parent_deadline: std::time::Instant,
+) -> anyhow::Result<ChildHandle> {
+    let (workspace, scratch) = child_workspace(&parent.workspace, req.workspace.unwrap_or(WitWorkspaceMode::Shared), req.subpath.as_deref())?;
+
+    let component = match &req.agent {
+        Some(name) => parent
+            .registry
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown agent `{name}`"))?,
+        None => Component::from_binary(&parent.registry.engine().clone(), &parent.agent_bytes)?,
+    };
+
+    let depth_remaining = parent.depth_remaining.saturating_sub(1);
+    let request = child_request(&req, depth_remaining, parent.spawn_policy.max_concurrency);
+    let child_state = Arc::new(parent.child_state(workspace.clone(), depth_remaining));
+    let skills_dir: Option<PathBuf> = workspace.skills_dir().map(std::path::Path::to_path_buf);
+    let limits = parent.limits;
+    let engine = parent.registry.engine().clone();
+    let permit = parent.concurrency.clone().acquire_owned().await?;
+
+    let join = tokio::spawn(async move {
+        let _permit = permit;
+        let _scratch = scratch;
+        execute_agent(
+            &engine,
+            &component,
+            AgentExecution {
+                workspace,
+                skills_dir,
+                run_state: child_state,
+                limits,
+                request,
+                deadline_at: parent_deadline,
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+            },
+        )
+        .await
+    });
+    Ok(ChildHandle { join })
+}
+
+/// Add a child's usage into a parent's running total.
+pub fn add_usage(total: &mut Usage, child: &Usage) {
+    total.input_tokens = total.input_tokens.saturating_add(child.input_tokens);
+    total.output_tokens = total.output_tokens.saturating_add(child.output_tokens);
+}
