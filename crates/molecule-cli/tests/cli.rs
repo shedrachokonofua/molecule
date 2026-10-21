@@ -275,6 +275,56 @@ fn flags_override_the_config_file() {
     assert_eq!(loaded.name.as_deref(), Some("file-model"));
 }
 
+/// A `--config` file supplies the model settings end to end: a run with only
+/// `--config` reaches the endpoint the file names. Anchored at the checkout
+/// root so the default components directory resolves as documented.
+#[tokio::test]
+async fn config_file_supplies_the_model_settings() {
+    if require_component("molecule-agent").is_none() {
+        eprintln!("skipping: molecule-agent.wasm not built");
+        return;
+    }
+    let home = TempDir::new().unwrap();
+    let config = home.path().join("molecule.toml");
+    let workspace = home.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (server, requests) = openai_script(vec![openai_text_reply("answered from config")]).await;
+    let url = format!("{}/v1", server.uri());
+    std::fs::write(
+        &config,
+        format!("[model]\nurl = \"{url}\"\napi_key_env = \"{KEY_VAR}\"\n"),
+    )
+    .unwrap();
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = tokio::task::spawn_blocking({
+        let config = config.clone();
+        let workspace = workspace.clone();
+        move || {
+            molecule(home.path())
+                .current_dir(root)
+                .env(KEY_VAR, KEY)
+                .args(["run", "--config"])
+                .arg(&config)
+                .arg("--workspace")
+                .arg(&workspace)
+                .arg("say hi")
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("answered from config"),
+        "answer on stdout: {}",
+        stdout(&out)
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn session_file_is_written_only_with_session_and_round_trips() {
     let dir = TempDir::new().unwrap();
