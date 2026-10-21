@@ -241,14 +241,7 @@ impl bindings::molecule::agent::spawn::HostSubagent for Arc<RunState> {
             guard.subagents.remove(&self_.rep())
         };
         match handle {
-            Some(handle) => {
-                let outcome = handle.wait().await?;
-                crate::spawn::add_usage(
-                    &mut self.usage.lock().expect("usage lock"),
-                    &outcome.usage,
-                );
-                Ok(outcome)
-            }
+            Some(handle) => handle.wait().await,
             None => Err("subagent already waited or dropped".to_string()),
         }
     }
