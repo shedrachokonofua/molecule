@@ -2,8 +2,8 @@
 //!
 //! Wires the flags and config file into a [`molecule_host::Host`], prints the
 //! agent's deltas inline to stderr, feeds stdin lines to the run as steers,
-//! keeps the session in `--session` when given, and prints the answer to
-//! stdout.
+//! and prints the answer to stdout. Sessions persist only through `--session`:
+//! without it a run starts fresh and no session file is read or written.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -74,7 +74,8 @@ pub struct Args {
     #[arg(long, required = true, value_name = "DIR")]
     pub workspace: PathBuf,
 
-    /// Session file: the run resumes from it and writes the state back.
+    /// Session file: the run resumes from it and writes the returned state
+    /// back. Without it the run starts fresh and nothing is stored.
     #[arg(long, value_name = "FILE")]
     pub session: Option<PathBuf>,
 
@@ -196,8 +197,7 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
         .model_provider(provider)
         .event_sink(Arc::new(StderrSink::default()))
         .control_source(control)
-        .policy_hook(Arc::new(Allow))
-        .session_store(Arc::new(store.clone()));
+        .policy_hook(Arc::new(Allow));
     let host = Host::new(config);
 
     let workspace = match &args.skills {
@@ -224,8 +224,9 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
             answer_schema: None,
             plan: false,
         },
-        // Without --session a run starts fresh; with it, the stored blob is
-        // resumed and the returned state is written back afterwards.
+        // The one session rule: only `--session` reads or writes a file. The
+        // stored blob is resumed when present; `None` starts fresh, and the
+        // run's returned state is saved back through the same store.
         session: store.load_latest(),
     };
 
