@@ -141,3 +141,31 @@ pub fn add_usage(total: &mut Usage, child: &Usage) {
     total.input_tokens = total.input_tokens.saturating_add(child.input_tokens);
     total.output_tokens = total.output_tokens.saturating_add(child.output_tokens);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parent_in(dir: &std::path::Path) -> Workspace {
+        Workspace::new(dir.to_path_buf(), WorkspaceMode::ReadWrite)
+    }
+
+    #[test]
+    fn test_subpath_wider_than_the_parent_workspace_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = parent_in(dir.path());
+        for escape in ["../escape", "/etc", "a/../../escape"] {
+            let result = child_workspace(&parent, WitWorkspaceMode::Shared, Some(escape));
+            assert!(result.is_err(), "subpath `{escape}` must be refused");
+        }
+    }
+
+    #[test]
+    fn test_subpath_inside_the_parent_workspace_is_accepted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = parent_in(dir.path());
+        let (child, _) = child_workspace(&parent, WitWorkspaceMode::Shared, Some("sub"))
+            .expect("a subpath inside the workspace is allowed");
+        assert!(child.root().starts_with(parent.root()));
+    }
+}
