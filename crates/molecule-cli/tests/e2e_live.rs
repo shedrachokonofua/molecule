@@ -2,10 +2,9 @@
 //!
 //! Opt-in: skipped unless `MOLECULE_E2E_MODEL_URL` is set, so `cargo test`
 //! never talks to a network by default. When set, `MOLECULE_E2E_MODEL_KEY`
-//! names the environment variable holding the API key and
-//! `MOLECULE_E2E_MODEL` overrides the model name; both fall back to
-//! unset/`default`. `MOLECULE_E2E_COMPONENTS` optionally points at the
-//! components directory.
+//! holds the API key itself and `MOLECULE_E2E_MODEL` overrides the model
+//! name; both fall back to unset/`default`. `MOLECULE_E2E_COMPONENTS`
+//! optionally points at the components directory.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

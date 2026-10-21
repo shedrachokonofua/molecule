@@ -261,39 +261,51 @@ fn openai_messages(messages: &[Message]) -> serde_json::Value {
 
 /// Anthropic takes the system prompt out of band and has no `tool` role:
 /// observations ride as `user` turns carrying the tool result they answer.
+/// The API wants every result for one assistant turn in the single user
+/// message that follows it, so consecutive tool messages share one turn.
 fn anthropic_messages(messages: &[Message]) -> (Option<serde_json::Value>, serde_json::Value) {
+    let is_tool = |m: &Message| matches!(m.role, Role::Tool);
     let mut system = None;
     let mut out = Vec::new();
-    for m in messages {
-        match m.role {
-            Role::System => system = Some(serde_json::Value::String(m.content.clone())),
-            Role::User => out.push(serde_json::json!({
-                "role": "user",
-                "content": m.content,
-            })),
-            Role::Assistant => {
-                let mut content = Vec::new();
-                if !m.content.is_empty() {
-                    content.push(serde_json::json!({ "type": "text", "text": m.content }));
-                }
-                for c in &m.tool_calls {
-                    content.push(serde_json::json!({
-                        "type": "tool_use",
-                        "id": c.id,
-                        "name": c.name,
-                        "input": loose_json(&c.args_json),
-                    }));
-                }
-                out.push(serde_json::json!({ "role": "assistant", "content": content }));
-            }
-            Role::Tool => out.push(serde_json::json!({
-                "role": "user",
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+    for group in messages.chunk_by(|a, b| is_tool(a) == is_tool(b)) {
+        if is_tool(&group[0]) {
+            let results: Vec<_> = group
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                        "content": m.content,
+                    })
+                })
+                .collect();
+            out.push(serde_json::json!({ "role": "user", "content": results }));
+            continue;
+        }
+        for m in group {
+            match m.role {
+                Role::System => system = Some(serde_json::Value::String(m.content.clone())),
+                Role::User => out.push(serde_json::json!({
+                    "role": "user",
                     "content": m.content,
-                }],
-            })),
+                })),
+                Role::Assistant => {
+                    let mut content = Vec::new();
+                    if !m.content.is_empty() {
+                        content.push(serde_json::json!({ "type": "text", "text": m.content }));
+                    }
+                    for c in &m.tool_calls {
+                        content.push(serde_json::json!({
+                            "type": "tool_use",
+                            "id": c.id,
+                            "name": c.name,
+                            "input": loose_json(&c.args_json),
+                        }));
+                    }
+                    out.push(serde_json::json!({ "role": "assistant", "content": content }));
+                }
+                Role::Tool => unreachable!("tool messages are grouped above"),
+            }
         }
     }
     (system, serde_json::Value::Array(out))
@@ -696,15 +708,19 @@ struct SseStream<W: Wire> {
     acc: Accumulated,
     done: bool,
     pending: std::collections::VecDeque<ModelDelta>,
-    /// A failure the server ended the stream with, re-raised by `finish`.
+    /// A failure that ended the stream early, from the server or the
+    /// connection; re-raised by `finish`.
     error: Option<anyhow::Error>,
 }
 
 impl<W: Wire> SseStream<W> {
-    fn new(
-        bytes: impl futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
+    fn new<E>(
+        bytes: impl futures::Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
         wire: W,
-    ) -> Self {
+    ) -> Self
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
         let bytes = bytes
             .map(|chunk| chunk.map(|b| b.to_vec()).map_err(Into::into))
             .boxed();
@@ -719,20 +735,29 @@ impl<W: Wire> SseStream<W> {
         }
     }
 
-    /// Next event, buffering bytes until one frame is complete.
-    async fn next_event(&mut self) -> anyhow::Result<Option<SseEvent>> {
+    /// Next event, buffering bytes until one frame is complete. A transport
+    /// failure ends the stream and is kept in `self.error`: the host reads a
+    /// `next_delta` error as end-of-deltas, so `finish` must be the one to
+    /// re-raise it.
+    async fn next_event(&mut self) -> Option<SseEvent> {
         if let Some(event) = self.parser.pop() {
-            return Ok(Some(event));
+            return Some(event);
         }
         let bytes = self.bytes.get_mut();
         while let Some(chunk) = bytes.next().await {
-            self.parser.feed(&chunk?);
+            match chunk {
+                Ok(chunk) => self.parser.feed(&chunk),
+                Err(err) => {
+                    self.error = Some(err);
+                    return None;
+                }
+            }
             if let Some(event) = self.parser.pop() {
-                return Ok(Some(event));
+                return Some(event);
             }
         }
         self.parser.flush();
-        Ok(self.parser.pop())
+        self.parser.pop()
     }
 }
 
@@ -746,7 +771,7 @@ impl<W: Wire> ModelCompletionStream for SseStream<W> {
             if self.done {
                 return Ok(None);
             }
-            let Some(event) = self.next_event().await? else {
+            let Some(event) = self.next_event().await else {
                 self.done = true;
                 return Ok(None);
             };
@@ -768,7 +793,7 @@ impl<W: Wire> ModelCompletionStream for SseStream<W> {
     async fn finish(&mut self) -> anyhow::Result<Completion> {
         if !self.done {
             self.done = true;
-            while let Some(event) = self.next_event().await? {
+            while let Some(event) = self.next_event().await {
                 match self.wire.event(&event.event, &event.data, &mut self.acc) {
                     Mapped::End(Ok(())) => break,
                     Mapped::End(Err(err)) => {
@@ -1083,6 +1108,30 @@ data: {"type":"message_stop"}
         assert!(format!("{err:#}").contains("overloaded"), "{err:#}");
     }
 
+    /// A body cut off mid-generation must fail the completion. The host reads
+    /// a `next_delta` error as end-of-deltas and the guest then calls `finish`,
+    /// so the error has to resurface there; otherwise the partial tool call
+    /// would run as if the turn had completed.
+    #[tokio::test]
+    async fn test_transport_error_mid_tool_call_fails_the_completion() {
+        let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = vec![
+            Ok(bytes::Bytes::from_static(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n",
+            )),
+            Err(std::io::Error::other("connection reset mid-body")),
+        ];
+        let mut stream = SseStream::new(futures::stream::iter(chunks), OpenAiWire);
+        while stream.next_delta().await.ok().flatten().is_some() {}
+        let err = stream
+            .finish()
+            .await
+            .expect_err("a cut-off body must fail the completion");
+        assert!(
+            format!("{err:#}").contains("connection reset mid-body"),
+            "{err:#}"
+        );
+    }
+
     #[test]
     fn test_openai_request_messages_cover_every_role() {
         let messages = vec![
@@ -1166,6 +1215,47 @@ data: {"type":"message_stop"}
                 ] },
                 { "role": "user", "content": [
                     { "type": "tool_result", "tool_use_id": "c1", "content": "out" }
+                ] },
+            ])
+        );
+    }
+
+    #[test]
+    fn test_anthropic_parallel_tool_results_share_one_user_turn() {
+        let call = |id: &str, name: &str| ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            args_json: "{}".to_string(),
+        };
+        let result = |id: &str, content: &str| Message {
+            role: Role::Tool,
+            content: content.to_string(),
+            reasoning: None,
+            tool_calls: vec![],
+            tool_call_id: Some(id.to_string()),
+        };
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                reasoning: None,
+                tool_calls: vec![call("c1", "read_file"), call("c2", "glob")],
+                tool_call_id: None,
+            },
+            result("c1", "one"),
+            result("c2", "two"),
+        ];
+        let (_, body) = anthropic_messages(&messages);
+        assert_eq!(
+            body,
+            serde_json::json!([
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "c1", "name": "read_file", "input": {} },
+                    { "type": "tool_use", "id": "c2", "name": "glob", "input": {} },
+                ] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "c1", "content": "one" },
+                    { "type": "tool_result", "tool_use_id": "c2", "content": "two" },
                 ] },
             ])
         );
