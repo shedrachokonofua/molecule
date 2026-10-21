@@ -22,6 +22,11 @@ pub struct ChildHandle {
 }
 
 impl ChildHandle {
+    /// Stop the child. Dropping its task drops the child's store with it.
+    pub fn abort(&self) {
+        self.join.abort();
+    }
+
     pub async fn wait(self) -> Result<Outcome, String> {
         match self.join.await {
             Ok(Ok(outcome)) => Ok(outcome),

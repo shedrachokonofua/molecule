@@ -28,6 +28,7 @@ struct RunResources {
     next_id: u32,
     children: HashMap<u32, Arc<tokio::sync::Mutex<ChildProcess>>>,
     streams: HashMap<u32, Arc<tokio::sync::Mutex<Box<dyn ModelCompletionStream>>>>,
+    subagents: HashMap<u32, crate::spawn::ChildHandle>,
 }
 
 impl RunResources {
@@ -143,6 +144,11 @@ impl RunState {
         }
     }
 
+    /// Model usage this run and its descendants have consumed so far.
+    pub fn metered_usage(&self) -> crate::hooks::Usage {
+        self.usage.lock().expect("usage lock").clone()
+    }
+
     /// State for a child run: its own workspace and depth, sharing the parent's
     /// usage total and concurrency gate so every descendant is charged to the root.
     pub fn child_state(&self, workspace: Workspace, depth_remaining: u32) -> Self {
@@ -228,15 +234,33 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
 impl bindings::molecule::agent::spawn::HostSubagent for Arc<RunState> {
     async fn wait(
         &mut self,
-        _self_: Resource<bindings::molecule::agent::spawn::Subagent>,
+        self_: Resource<bindings::molecule::agent::spawn::Subagent>,
     ) -> Result<bindings::molecule::agent::spawn::Outcome, String> {
-        Err("subagents disabled".to_string())
+        let handle = {
+            let mut guard = self.resources.lock().await;
+            guard.subagents.remove(&self_.rep())
+        };
+        match handle {
+            Some(handle) => {
+                let outcome = handle.wait().await?;
+                crate::spawn::add_usage(
+                    &mut self.usage.lock().expect("usage lock"),
+                    &outcome.usage,
+                );
+                Ok(outcome)
+            }
+            None => Err("subagent already waited or dropped".to_string()),
+        }
     }
 
     async fn drop(
         &mut self,
-        _rep: Resource<bindings::molecule::agent::spawn::Subagent>,
+        rep: Resource<bindings::molecule::agent::spawn::Subagent>,
     ) -> wasmtime::Result<()> {
+        let handle = self.resources.lock().await.subagents.remove(&rep.rep());
+        if let Some(handle) = handle {
+            handle.abort();
+        }
         Ok(())
     }
 }
@@ -244,9 +268,19 @@ impl bindings::molecule::agent::spawn::HostSubagent for Arc<RunState> {
 impl bindings::molecule::agent::spawn::Host for Arc<RunState> {
     async fn spawn(
         &mut self,
-        _req: bindings::molecule::agent::spawn::SpawnRequest,
+        req: bindings::molecule::agent::spawn::SpawnRequest,
     ) -> Result<Resource<bindings::molecule::agent::spawn::Subagent>, String> {
-        Err("subagents disabled".to_string())
+        if self.depth_remaining == 0 {
+            return Err("spawn depth exhausted: this run may not start subagents".to_string());
+        }
+        let deadline = std::time::Instant::now() + self.limits.epoch_deadline;
+        let handle = crate::spawn::spawn_child(self, req, deadline)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut guard = self.resources.lock().await;
+        let id = guard.alloc_id();
+        guard.subagents.insert(id, handle);
+        Ok(Resource::new_own(id))
     }
 }
 
@@ -280,7 +314,12 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         };
         if let Some(stream) = stream {
             let mut stream_guard = stream.lock().await;
-            stream_guard.finish().await.map_err(|e| e.to_string())
+            let completion = stream_guard.finish().await.map_err(|e| e.to_string())?;
+            crate::spawn::add_usage(
+                &mut self.usage.lock().expect("usage lock"),
+                &completion.usage,
+            );
+            Ok(completion)
         } else {
             Err("completion stream not found".to_string())
         }

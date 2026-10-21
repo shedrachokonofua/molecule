@@ -427,7 +427,10 @@ impl Host {
                 )
                 .await
             };
-            let res = guard_execution(execution, kill_rx, kill_deadline).await;
+            let res = guard_execution(execution, kill_rx, kill_deadline).await.map(|mut outcome| {
+                outcome.usage = cleanup_state.metered_usage();
+                outcome
+            });
 
             cleanup_state.shutdown_children().await;
             finished_inner.store(true, Ordering::Relaxed);
