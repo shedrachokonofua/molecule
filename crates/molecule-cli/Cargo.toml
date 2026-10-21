@@ -1,0 +1,28 @@
+[package]
+name = "molecule-cli"
+version = "0.1.0"
+edition = "2024"
+description = "Reference embedder for molecule wasm agents"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "molecule"
+path = "src/main.rs"
+
+[dependencies]
+molecule-host = { path = "../molecule-host" }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "signal", "fs"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+toml = "0.8"
+dirs = "6"
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = "0.6"

@@ -1,0 +1,1059 @@
+//! Model providers for the two dialects `--api` accepts, mapped to the host's
+//! [`ModelProvider`] hook.
+//!
+//! Both providers POST a chat completion and read the reply as server-sent
+//! events, so tokens surface as [`ModelDelta`]s while the model is still
+//! generating. The wire formats differ in frame layout; the mapping to
+//! `molecule:model` is shared.
+
+use std::sync::Arc;
+
+use futures::{StreamExt, stream};
+use molecule_host::bindings::molecule::model::chat::DeltaKind as ModelDeltaKind;
+use molecule_host::hooks::{
+    ChatRequest, Completion, Message, ModelCompletionStream, ModelDelta, ModelProvider, Role,
+    ToolCall, ToolSpec, Usage,
+};
+
+/// How long a request may take to connect. The stream itself has no total
+/// deadline: generations run for minutes, so only the idle time between bytes
+/// is bounded.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long the stream may stay silent before it is considered stalled.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// Anthropic requires `max_tokens` on every request; this is the stand-in when
+/// the agent did not pick one.
+const DEFAULT_MAX_TOKENS: u32 = 8192;
+
+/// A client for the providers: rustls for TLS, generous idle time for long
+/// generations.
+pub fn client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .use_rustls_tls()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .build()?)
+}
+
+/// Builds the provider `config` describes: `api` picks the dialect and the
+/// request shape, `api_key_env` names the environment variable holding the key.
+pub fn provider(
+    client: reqwest::Client,
+    url: &str,
+    api: crate::config::Api,
+    model_name: Option<String>,
+    api_key_env: Option<&str>,
+) -> anyhow::Result<Arc<dyn ModelProvider>> {
+    let api_key = api_key_env
+        .map(std::env::var)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("api key environment variable: {e}"))?;
+    let base = url.trim_end_matches('/');
+    Ok(match api {
+        crate::config::Api::Openai => Arc::new(OpenAi {
+            endpoint: format!("{base}/chat/completions"),
+            model_name: model_name.unwrap_or_default(),
+            api_key,
+            client,
+        }),
+        crate::config::Api::Anthropic => {
+            let endpoint = if base.ends_with("/v1") {
+                format!("{base}/messages")
+            } else {
+                format!("{base}/v1/messages")
+            };
+            Arc::new(Anthropic {
+                endpoint,
+                model_name: model_name.unwrap_or_default(),
+                api_key,
+                client,
+            })
+        }
+    })
+}
+
+/// The OpenAI-compatible dialect: `POST {url}/chat/completions`.
+#[derive(Clone)]
+struct OpenAi {
+    endpoint: String,
+    model_name: String,
+    api_key: Option<String>,
+    client: reqwest::Client,
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for OpenAi {
+    async fn complete(
+        &self,
+        request: ChatRequest,
+    ) -> anyhow::Result<Box<dyn ModelCompletionStream>> {
+        let mut body = serde_json::json!({
+            "model": self.model_name,
+            "messages": openai_messages(&request.messages),
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        if !request.tools.is_empty() {
+            body["tools"] = openai_tools(&request.tools);
+        }
+        let mut req = self
+            .client
+            .post(&self.endpoint)
+            .header("Accept", "text/event-stream")
+            .json(&body);
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let response = req.send().await?.error_for_status()?;
+        Ok(Box::new(SseStream::new(response.bytes_stream(), OpenAiWire)))
+    }
+}
+
+/// The Anthropic-compatible dialect: `POST {url}/v1/messages`.
+#[derive(Clone)]
+struct Anthropic {
+    endpoint: String,
+    model_name: String,
+    api_key: Option<String>,
+    client: reqwest::Client,
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for Anthropic {
+    async fn complete(
+        &self,
+        request: ChatRequest,
+    ) -> anyhow::Result<Box<dyn ModelCompletionStream>> {
+        let (system, messages) = anthropic_messages(&request.messages);
+        let mut body = serde_json::json!({
+            "model": self.model_name,
+            "messages": messages,
+            "max_tokens": request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+            "stream": true,
+        });
+        if let Some(system) = system {
+            body["system"] = system;
+        }
+        if !request.tools.is_empty() {
+            body["tools"] = anthropic_tools(&request.tools);
+        }
+        let mut req = self
+            .client
+            .post(&self.endpoint)
+            .header("Accept", "text/event-stream")
+            .header("anthropic-version", "2023-06-01")
+            .json(&body);
+        if let Some(key) = &self.api_key {
+            req = req.header("x-api-key", key);
+        }
+        let response = req.send().await?.error_for_status()?;
+        Ok(Box::new(SseStream::new(response.bytes_stream(), AnthropicWire)))
+    }
+}
+
+fn openai_tools(tools: &[ToolSpec]) -> serde_json::Value {
+    serde_json::Value::Array(
+        tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": loose_json(&t.parameters_json),
+                    },
+                })
+            })
+            .collect(),
+    )
+}
+
+fn anthropic_tools(tools: &[ToolSpec]) -> serde_json::Value {
+    serde_json::Value::Array(
+        tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": loose_json(&t.parameters_json),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Embeds a schema string into a request as JSON. A schema that does not parse
+/// rides as a string, so the model still sees the same text.
+fn loose_json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_string()))
+}
+
+fn openai_messages(messages: &[Message]) -> serde_json::Value {
+    serde_json::Value::Array(
+        messages
+            .iter()
+            .filter_map(|m| match m.role {
+                Role::System => Some(serde_json::json!({ "role": "system", "content": m.content })),
+                Role::User => Some(serde_json::json!({ "role": "user", "content": m.content })),
+                Role::Assistant => {
+                    let mut msg = serde_json::json!({ "role": "assistant" });
+                    if !m.content.is_empty() {
+                        msg["content"] = serde_json::Value::String(m.content.clone());
+                    }
+                    if !m.tool_calls.is_empty() {
+                        msg["tool_calls"] = serde_json::Value::Array(
+                            m.tool_calls
+                                .iter()
+                                .map(|c| {
+                                    serde_json::json!({
+                                        "id": c.id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": c.name,
+                                            "arguments": c.args_json,
+                                        },
+                                    })
+                                })
+                                .collect(),
+                        );
+                    }
+                    Some(msg)
+                }
+                // A tool-role message without the call it answers cannot be
+                // addressed; dropping it beats sending a request the provider
+                // refuses wholesale.
+                Role::Tool => m.tool_call_id.as_ref().map(|id| {
+                    serde_json::json!({ "role": "tool", "tool_call_id": id, "content": m.content })
+                }),
+            })
+            .collect(),
+    )
+}
+
+/// Anthropic takes the system prompt out of band and has no `tool` role:
+/// observations ride as `user` turns carrying the tool result they answer.
+fn anthropic_messages(messages: &[Message]) -> (Option<serde_json::Value>, serde_json::Value) {
+    let mut system = None;
+    let mut out = Vec::new();
+    for m in messages {
+        match m.role {
+            Role::System => system = Some(serde_json::Value::String(m.content.clone())),
+            Role::User => out.push(serde_json::json!({
+                "role": "user",
+                "content": m.content,
+            })),
+            Role::Assistant => {
+                let mut content = Vec::new();
+                if !m.content.is_empty() {
+                    content.push(serde_json::json!({ "type": "text", "text": m.content }));
+                }
+                for c in &m.tool_calls {
+                    content.push(serde_json::json!({
+                        "type": "tool_use",
+                        "id": c.id,
+                        "name": c.name,
+                        "input": loose_json(&c.args_json),
+                    }));
+                }
+                out.push(serde_json::json!({ "role": "assistant", "content": content }));
+            }
+            Role::Tool => out.push(serde_json::json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
+                    "content": m.content,
+                }],
+            })),
+        }
+    }
+    (system, serde_json::Value::Array(out))
+}
+
+/// What one SSE event maps to on the way to the guest.
+enum Mapped {
+    Delta(ModelDelta),
+    Nothing,
+    /// The stream ends after this event, with the carried result.
+    End(anyhow::Result<()>),
+}
+
+/// The accumulated reply, built from the events seen so far.
+#[derive(Default)]
+struct Accumulated {
+    text: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+    input_tokens: u64,
+    output_tokens: u64,
+    /// A tool call still receiving argument fragments.
+    open_tool: Option<ToolCall>,
+}
+
+impl Accumulated {
+    /// Extends the open tool call's arguments, opening a new one when the
+    /// fragment starts a different call.
+    fn push_args(&mut self, id: &str, name: &str, args: &str) {
+        let call = match self.open_tool.as_mut() {
+            Some(call) if id.is_empty() || call.id == id => call,
+            _ => {
+                self.close_tool();
+                self.open_tool = Some(ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    args_json: String::new(),
+                });
+                self.open_tool.as_mut().expect("just inserted")
+            }
+        };
+        call.args_json.push_str(args);
+    }
+
+    fn close_tool(&mut self) {
+        if let Some(mut call) = self.open_tool.take() {
+            if call.name.is_empty() {
+                call.name = "tool".to_string();
+            }
+            self.tool_calls.push(call);
+        }
+    }
+
+    fn completion(&mut self) -> Completion {
+        self.close_tool();
+        Completion {
+            id: String::new(),
+            message: Message {
+                role: Role::Assistant,
+                content: std::mem::take(&mut self.text),
+                reasoning: (!self.reasoning.is_empty())
+                    .then(|| std::mem::take(&mut self.reasoning)),
+                tool_calls: std::mem::take(&mut self.tool_calls),
+                tool_call_id: None,
+            },
+            usage: Usage {
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+            },
+        }
+    }}
+
+/// One dialect's event mapping. Stateless: the stream owns the accumulation.
+trait Wire: Send + Sync {
+    fn event(&self, event: &str, data: &serde_json::Value, acc: &mut Accumulated) -> Mapped;
+}
+
+/// OpenAI chunk mapping: `choices[0].delta` carries `content`,
+/// `reasoning_content` (or `reasoning`), or appended `tool_calls` fragments;
+/// `usage` arrives on its own final chunk.
+struct OpenAiWire;
+
+impl Wire for OpenAiWire {
+    fn event(&self, event: &str, data: &serde_json::Value, acc: &mut Accumulated) -> Mapped {
+        if event == "done" {
+            return Mapped::End(Ok(()));
+        }
+        if let Some(err) = data.get("error") {
+            return Mapped::End(Err(anyhow::anyhow!("model error: {err}")));
+        }
+        if let Some(usage) = data.get("usage").filter(|u| !u.is_null()) {
+            acc.input_tokens = usage.get("prompt_tokens").and_then(as_u64).unwrap_or(0);
+            acc.output_tokens = usage
+                .get("completion_tokens")
+                .and_then(as_u64)
+                .unwrap_or(0);
+        }
+        let Some(choice) = data.get("choices").and_then(|c| c.get(0)) else {
+            return Mapped::Nothing;
+        };
+        let block = choice.get("index").and_then(as_u32).unwrap_or(0);
+        if let Some(calls) = choice.pointer("/delta/tool_calls").and_then(|c| c.as_array()) {
+            for call in calls {
+                let id = call.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                let name = call
+                    .pointer("/function/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let args = call
+                    .pointer("/function/arguments")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                acc.push_args(id, name, args);
+                if !args.is_empty() {
+                    return Mapped::Delta(ModelDelta {
+                        block,
+                        kind: ModelDeltaKind::ToolArgs,
+                        text: args.to_string(),
+                    });
+                }
+            }
+            return Mapped::Nothing;
+        }
+        let reasoning = choice
+            .pointer("/delta/reasoning_content")
+            .or_else(|| choice.pointer("/delta/reasoning"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if !reasoning.is_empty() {
+            acc.reasoning.push_str(reasoning);
+            return Mapped::Delta(ModelDelta {
+                block,
+                kind: ModelDeltaKind::Reasoning,
+                text: reasoning.to_string(),
+            });
+        }
+        let text = choice
+            .pointer("/delta/content")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if !text.is_empty() {
+            acc.text.push_str(text);
+            return Mapped::Delta(ModelDelta {
+                block,
+                kind: ModelDeltaKind::Text,
+                text: text.to_string(),
+            });
+        }
+        match choice.get("finish_reason").and_then(|v| v.as_str()) {
+            // The stream itself ends at `[DONE]` or on close; usage can arrive
+            // in chunks after `finish_reason`, so neither ends the mapping.
+            Some("stop") | Some("tool_calls") | Some("length") | None => Mapped::Nothing,
+            Some(other) => Mapped::End(Err(anyhow::anyhow!(
+                "model stopped early: finish_reason {other}"
+            ))),
+        }
+    }
+}
+
+/// Anthropic event mapping: `message_start` / `content_block_*` /
+/// `message_delta` / `message_stop`.
+struct AnthropicWire;
+
+impl Wire for AnthropicWire {
+    fn event(&self, event: &str, data: &serde_json::Value, acc: &mut Accumulated) -> Mapped {
+        if event == "error" {
+            return Mapped::End(Err(anyhow::anyhow!(
+                "model error: {}",
+                data.get("error").map(|e| e.to_string()).unwrap_or_default()
+            )));
+        }
+        match data.get("type").and_then(|v| v.as_str()) {
+            Some("message_start") => {
+                acc.input_tokens = data
+                    .pointer("/message/usage/input_tokens")
+                    .and_then(as_u64)
+                    .unwrap_or(0);
+                Mapped::Nothing
+            }
+            Some("message_delta") => {
+                acc.output_tokens = data
+                    .pointer("/usage/output_tokens")
+                    .and_then(as_u64)
+                    .unwrap_or(0);
+                Mapped::Nothing
+            }
+            Some("content_block_start") => {
+                let block = data.get("index").and_then(as_u32).unwrap_or(0);
+                match data.pointer("/content_block/type").and_then(|v| v.as_str()) {
+                    Some("tool_use") => {
+                        let id = data
+                            .pointer("/content_block/id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        let name = data
+                            .pointer("/content_block/name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        acc.push_args(id, name, "");
+                        Mapped::Nothing
+                    }
+                    Some("thinking") => thinking_delta(
+                        acc,
+                        block,
+                        data.pointer("/content_block/thinking")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default(),
+                    ),
+                    _ => Mapped::Nothing,
+                }
+            }
+            Some("content_block_delta") => {
+                let block = data.get("index").and_then(as_u32).unwrap_or(0);
+                match data.pointer("/delta/type").and_then(|v| v.as_str()) {
+                    Some("text_delta") => text_delta(
+                        block,
+                        data.pointer("/delta/text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default(),
+                        acc,
+                    ),
+                    Some("thinking_delta") => thinking_delta(
+                        acc,
+                        block,
+                        data.pointer("/delta/thinking")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default(),
+                    ),
+                    Some("input_json_delta") => {
+                        let args = data
+                            .pointer("/delta/partial_json")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        if args.is_empty() {
+                            return Mapped::Nothing;
+                        }
+                        let (id, name) = match &acc.open_tool {
+                            Some(call) => (call.id.clone(), call.name.clone()),
+                            None => (String::new(), String::new()),
+                        };
+                        acc.push_args(&id, &name, args);
+                        Mapped::Delta(ModelDelta {
+                            block,
+                            kind: ModelDeltaKind::ToolArgs,
+                            text: args.to_string(),
+                        })
+                    }
+                    _ => Mapped::Nothing,
+                }
+            }
+            Some("message_stop") => Mapped::End(Ok(())),
+            Some("error") => Mapped::End(Err(anyhow::anyhow!("model error: {data}"))),
+            _ => Mapped::Nothing,
+        }
+    }
+}
+
+fn text_delta(block: u32, text: &str, acc: &mut Accumulated) -> Mapped {
+    if text.is_empty() {
+        return Mapped::Nothing;
+    }
+    acc.text.push_str(text);
+    Mapped::Delta(ModelDelta {
+        block,
+        kind: ModelDeltaKind::Text,
+        text: text.to_string(),
+    })
+}
+
+fn thinking_delta(acc: &mut Accumulated, block: u32, text: &str) -> Mapped {
+    if text.is_empty() {
+        return Mapped::Nothing;
+    }
+    acc.reasoning.push_str(text);
+    Mapped::Delta(ModelDelta {
+        block,
+        kind: ModelDeltaKind::Reasoning,
+        text: text.to_string(),
+    })
+}
+
+fn as_u64(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64()
+}
+
+fn as_u32(value: &serde_json::Value) -> Option<u32> {
+    value.as_u64().and_then(|v| u32::try_from(v).ok())
+}
+
+/// An SSE frame: its `event:` field (empty when the server sent none) and its
+/// parsed `data:` payload.
+struct SseEvent {
+    event: String,
+    data: serde_json::Value,
+}
+
+/// Incremental SSE frame splitter: bytes in, complete frames out.
+#[derive(Default)]
+struct SseParser {
+    buf: String,
+    queue: std::collections::VecDeque<SseEvent>,
+}
+
+impl SseParser {
+    fn feed(&mut self, bytes: &[u8]) {
+        self.buf.push_str(&String::from_utf8_lossy(bytes));
+        while let Some(end) = find_frame_end(&self.buf) {
+            let frame = self.buf[..end].to_string();
+            self.buf.drain(..end);
+            if let Some(event) = parse_frame(&frame) {
+                self.queue.push_back(event);
+            }
+        }
+    }
+
+    /// Parses whatever is left when the server closed without a final blank
+    /// line.
+    fn flush(&mut self) {
+        if !self.buf.is_empty() {
+            let frame = std::mem::take(&mut self.buf);
+            if let Some(event) = parse_frame(&frame) {
+                self.queue.push_back(event);
+            }
+        }
+    }
+
+    fn pop(&mut self) -> Option<SseEvent> {
+        self.queue.pop_front()
+    }
+}
+
+/// Index just past the first blank line — two adjacent line terminators — or
+/// `None` while the frame is still partial.
+fn find_frame_end(buf: &str) -> Option<usize> {
+    let bytes = buf.as_bytes();
+    let mut i = 0;
+    let mut broke = false;
+    while i < bytes.len() {
+        let next = match bytes[i] {
+            b'\r' if bytes.get(i + 1) == Some(&b'\n') => i + 2,
+            b'\r' | b'\n' => i + 1,
+            _ => {
+                broke = false;
+                i += 1;
+                continue;
+            }
+        };
+        if broke {
+            return Some(next);
+        }
+        broke = true;
+        i = next;
+    }
+    None
+}
+
+fn parse_frame(frame: &str) -> Option<SseEvent> {
+    let mut event = String::new();
+    let mut data: Vec<&str> = Vec::new();
+    for line in frame.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            data.push(rest.strip_prefix(' ').unwrap_or(rest));
+        } else if let Some(rest) = line.strip_prefix("event:") {
+            event = rest.trim().to_string();
+        }
+        // Comments (`:`), `id:`, `retry:` and unknown fields are ignored.
+    }
+    let text = data.join("\n");
+    if text.is_empty() {
+        return None;
+    }
+    if text == "[DONE]" {
+        return Some(SseEvent {
+            event: "done".to_string(),
+            data: serde_json::Value::Null,
+        });
+    }
+    // An event whose payload is not JSON carries nothing this layer maps;
+    // comment-only keep-alives land here too.
+    let data = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    Some(SseEvent { event, data })
+}
+
+/// Reads one provider stream: SSE frames in, mapped deltas and a completion
+/// out. `finish` drains what is left, so a guest that never calls `next` still
+/// gets a completion.
+struct SseStream<W: Wire> {
+    bytes: stream::BoxStream<'static, anyhow::Result<Vec<u8>>>,
+    parser: SseParser,
+    wire: W,
+    acc: Accumulated,
+    done: bool,
+    /// A failure the server ended the stream with, re-raised by `finish`.
+    error: Option<anyhow::Error>,
+}
+
+// The pinned byte stream is Send but not Sync; the stream is only ever
+// driven from one task, which its Send+Sync bound on `W` already assumes.
+unsafe impl<W: Wire> Sync for SseStream<W> {}
+
+impl<W: Wire> SseStream<W> {
+    fn new(
+        bytes: impl futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
+        wire: W,
+    ) -> Self {
+        let bytes = bytes
+            .map(|chunk| chunk.map(|b| b.to_vec()).map_err(Into::into))
+            .boxed();
+        Self {
+            bytes,
+            parser: SseParser::default(),
+            wire,
+            acc: Accumulated::default(),
+            done: false,
+            error: None,
+        }
+    }
+
+    /// Next mapped event, buffering bytes until one frame is complete.
+    async fn next_event(&mut self) -> anyhow::Result<Option<SseEvent>> {
+        if let Some(event) = self.parser.pop() {
+            return Ok(Some(event));
+        }
+        while let Some(chunk) = self.bytes.next().await {
+            self.parser.feed(&chunk?);
+            if let Some(event) = self.parser.pop() {
+                return Ok(Some(event));
+            }
+        }
+        self.parser.flush();
+        Ok(self.parser.pop())
+    }
+}
+
+#[async_trait::async_trait]
+impl<W: Wire> ModelCompletionStream for SseStream<W> {
+    async fn next_delta(&mut self) -> anyhow::Result<Option<ModelDelta>> {
+        loop {
+            if self.done {
+                return Ok(None);
+            }
+            let Some(event) = self.next_event().await? else {
+                self.done = true;
+                return Ok(None);
+            };
+            match self.wire.event(&event.event, &event.data, &mut self.acc) {
+                Mapped::Delta(delta) => return Ok(Some(delta)),
+                Mapped::Nothing => continue,
+                Mapped::End(result) => {
+                    self.done = true;
+                    if let Err(err) = result {
+                        self.error = Some(err);
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn finish(&mut self) -> anyhow::Result<Completion> {
+        if !self.done {
+            self.done = true;
+            while let Some(event) = self.next_event().await? {
+                match self.wire.event(&event.event, &event.data, &mut self.acc) {
+                    Mapped::End(Ok(())) => break,
+                    Mapped::End(Err(err)) => {
+                        self.error = Some(err);
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+        }
+        match self.error.take() {
+            Some(err) => Err(err),
+            None => Ok(self.acc.completion()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(parser: &mut SseParser, text: &str) -> Vec<(String, serde_json::Value)> {
+        parser.feed(text.as_bytes());
+        let mut out = Vec::new();
+        while let Some(event) = parser.pop() {
+            out.push((event.event, event.data));
+        }
+        out
+    }
+
+    #[test]
+    fn test_a_frame_split_across_chunks_reassembles_into_one_event() {
+        let mut parser = SseParser::default();
+        assert!(feed(&mut parser, "data: {\"a\"").is_empty(), "partial frame yields nothing");
+        let events = feed(&mut parser, ": 1}\n\ndata: {\"b\": 2}\n\n");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].1, serde_json::json!({ "a": 1 }));
+        assert_eq!(events[1].1, serde_json::json!({ "b": 2 }));
+    }
+
+    #[test]
+    fn test_crlf_frames_and_event_fields() {
+        let mut parser = SseParser::default();
+        let events = feed(
+            &mut parser,
+            "event: content_block_delta\r\ndata: {\"x\":1}\r\n\r\n",
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "content_block_delta");
+        assert_eq!(events[0].1, serde_json::json!({ "x": 1 }));
+    }
+
+    #[test]
+    fn test_done_sentinel_and_comments() {
+        let mut parser = SseParser::default();
+        let events = feed(&mut parser, ": keep-alive\n\ndata: [DONE]\n\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "done");
+    }
+
+    #[test]
+    fn test_flush_parses_a_trailing_frame_without_blank_line() {
+        let mut parser = SseParser::default();
+        assert!(feed(&mut parser, "data: {\"last\":true}\n").is_empty());
+        parser.flush();
+        assert_eq!(
+            parser.pop().expect("trailing frame").data,
+            serde_json::json!({ "last": true })
+        );
+    }
+
+    /// Drives one wire mapping over raw SSE text, delivered in 7-byte chunks
+    /// so frame-splitting logic is exercised too.
+    async fn run_wire<W: Wire>(
+        wire: W,
+        text: &str,
+    ) -> (Vec<ModelDelta>, anyhow::Result<Completion>) {
+        let chunks: Vec<reqwest::Result<bytes::Bytes>> = text
+            .as_bytes()
+            .chunks(7)
+            .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+            .collect();
+        let mut stream = SseStream::new(futures::stream::iter(chunks), wire);
+        let mut deltas = Vec::new();
+        while let Some(delta) = stream.next_delta().await.expect("next delta") {
+            deltas.push(delta);
+        }
+        let completion = stream.finish().await;
+        (deltas, completion)
+    }
+
+    fn text(s: &str) -> ModelDelta {
+        ModelDelta {
+            block: 0,
+            kind: ModelDeltaKind::Text,
+            text: s.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_openai_text_deltas_accumulate_into_the_completion() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (deltas, completion) = run_wire(OpenAiWire, sse).await;
+        assert_eq!(deltas.len(), 2, "only content maps to deltas: {deltas:?}");
+        assert_eq!(deltas[0].text, "Hel");
+        assert_eq!(deltas[1].text, "lo");
+        let completion = completion.expect("completion");
+        assert_eq!(completion.message.content, "Hello");
+        assert!(completion.message.tool_calls.is_empty());
+        assert_eq!(completion.usage.input_tokens, 11);
+        assert_eq!(completion.usage.output_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn test_openai_tool_call_fragments_reassemble() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (deltas, completion) = run_wire(OpenAiWire, sse).await;
+        assert_eq!(
+            deltas.iter().map(|d| d.text.as_str()).collect::<Vec<_>>(),
+            vec!["{\"command\":", "\"ls\"}"]
+        );
+        let completion = completion.expect("completion");
+        assert_eq!(completion.message.tool_calls.len(), 1);
+        let call = &completion.message.tool_calls[0];
+        assert_eq!(call.id, "call-1");
+        assert_eq!(call.name, "bash");
+        assert_eq!(call.args_json, "{\"command\":\"ls\"}");
+    }
+
+    #[tokio::test]
+    async fn test_openai_error_event_fails_the_completion() {
+        let sse = "data: {\"error\":{\"message\":\"rate limited\"}}\n\n";
+        let (deltas, completion) = run_wire(OpenAiWire, sse).await;
+        assert!(deltas.is_empty());
+        let err = completion.expect_err("error event must fail");
+        assert!(format!("{err:#}").contains("rate limited"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn test_openai_reasoning_maps_to_reasoning_deltas() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"act\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (deltas, completion) = run_wire(OpenAiWire, sse).await;
+        assert_eq!(
+            deltas.iter().map(|d| d.kind).collect::<Vec<_>>(),
+            vec![ModelDeltaKind::Reasoning, ModelDeltaKind::Text]
+        );
+        let completion = completion.expect("completion");
+        assert_eq!(completion.message.reasoning.as_deref(), Some("think"));
+        assert_eq!(completion.message.content, "act");
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_blocks_map_to_deltas_and_tool_calls() {
+        let sse = r##"event: message_start
+data: {"type":"message_start","message":{"id":"m1","usage":{"input_tokens":5}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"fixing"}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu-9","name":"bash"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\": "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"ls\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","usage":{"output_tokens":3}}
+
+event: message_stop
+data: {"type":"message_stop"}
+"##;
+        let (deltas, completion) = run_wire(AnthropicWire, sse).await;
+        assert_eq!(deltas.len(), 3, "text plus two arg fragments: {deltas:?}");
+        assert_eq!(deltas[0].block, 0);
+        assert_eq!(deltas[0].kind, ModelDeltaKind::Text);
+        assert_eq!(deltas[1].block, 1);
+        assert_eq!(deltas[1].kind, ModelDeltaKind::ToolArgs);
+        let completion = completion.expect("completion");
+        assert_eq!(completion.message.content, "fixing");
+        assert_eq!(completion.message.tool_calls.len(), 1);
+        let call = &completion.message.tool_calls[0];
+        assert_eq!(call.id, "tu-9");
+        assert_eq!(call.name, "bash");
+        assert_eq!(call.args_json, "{\"command\": \"ls\"}");
+        assert_eq!(completion.usage.input_tokens, 5);
+        assert_eq!(completion.usage.output_tokens, 3);
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_thinking_maps_to_reasoning_deltas() {
+        let sse = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"so\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (deltas, completion) = run_wire(AnthropicWire, sse).await;
+        assert_eq!(
+            deltas.iter().map(|d| d.kind).collect::<Vec<_>>(),
+            vec![ModelDeltaKind::Reasoning, ModelDeltaKind::Text]
+        );
+        let completion = completion.expect("completion");
+        assert_eq!(completion.message.reasoning.as_deref(), Some("hmm"));
+        assert_eq!(completion.message.content, "so");
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_error_event_fails_the_completion() {
+        let sse = "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"}}\n\n";
+        let (_, completion) = run_wire(AnthropicWire, sse).await;
+        let err = completion.expect_err("error event must fail");
+        assert!(format!("{err:#}").contains("overloaded"), "{err:#}");
+    }
+
+    #[test]
+    fn test_openai_request_messages_cover_every_role() {
+        let messages = vec![
+            Message {
+                role: Role::System,
+                content: "sys".to_string(),
+                reasoning: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: "calling".to_string(),
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".to_string(),
+                    name: "bash".to_string(),
+                    args_json: "{}".to_string(),
+                }],
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::Tool,
+                content: "out".to_string(),
+                reasoning: None,
+                tool_calls: vec![],
+                tool_call_id: Some("c1".to_string()),
+            },
+        ];
+        let body = openai_messages(&messages);
+        assert_eq!(
+            body,
+            serde_json::json!([
+                { "role": "system", "content": "sys" },
+                { "role": "assistant", "content": "calling", "tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": { "name": "bash", "arguments": "{}" }
+                }] },
+                { "role": "tool", "tool_call_id": "c1", "content": "out" },
+            ])
+        );
+    }
+
+    #[test]
+    fn test_anthropic_request_messages_cover_every_role() {
+        let messages = vec![
+            Message {
+                role: Role::System,
+                content: "sys".to_string(),
+                reasoning: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::Assistant,
+                content: "calling".to_string(),
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".to_string(),
+                    name: "bash".to_string(),
+                    args_json: "{\"x\":1}".to_string(),
+                }],
+                tool_call_id: None,
+            },
+            Message {
+                role: Role::Tool,
+                content: "out".to_string(),
+                reasoning: None,
+                tool_calls: vec![],
+                tool_call_id: Some("c1".to_string()),
+            },
+        ];
+        let (system, body) = anthropic_messages(&messages);
+        assert_eq!(system, Some(serde_json::json!("sys")));
+        assert_eq!(
+            body,
+            serde_json::json!([
+                { "role": "assistant", "content": [
+                    { "type": "text", "text": "calling" },
+                    { "type": "tool_use", "id": "c1", "name": "bash", "input": { "x": 1 } }
+                ] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "c1", "content": "out" }
+                ] },
+            ])
+        );
+    }
+}
