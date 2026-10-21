@@ -13,6 +13,23 @@ pub struct ModelConfig {
     pub api_key_env: Option<String>,
 }
 
+/// Subagent limits from the `[subagents]` table: how deep children may nest and
+/// how many run at once. The defaults allow two levels and four concurrent children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subagents {
+    pub max_depth: u32,
+    pub max_concurrency: u32,
+}
+
+impl Default for Subagents {
+    fn default() -> Self {
+        Self {
+            max_depth: 2,
+            max_concurrency: 4,
+        }
+    }
+}
+
 /// The model dialect spoken at `url`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -56,10 +73,19 @@ struct ModelFile {
     api_key_env: Option<String>,
 }
 
-/// The whole config file; only `[model]` is defined today.
+/// The `[subagents]` table of the config file; every field optional.
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+struct SubagentsFile {
+    max_depth: Option<u32>,
+    max_concurrency: Option<u32>,
+}
+
+/// The whole config file.
 #[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
 struct ConfigFile {
     model: ModelFile,
+    #[serde(default)]
+    subagents: SubagentsFile,
 }
 
 impl ModelConfig {
