@@ -114,7 +114,10 @@ fn text_turn(text: &str) -> ScriptedTurn {
         deltas: Vec::new(),
         tool_calls: Vec::new(),
         text: text.to_string(),
-        usage: Default::default(),
+        usage: molecule_host::hooks::Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+        },
     }
 }
 
@@ -127,7 +130,10 @@ fn call_turn(id: &str, name: &str, args_json: &str) -> ScriptedTurn {
             args_json: args_json.to_string(),
         }],
         text: String::new(),
-        usage: Default::default(),
+        usage: molecule_host::hooks::Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+        },
     }
 }
 
