@@ -13,6 +13,7 @@ mod component {
         generate_all,
     });
 
+    use self::molecule::agent::control as wit_control;
     use self::molecule::agent::events;
     use self::molecule::agent::types::{
         ActionSpace, Delta as WitDelta, DeltaKind as WitDeltaKind, Event, Outcome, Request,
@@ -22,11 +23,13 @@ mod component {
     use self::molecule::model::types as model_types;
     use self::molecule::policy::check as policy_check;
     use self::molecule::tools::call as tool_call;
+    use ::molecule::control::{Control, ControlSource};
     use ::molecule::deltas::{Delta, DeltaKind};
     use ::molecule::react::{
-        self, Bounds, EventSink, ModelClient, PolicyGate, RunConfig, StreamPiece, ToolCall,
+        self, Bounds, EventSink, ModelClient, PolicyGate, RunConfig, RunIo, StreamPiece, ToolCall,
         ToolHost, Turn, Verdict,
     };
+    use ::molecule::session::SessionState;
     use serde_json::Value;
 
     struct Agent;
@@ -40,19 +43,21 @@ mod component {
                 }
                 None => None,
             };
+            let system = system_prompt_with_skills(&req.config.system_prompt);
+            let tools = tool_specs(req.config.action_space, req.config.plan);
+            let fixed_overhead_tokens = fixed_overhead_tokens(&system, &tools);
             let config = RunConfig {
                 bounds: Bounds {
                     max_turns: req.config.limits.max_turns,
                     deadline_ms: req.config.limits.deadline_ms,
+                    context_window: req.config.limits.context_window,
+                    fixed_overhead_tokens,
                 },
                 plan_enabled: req.config.plan,
                 answer_schema: schema.as_ref(),
             };
 
-            let mut model = WitModel {
-                system: req.config.system_prompt.clone(),
-                tools: tool_specs(req.config.action_space, req.config.plan),
-            };
+            let mut model = WitModel { system, tools };
             let mut tools = WitTools {
                 builtins: if matches!(req.config.action_space, ActionSpace::Bash) {
                     ::molecule::tools::Builtins::bash_only(
@@ -68,25 +73,38 @@ mod component {
             let mut sink = WitSink;
             let mut clock = MonotonicClock::default();
 
-            let outcome = react::run(
+            let stored = match &req.session {
+                Some(bytes) => {
+                    SessionState::decode(bytes).map_err(|e| format!("request session: {e}"))?
+                }
+                None => SessionState::default(),
+            };
+            let mut control = WitControl;
+            let outcome = react::run_resumed(
                 &req.input,
+                stored,
                 &config,
-                &mut model,
-                &mut tools,
-                &mut policy,
-                &mut sink,
+                RunIo {
+                    model: &mut model,
+                    tools: &mut tools,
+                    policy: &mut policy,
+                    sink: &mut sink,
+                    control: &mut control,
+                },
                 &mut || clock.now_ms(),
             );
+            let session = outcome.session.encode();
 
             Ok(Outcome {
                 status: match outcome.status {
                     react::Status::Completed => WitStatus::Completed,
                     react::Status::Failed => WitStatus::Failed,
                     react::Status::Stuck => WitStatus::Stuck,
+                    react::Status::Canceled => WitStatus::Canceled,
                     react::Status::MaxTurns | react::Status::Deadline => WitStatus::Stuck,
                 },
                 answer: outcome.answer,
-                session: Vec::new(),
+                session,
                 usage: model_types::Usage {
                     input_tokens: 0,
                     output_tokens: 0,
@@ -107,6 +125,16 @@ mod component {
             let start_ns = *self.start_ns.get_or_insert(now_ns);
             now_ns.saturating_sub(start_ns) / 1_000_000
         }
+    }
+
+    /// Tokens every completion spends before the history: the system prompt with
+    /// its skill catalog and each tool's name, description and parameter schema.
+    fn fixed_overhead_tokens(system: &str, tools: &[model_types::ToolSpec]) -> u64 {
+        let tool_bytes: usize = tools
+            .iter()
+            .map(|t| t.name.len() + t.description.len() + t.parameters_json.len())
+            .sum();
+        ::molecule::compaction::estimate_bytes_as_tokens(system.len() + tool_bytes)
     }
 
     struct WitModel {
@@ -162,6 +190,59 @@ mod component {
                     })
                     .collect(),
             })
+        }
+
+        fn summarize(&mut self, history: &[react::Message]) -> Result<String, String> {
+            let transcript: String = history
+                .iter()
+                .map(|message| match message {
+                    // Compaction has already rendered and bounded these fragments.
+                    react::Message::User(text) => text.clone(),
+                    other => {
+                        ::molecule::compaction::render_summary_source(std::slice::from_ref(other))
+                    }
+                })
+                .collect();
+            let messages = vec![
+                model_types::Message {
+                    role: model_types::Role::System,
+                    content: SUMMARY_PROMPT.to_string(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                model_types::Message {
+                    role: model_types::Role::User,
+                    content: transcript,
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+            ];
+
+            let stream = chat::complete(&chat::ChatRequest {
+                messages,
+                tools: Vec::new(),
+                max_tokens: Some(1024),
+                tool_choice: chat::ToolChoice::None,
+            })?;
+            let completion = stream.finish()?;
+            Ok(completion.message.content)
+        }
+    }
+
+    const SUMMARY_PROMPT: &str = "Summarize the work so far in a few short paragraphs: what was asked, what was learned, what was changed, and what remains. Plain text only; do not call tools.";
+
+    /// The configured prompt followed by the skill catalog under `/skills`, if the
+    /// embedder mounted any. Only names and descriptions go in; the model reads a
+    /// skill's files with its tools when a task calls for it.
+    fn system_prompt_with_skills(system: &str) -> String {
+        let skills = ::molecule::skills::scan(std::path::Path::new("/skills"));
+        let catalog = ::molecule::skills::catalog_block(&skills);
+        if catalog.is_empty() {
+            system.to_string()
+        } else {
+            format!("{system}\n\n{catalog}")
         }
     }
 
@@ -381,8 +462,26 @@ mod component {
             match policy_check::check(&wit_call) {
                 policy_check::Verdict::Allow => Verdict::Allow,
                 policy_check::Verdict::Deny(reason) => Verdict::Deny(reason),
-                policy_check::Verdict::Ask(reason) => Verdict::Deny(reason),
+                policy_check::Verdict::Ask(id) => Verdict::Ask(id),
             }
+        }
+    }
+
+    struct WitControl;
+
+    impl ControlSource for WitControl {
+        fn poll(&mut self) -> Vec<Control> {
+            wit_control::poll()
+                .into_iter()
+                .map(|msg| match msg {
+                    wit_control::ControlMsg::Steer(text) => Control::Steer(text),
+                    wit_control::ControlMsg::Approval(a) => Control::Approval {
+                        id: a.id,
+                        approved: a.approved,
+                    },
+                    wit_control::ControlMsg::Cancel(reason) => Control::Cancel(reason),
+                })
+                .collect()
         }
     }
 

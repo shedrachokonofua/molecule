@@ -1,0 +1,653 @@
+//! Context management, sessions, steering, cancel, approvals and skills, run
+//! end to end through the stock `molecule-agent` component.
+//!
+//! These skip when the components are not built. Set
+//! `MOLECULE_REQUIRE_COMPONENTS=1` to make a missing component a failure.
+//! Build them with `bash commands/coreutils/build.sh` and
+//! `bash agents/molecule-agent/build.sh`.
+
+use molecule_host::hooks::{
+    ActionSpace, AgentConfig, AgentLimits, HostConfig, PolicyHook, PolicyVerdict, RunRequest,
+    Status, ToolCall,
+};
+use molecule_host::limits::Limits;
+use molecule_host::registry::Registry;
+use molecule_host::run::Host;
+use molecule_host::testing::{ScriptedModel, ScriptedTurn, require_component};
+use molecule_host::workspace::{Workspace, WorkspaceMode};
+use std::sync::Arc;
+use std::time::Duration;
+
+const AGENT: &str = "molecule-agent";
+
+/// The agent component bytes, or `None` (skip) when they are not built.
+fn agent_bytes() -> Option<Vec<u8>> {
+    require_component(AGENT)
+}
+
+fn request(input: &str, context_window: u32, session: Option<Vec<u8>>) -> RunRequest {
+    RunRequest {
+        input: input.to_string(),
+        config: AgentConfig {
+            system_prompt: "You are a careful coding agent.".to_string(),
+            action_space: ActionSpace::Tools,
+            limits: AgentLimits {
+                max_turns: 20,
+                // The deadline also covers component compilation, and CI runs tests in parallel.
+                deadline_ms: 600_000,
+                context_window,
+                spawn_depth_remaining: 0,
+                spawn_max_concurrency: 0,
+            },
+            answer_schema: None,
+            plan: false,
+        },
+        session,
+    }
+}
+
+/// A host whose model is `model` and whose commands come from the coreutils
+/// registry when it is built.
+fn host_with(model: ScriptedModel) -> anyhow::Result<Host> {
+    let components = molecule_host::testing::components_dir()
+        .ok_or_else(|| anyhow::anyhow!("components directory missing"))?;
+    let registry = Registry::load(&components)?;
+    let config = HostConfig::new(registry)
+        .limits(Limits {
+            epoch_deadline: Duration::from_secs(600),
+            memory_bytes: 512 * 1024 * 1024,
+        })
+        .model_provider(Arc::new(model));
+    Ok(Host::new(config))
+}
+
+/// A host whose model is `model` and whose embedder tools come from `tools`.
+fn host_with_tools(
+    model: ScriptedModel,
+    tools: Arc<dyn molecule_host::hooks::ToolProvider>,
+) -> anyhow::Result<Host> {
+    let components = molecule_host::testing::components_dir()
+        .ok_or_else(|| anyhow::anyhow!("components directory missing"))?;
+    let registry = Registry::load(&components)?;
+    let config = HostConfig::new(registry)
+        .limits(Limits {
+            epoch_deadline: Duration::from_secs(600),
+            memory_bytes: 512 * 1024 * 1024,
+        })
+        .model_provider(Arc::new(model))
+        .tool_provider(tools);
+    Ok(Host::new(config))
+}
+
+/// A host whose policy asks for approval of the call with the given `id`. The
+/// ask id is the message the policy returns, so `approve(id, ..)` resolves it.
+fn host_asking(model: ScriptedModel, ask_id: &str) -> anyhow::Result<Host> {
+    let components = molecule_host::testing::components_dir()
+        .ok_or_else(|| anyhow::anyhow!("components directory missing"))?;
+    let registry = Registry::load(&components)?;
+    let config = HostConfig::new(registry)
+        .limits(Limits {
+            epoch_deadline: Duration::from_secs(600),
+            memory_bytes: 512 * 1024 * 1024,
+        })
+        .model_provider(Arc::new(model))
+        .policy_hook(Arc::new(AskEvery(ask_id.to_string())));
+    Ok(Host::new(config))
+}
+
+/// Asks before every tool call, with `.0` as the ask id.
+struct AskEvery(String);
+
+#[async_trait::async_trait]
+impl PolicyHook for AskEvery {
+    async fn check(&self, _call: &ToolCall) -> anyhow::Result<PolicyVerdict> {
+        Ok(PolicyVerdict::Ask(self.0.clone()))
+    }
+}
+
+fn workspace_in(dir: &std::path::Path) -> Workspace {
+    Workspace::new(dir.to_path_buf(), WorkspaceMode::ReadWrite)
+}
+
+fn text_turn(text: &str) -> ScriptedTurn {
+    ScriptedTurn {
+        deltas: Vec::new(),
+        tool_calls: Vec::new(),
+        text: text.to_string(),
+    }
+}
+
+fn call_turn(id: &str, name: &str, args_json: &str) -> ScriptedTurn {
+    ScriptedTurn {
+        deltas: Vec::new(),
+        tool_calls: vec![ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            args_json: args_json.to_string(),
+        }],
+        text: String::new(),
+    }
+}
+
+/// The bytes of a session blob whose version is `version`, with the same shape
+/// the SDK writes. Used to hand the agent a version it must refuse.
+fn session_blob(version: u32) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "version": version,
+        "state": {
+            "history": [],
+            "summary": "",
+            "plan": null,
+            "stub_passes": 0,
+            "fold_passes": 0,
+            "pending_call_ids": [],
+        },
+    }))
+    .expect("session blob serializes")
+}
+
+#[tokio::test]
+async fn test_a_two_turn_session_resumes_from_its_serialized_state() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![text_turn("first done"), text_turn("second done")]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+
+    let first = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("first task", 100_000, None),
+        )
+        .join()
+        .await?;
+    assert_eq!(first.status, Status::Completed);
+    assert!(!first.session.is_empty(), "the outcome carries a session");
+
+    let second = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("second task", 100_000, Some(first.session.clone())),
+        )
+        .join()
+        .await?;
+    assert_eq!(second.status, Status::Completed);
+    assert_eq!(second.answer, "second done");
+
+    let requests = model.requests();
+    let second_turn = requests.last().expect("second run made a model call");
+    let texts: Vec<String> = second_turn
+        .messages
+        .iter()
+        .map(|m| m.content.clone())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("first task")),
+        "the resumed run sees the first task: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("second task")),
+        "the resumed run sees the new input: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("first done")),
+        "the resumed run sees the first answer it refers to: {texts:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_an_unknown_session_version_is_refused() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![text_turn("never reached")]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("task", 100_000, Some(session_blob(99))),
+        )
+        .join()
+        .await;
+
+    match outcome {
+        Ok(out) => assert_eq!(
+            out.status,
+            Status::Failed,
+            "a version this build does not read must fail the run"
+        ),
+        Err(e) => assert!(
+            format!("{e:#}").contains("session"),
+            "the refusal names the session: {e:#}"
+        ),
+    }
+    assert!(
+        model.requests().is_empty(),
+        "a refused session must not reach the model"
+    );
+    Ok(())
+}
+
+/// A `read_file` turn that reads the bulky file, so each turn adds about 4,000 bytes
+/// of observation to the history.
+fn read_bulk_turn(id: &str) -> ScriptedTurn {
+    call_turn(id, "read_file", r#"{"path":"/work/bulk.txt"}"#)
+}
+
+/// A `write_file` turn whose arguments carry 4,100 bytes. Stubbing replaces
+/// only tool outputs, so this bulk stays in the history and reaches the fold threshold.
+fn write_bulk_args_turn(id: &str, path: &str) -> ScriptedTurn {
+    let args = serde_json::json!({ "path": path, "content": "x".repeat(4_100) }).to_string();
+    call_turn(id, "write_file", &args)
+}
+
+/// Writes the 4,000-byte file the compaction tests read.
+fn write_bulk(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::write(dir.join("bulk.txt"), "x".repeat(4_000))
+}
+
+#[tokio::test]
+async fn test_compaction_stubs_the_middle_at_sixty_percent() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    // A 12,000-token window is 48,000 bytes: 60% is crossed by the sixth read, and
+    // 85% is not reached within these turns, so only the stub stage runs.
+    let model = ScriptedModel::new(
+        (0..8)
+            .map(|i| read_bulk_turn(&format!("c{i}")))
+            .chain([text_turn("done")])
+            .collect(),
+    );
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+    write_bulk(dir.path())?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("read repeatedly", 12_000, None),
+        )
+        .join()
+        .await?;
+
+    assert_protocol_valid_requests(&model.requests());
+    assert_eq!(outcome.status, Status::Completed);
+    let last = model
+        .requests()
+        .last()
+        .expect("the model was called")
+        .messages
+        .clone();
+    assert!(
+        last.iter()
+            .any(|m| m.content == "[output elided to save context]"),
+        "past sixty percent, the middle reads reach the model as stubs"
+    );
+    assert!(
+        last.iter().any(|m| m.content.starts_with("xxxx")),
+        "the recent reads stay verbatim"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent()
+-> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    // 85% of 12,000 tokens is 40,800 bytes. Each write adds about 4,068 bytes of
+    // arguments and observation, so the tenth write crosses the mark. A fold's
+    // middle is summarized in bounded chunks, so each fold makes two summary calls
+    // here, and each takes a scripted turn before the run resumes. The fold leaves
+    // the window at its threshold again after six more writes, so a second fold
+    // summarizes there, and the final answer comes last.
+    let model = ScriptedModel::new(
+        (0..10)
+            .map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt"))
+            .chain([
+                text_turn("earlier: wrote out.txt repeatedly"),
+                text_turn("earlier: wrote out.txt repeatedly"),
+            ])
+            .chain((10..16).map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt")))
+            .chain([
+                text_turn("earlier: wrote out.txt repeatedly, again"),
+                text_turn("earlier: wrote out.txt repeatedly, again"),
+            ])
+            .chain([text_turn("done")])
+            .collect(),
+    );
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+    write_bulk(dir.path())?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("read repeatedly", 12_000, None),
+        )
+        .join()
+        .await?;
+
+    assert_protocol_valid_requests(&model.requests());
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(outcome.answer, "done");
+    let after_fold = model
+        .requests()
+        .last()
+        .expect("the model was called")
+        .messages
+        .clone();
+    assert!(
+        after_fold.iter().any(|m| m
+            .content
+            .contains("Summary of earlier work: earlier: wrote out.txt repeatedly, again")),
+        "past eighty-five percent, the middle is replaced by the latest summary"
+    );
+    Ok(())
+}
+
+/// An embedder tool that announces its start and then blocks until released, so a
+/// test can steer while a tool step is in flight.
+struct BlockingProbe {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl molecule_host::hooks::ToolProvider for BlockingProbe {
+    async fn list(&self) -> anyhow::Result<Vec<molecule_host::hooks::ToolSpec>> {
+        Ok(vec![molecule_host::hooks::ToolSpec {
+            name: "probe".to_string(),
+            description: "Reports that it ran.".to_string(),
+            parameters_json: r#"{"type":"object","properties":{}}"#.to_string(),
+        }])
+    }
+
+    async fn invoke(&self, _name: String, _args_json: String) -> anyhow::Result<String> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok("probe done".to_string())
+    }
+}
+
+#[tokio::test]
+async fn test_steering_mid_run_appends_a_user_message_before_the_next_call() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![call_turn("c0", "probe", "{}"), text_turn("ok")]);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let provider = BlockingProbe {
+        started: started.clone(),
+        release: release.clone(),
+    };
+    let host = host_with_tools(model.clone(), Arc::new(provider))?;
+    let dir = tempfile::tempdir()?;
+
+    let handle = host.run_agent(
+        &bytes,
+        workspace_in(dir.path()),
+        request("run the probe", 100_000, None),
+    );
+    started.notified().await;
+    handle.steer("prefer the README");
+    release.notify_one();
+    let outcome = handle.join().await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    let second_call = model
+        .requests()
+        .get(1)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("the run made no second model call"))?;
+    assert!(
+        second_call.messages.iter().any(|m| {
+            matches!(m.role, molecule_host::hooks::Role::User)
+                && m.content.contains("prefer the README")
+        }),
+        "the steer sent during a tool step must reach the next model call as a user message: {:?}",
+        second_call.messages
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_cancel_stops_the_run_with_the_canceled_status() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("c0", "read_file", r#"{"path":"/work/a.txt"}"#),
+        text_turn("should not finish"),
+    ]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("a.txt"), "hello")?;
+
+    let handle = host.run_agent(
+        &bytes,
+        workspace_in(dir.path()),
+        request("look around", 100_000, None),
+    );
+    handle.cancel("enough");
+    let outcome = handle.join().await?;
+
+    assert_eq!(outcome.status, Status::Canceled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_an_approved_ask_runs_the_tool() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("c0", "read_file", r#"{"path":"/work/a.txt"}"#),
+        text_turn("ok"),
+    ]);
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("a.txt"), "hello")?;
+    let handle = host_asking(model.clone(), "c0")?.run_agent(
+        &bytes,
+        workspace_in(dir.path()),
+        request("read", 100_000, None),
+    );
+    handle.approve("c0", true);
+    let outcome = handle.join().await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    let ran = model
+        .requests()
+        .iter()
+        .any(|r| r.messages.iter().any(|m| m.content.contains("hello")));
+    assert!(
+        ran,
+        "the approved read ran and its content reached the model"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_denied_ask_returns_the_refusal_to_the_model() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("c0", "read_file", r#"{"path":"/work/a.txt"}"#),
+        text_turn("ok"),
+    ]);
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("a.txt"), "hello")?;
+    let handle = host_asking(model.clone(), "c0")?.run_agent(
+        &bytes,
+        workspace_in(dir.path()),
+        request("read", 100_000, None),
+    );
+    handle.approve("c0", false);
+    let outcome = handle.join().await?;
+
+    assert_eq!(
+        outcome.status,
+        Status::Completed,
+        "a denial does not end the run"
+    );
+    let requests = model.requests();
+    let refused = requests.iter().any(|r| {
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("approval denied"))
+    });
+    assert!(refused, "the model sees the denial as the tool result");
+    let ran = requests
+        .iter()
+        .any(|r| r.messages.iter().any(|m| m.content.contains("hello")));
+    assert!(
+        !ran,
+        "a denied read must not run, so its content never reaches the model"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_skills_are_listed_in_the_system_prompt() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![text_turn("ok")]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+    let skills = tempfile::tempdir()?;
+    let skill_dir = skills.path().join("pdf-tools");
+    std::fs::create_dir_all(&skill_dir)?;
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: pdf-tools\ndescription: Extract text from PDFs.\n---\n# Body\n",
+    )?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()).with_skills_dir(Some(skills.path().to_path_buf())),
+            request("task", 100_000, None),
+        )
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    let system = &model.requests()[0].messages[0].content;
+    assert!(
+        system.contains("- pdf-tools: Extract text from PDFs."),
+        "the skill is listed one line each in the system prompt: {system}"
+    );
+    assert_protocol_valid_requests(&model.requests());
+    Ok(())
+}
+
+/// Validates that every model request conforms to protocol:
+/// - Tool messages only appear after an Assistant message that requested them with a matching tool_call_id.
+/// - All tool calls in an Assistant message are answered before subsequent turns.
+/// - No orphan tool results or unanswered tool calls across chunks or requests.
+fn assert_protocol_valid_requests(requests: &[molecule_host::hooks::ChatRequest]) {
+    for (req_idx, req) in requests.iter().enumerate() {
+        let mut pending_tool_calls: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (msg_idx, msg) in req.messages.iter().enumerate() {
+            match msg.role {
+                molecule_host::hooks::Role::System => {
+                    assert!(
+                        pending_tool_calls.is_empty(),
+                        "request {req_idx} msg {msg_idx}: system message while tool calls pending: {pending_tool_calls:?}"
+                    );
+                }
+                molecule_host::hooks::Role::User => {
+                    assert!(
+                        pending_tool_calls.is_empty(),
+                        "request {req_idx} msg {msg_idx}: user message while tool calls pending: {pending_tool_calls:?}"
+                    );
+                }
+                molecule_host::hooks::Role::Assistant => {
+                    assert!(
+                        pending_tool_calls.is_empty(),
+                        "request {req_idx} msg {msg_idx}: assistant message while earlier tool calls pending: {pending_tool_calls:?}"
+                    );
+                    for call in &msg.tool_calls {
+                        pending_tool_calls.insert(call.id.clone());
+                    }
+                }
+                molecule_host::hooks::Role::Tool => {
+                    let call_id = msg
+                        .tool_call_id
+                        .as_ref()
+                        .expect("tool message must have tool_call_id");
+                    assert!(
+                        pending_tool_calls.remove(call_id),
+                        "request {req_idx} msg {msg_idx}: orphan tool result for call_id {call_id}; pending: {pending_tool_calls:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            pending_tool_calls.is_empty(),
+            "request {req_idx} ended with unanswered tool calls: {pending_tool_calls:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_large_system_prompt_triggers_compaction_with_compactable_history()
+-> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    // Window: 12,000 tokens = 48,000 bytes.
+    // 60% threshold is 7,200 tokens.
+    // A 20,000-byte system prompt is ~5,000 tokens of fixed overhead.
+    // 5 reads add ~5,000 tokens of history.
+    // History alone (~5,000 tokens / 12,000 = ~41%) is well below 60%.
+    // But history + fixed overhead (~10,000 tokens / 12,000 = ~83%) crosses 60%,
+    // triggering stubbing of the middle tool outputs without folding.
+    let model = ScriptedModel::new(
+        (0..5)
+            .map(|i| read_bulk_turn(&format!("c{i}")))
+            .chain([text_turn("done")])
+            .collect(),
+    );
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+    write_bulk(dir.path())?;
+
+    let mut req = request("read repeatedly", 12_000, None);
+    req.config.system_prompt = "x".repeat(20_000);
+
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), req)
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_protocol_valid_requests(&model.requests());
+    let last = model
+        .requests()
+        .last()
+        .expect("the model was called")
+        .messages
+        .clone();
+    assert!(
+        last.iter()
+            .any(|m| m.content == "[output elided to save context]"),
+        "with large system prompt, compaction stubs middle reads that would otherwise fit without overhead"
+    );
+    Ok(())
+}

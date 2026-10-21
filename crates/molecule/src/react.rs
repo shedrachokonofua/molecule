@@ -6,10 +6,13 @@
 //! in the agent component. Deltas are forwarded to an [`EventSink`] and never
 //! enter the history.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Instant;
 
+use crate::control::{Control, ControlSource, NoControl};
 use crate::deltas::{Delta, DeltaCoalescer, DeltaKind};
+use crate::session::SessionState;
 use crate::tools::{self, MAX_PARALLEL_READ_ONLY};
 
 /// Message id stamped on model deltas for the turn in progress.
@@ -21,6 +24,9 @@ pub const NUDGE_AFTER_IDENTICAL_CALLS: usize = 5;
 pub const STOP_AFTER_IDENTICAL_FAILURES: usize = 8;
 
 pub const STUCK_NUDGE: &str = "You have made the same call several times in a row without progress. Try a different approach.";
+/// The observation for a call a stop left unrun. It keeps the call paired with a
+/// result, so the transcript stays valid for the model on the next run.
+pub const NOT_RUN: &str = "not run: the turn stopped before this call";
 pub const SCHEMA_RETRY: &str =
     "Your answer did not match the required JSON schema. Reply again with JSON that matches it.";
 
@@ -29,6 +35,11 @@ pub const SCHEMA_RETRY: &str =
 pub struct Bounds {
     pub max_turns: u32,
     pub deadline_ms: u64,
+    /// The model's context window in tokens; compaction thresholds are shares of it.
+    pub context_window: u32,
+    /// Tokens every completion carries outside the history: the system prompt,
+    /// and the tool schemas. The current plan is counted separately.
+    pub fixed_overhead_tokens: u64,
 }
 
 /// How a run ended.
@@ -39,9 +50,10 @@ pub enum Status {
     Stuck,
     MaxTurns,
     Deadline,
+    Canceled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -49,7 +61,7 @@ pub struct ToolCall {
 }
 
 /// One message in the history the loop keeps. Deltas are never stored here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
     User(String),
     Assistant {
@@ -94,6 +106,13 @@ pub trait ModelClient {
         plan: Option<&str>,
         pieces: &mut dyn FnMut(StreamPiece),
     ) -> Result<Turn, String>;
+
+    /// A tool-free call that summarizes `history` into plain text. Compaction
+    /// uses it to fold the middle of a long run. A model that cannot summarize
+    /// keeps the default, and a fold on it fails the run rather than skipping.
+    fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
+        Err("this model cannot summarize".to_string())
+    }
 }
 
 /// One streamed piece of a model turn: a block of `kind`, appended with `text`.
@@ -128,6 +147,7 @@ pub trait PolicyGate {
 pub enum Verdict {
     Allow,
     Deny(String),
+    Ask(String),
 }
 
 /// Receives events and deltas as the run progresses.
@@ -226,10 +246,22 @@ pub struct Outcome {
     pub status: Status,
     pub answer: String,
     pub history: Vec<Message>,
+    /// The state a later run resumes from. The agent encodes it as the session blob.
+    pub session: SessionState,
 }
 
-/// Runs the loop to completion. Time is read through `now_ms` so the deadline is
-/// deterministic under test.
+/// The collaborators one run talks to. Bundled so the entry points stay small;
+/// the loop borrows each for the whole run.
+pub struct RunIo<'a> {
+    pub model: &'a mut dyn ModelClient,
+    pub tools: &'a mut dyn ToolHost,
+    pub policy: &'a mut dyn PolicyGate,
+    pub sink: &'a mut dyn EventSink,
+    pub control: &'a mut dyn ControlSource,
+}
+
+/// Runs the loop to completion with no control source. Time is read through
+/// `now_ms` so the deadline is deterministic under test.
 pub fn run(
     input: &str,
     config: &RunConfig<'_>,
@@ -239,15 +271,101 @@ pub fn run(
     sink: &mut dyn EventSink,
     now_ms: &mut dyn FnMut() -> u64,
 ) -> Outcome {
+    let mut control = NoControl;
+    run_with_control(
+        input,
+        config,
+        RunIo {
+            model,
+            tools,
+            policy,
+            sink,
+            control: &mut control,
+        },
+        now_ms,
+    )
+}
+
+/// Runs the loop, applying control messages from `io.control` before each model
+/// call and after each tool result. An `ask` waits on the same source for its
+/// approval, up to the deadline.
+pub fn run_with_control(
+    input: &str,
+    config: &RunConfig<'_>,
+    io: RunIo<'_>,
+    now_ms: &mut dyn FnMut() -> u64,
+) -> Outcome {
+    run_resumed(input, SessionState::default(), config, io, now_ms)
+}
+
+/// Runs the loop from a stored session. The new `input` is appended as a user
+/// message after the stored transcript; a default `stored` is a fresh run.
+pub fn run_resumed(
+    input: &str,
+    stored: SessionState,
+    config: &RunConfig<'_>,
+    io: RunIo<'_>,
+    now_ms: &mut dyn FnMut() -> u64,
+) -> Outcome {
+    let RunIo {
+        model,
+        tools,
+        policy,
+        sink,
+        control,
+    } = io;
     let start = now_ms();
-    let mut history = vec![Message::User(input.to_string())];
+    let mut history = stored.history;
+    history.push(Message::User(input.to_string()));
     let mut stuck = StuckTracker::new();
-    let mut plan: Option<String> = None;
+    let mut plan: Option<String> = stored.plan;
     let mut retries_left = 1usize;
+    let mut compaction =
+        Compaction::from_session(&stored.summary, stored.stub_passes, stored.fold_passes);
+    let mut canceled = false;
+    let mut inbox: Vec<Control> = Vec::new();
+    let mut steers: Vec<String> = Vec::new();
 
     for _turn in 0..config.bounds.max_turns {
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-            return finish(Status::Deadline, String::new(), history);
+            return finish(Status::Deadline, String::new(), history, plan, &compaction);
+        }
+        if let Some(status) = drain_control(control, &mut history, &mut inbox) {
+            return finish(status, String::new(), history, plan, &compaction);
+        }
+        let mut bounds = config.bounds;
+        bounds.fixed_overhead_tokens +=
+            crate::compaction::estimate_bytes_as_tokens(plan.as_ref().map_or(0, String::len));
+        match compact_if_needed(
+            &mut history,
+            bounds,
+            model,
+            &mut compaction,
+            &mut |history| {
+                if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
+                    Some(Status::Deadline)
+                } else {
+                    drain_control(control, history, &mut inbox)
+                }
+            },
+        ) {
+            Ok(Some(status)) => return finish(status, String::new(), history, plan, &compaction),
+            Ok(None) => {}
+            Err(e) => {
+                return finish(
+                    Status::Failed,
+                    format!("compaction error: {e}"),
+                    history,
+                    plan,
+                    &compaction,
+                );
+            }
+        }
+        if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
+            return finish(Status::Deadline, String::new(), history, plan, &compaction);
+        }
+        if let Some(status) = drain_control(control, &mut history, &mut inbox) {
+            return finish(status, String::new(), history, plan, &compaction);
         }
 
         let mut coalescer = DeltaCoalescer::default();
@@ -268,16 +386,27 @@ pub fn run(
             sink.delta(delta);
         }
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-            return finish(Status::Deadline, String::new(), history);
+            return finish(Status::Deadline, String::new(), history, plan, &compaction);
+        }
+        if let Some(status) = drain_control(control, &mut history, &mut inbox) {
+            return finish(status, String::new(), history, plan, &compaction);
         }
         let turn = match turn {
             Ok(turn) => turn,
-            Err(e) => return finish(Status::Failed, format!("model error: {e}"), history),
+            Err(e) => {
+                return finish(
+                    Status::Failed,
+                    format!("model error: {e}"),
+                    history,
+                    plan,
+                    &compaction,
+                );
+            }
         };
 
         if turn.tool_calls.is_empty() {
             match check_answer(&turn.text, config.answer_schema) {
-                Ok(()) => return finish(Status::Completed, turn.text, history),
+                Ok(()) => return finish(Status::Completed, turn.text, history, plan, &compaction),
                 Err(_) if retries_left > 0 => {
                     retries_left -= 1;
                     history.push(Message::Assistant {
@@ -287,7 +416,7 @@ pub fn run(
                     history.push(Message::Nudge(SCHEMA_RETRY.to_string()));
                     continue;
                 }
-                Err(e) => return finish(Status::Failed, e, history),
+                Err(e) => return finish(Status::Failed, e, history, plan, &compaction),
             }
         }
 
@@ -299,19 +428,30 @@ pub fn run(
         let observations = run_calls(
             &turn.tool_calls,
             config.plan_enabled,
-            tools,
-            policy,
-            sink,
-            &mut plan,
+            &mut Gate {
+                tools,
+                policy,
+                sink,
+                plan: &mut plan,
+                control,
+                inbox: &mut inbox,
+                steers: &mut steers,
+                canceled: &mut canceled,
+            },
             &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
         );
         let mut stop = false;
         let mut nudge = false;
-        let mut out_of_time = false;
+        let mut pending: Vec<String> = Vec::new();
         for (call, observation) in turn.tool_calls.iter().zip(observations) {
             let Some((output, is_error)) = observation else {
-                out_of_time = true;
-                break;
+                pending.push(call.id.clone());
+                history.push(Message::Observation {
+                    call_id: call.id.clone(),
+                    output: NOT_RUN.to_string(),
+                    is_error: true,
+                });
+                continue;
             };
             history.push(Message::Observation {
                 call_id: call.id.clone(),
@@ -324,28 +464,170 @@ pub fn run(
                 StuckAction::None => {}
             }
         }
-        if out_of_time {
-            return finish(Status::Deadline, String::new(), history);
+        history.extend(steers.drain(..).map(Message::User));
+        if canceled {
+            return finish_pending(Status::Canceled, history, plan, &compaction, pending);
+        }
+        if !pending.is_empty() {
+            return finish_pending(Status::Deadline, history, plan, &compaction, pending);
         }
         if stop {
-            return finish(Status::Stuck, String::new(), history);
+            return finish(Status::Stuck, String::new(), history, plan, &compaction);
         }
         if nudge {
             history.push(Message::Nudge(STUCK_NUDGE.to_string()));
         }
     }
 
-    finish(Status::MaxTurns, String::new(), history)
+    finish(Status::MaxTurns, String::new(), history, plan, &compaction)
 }
 
 fn past_deadline(now: u64, start: u64, deadline_ms: u64) -> bool {
     now.saturating_sub(start) >= deadline_ms
 }
 
-fn finish(status: Status, answer: String, history: Vec<Message>) -> Outcome {
+/// The compaction passes this conversation has run and the running summary they
+/// built. A stored session carries these counts into the run that resumes it.
+#[derive(Default)]
+struct Compaction {
+    stub_passes: u32,
+    fold_passes: u32,
+    summary: String,
+}
+
+impl Compaction {
+    fn from_session(summary: &str, stub_passes: u32, fold_passes: u32) -> Self {
+        Self {
+            stub_passes,
+            fold_passes,
+            summary: crate::compaction::enforce_summary_bound(summary),
+        }
+    }
+
+    /// The first history index the running summary does not cover. The task is
+    /// index 0; once a fold has run, its summary note sits at index 1.
+    fn first_unsummarized(&self) -> usize {
+        1 + usize::from(self.fold_passes > 0)
+    }
+}
+
+/// Compacts the history when its estimated size reaches a threshold: at the stub
+/// threshold the bulky middle outputs are stubbed, at the fold threshold the middle
+/// is summarized by a tool-free model call. Each pass runs whenever its threshold is
+/// reached, so a window that refills after a fold is compacted again.
+fn compact_if_needed(
+    history: &mut Vec<Message>,
+    bounds: Bounds,
+    model: &mut dyn ModelClient,
+    compaction: &mut Compaction,
+    check_stop: &mut dyn FnMut(&mut Vec<Message>) -> Option<Status>,
+) -> Result<Option<Status>, String> {
+    let window = bounds.context_window;
+    let used = crate::compaction::estimate_tokens(history) + bounds.fixed_overhead_tokens;
+    match crate::compaction::pressure(used, u64::from(window)) {
+        crate::compaction::Pressure::None => Ok(None),
+        crate::compaction::Pressure::Stub => {
+            *history = crate::compaction::stub_middle(history, window);
+            compaction.stub_passes += 1;
+            Ok(None)
+        }
+        crate::compaction::Pressure::Fold => {
+            // With no turns beyond the running summary there is nothing to fold, and
+            // a fold would add no summary note while still counting as a pass.
+            if crate::compaction::recent_start(history, window) <= compaction.first_unsummarized() {
+                return Ok(None);
+            }
+            let original_len = history.len();
+            let middle_start = compaction.first_unsummarized();
+            let middle_end = crate::compaction::recent_start(history, window);
+            let mut summary = compaction.summary.clone();
+            let budget = crate::compaction::summary_budget(window, &summary);
+            if budget == 0 {
+                return Err("context window cannot fit the summary request and output".to_string());
+            }
+            for chunk in
+                crate::compaction::summary_chunks(&history[middle_start..middle_end], budget)
+            {
+                if let Some(status) = check_stop(history) {
+                    return Ok(Some(status));
+                }
+                let mut request = Vec::with_capacity(chunk.len() + 1);
+                request.push(Message::Nudge(format!("Summary so far: {summary}")));
+                request.extend(chunk);
+                summary = crate::compaction::enforce_summary_bound(&model.summarize(&request)?);
+            }
+            if let Some(status) = check_stop(history) {
+                return Ok(Some(status));
+            }
+            // Steers received during summarization are not covered by this fold.
+            let mut folded =
+                crate::compaction::fold_middle(&history[..original_len], &summary, window);
+            folded.extend(history.drain(original_len..));
+            *history = folded;
+            compaction.summary = summary;
+            compaction.fold_passes += 1;
+            Ok(None)
+        }
+    }
+}
+
+/// Applies the control messages waiting now. A steer becomes a user message; a
+/// cancel ends the run. An approval is kept in `inbox` until the `ask` it answers
+/// asks for it: the embedder may decide before the loop reaches the call.
+fn drain_control(
+    control: &mut dyn ControlSource,
+    history: &mut Vec<Message>,
+    inbox: &mut Vec<Control>,
+) -> Option<Status> {
+    for msg in control.poll() {
+        match msg {
+            Control::Steer(text) => history.push(Message::User(text)),
+            Control::Cancel(_) => return Some(Status::Canceled),
+            approval @ Control::Approval { .. } => inbox.push(approval),
+        }
+    }
+    None
+}
+
+fn finish(
+    status: Status,
+    answer: String,
+    history: Vec<Message>,
+    plan: Option<String>,
+    compaction: &Compaction,
+) -> Outcome {
+    let completed = status == Status::Completed;
+    let mut outcome = finish_pending(status, history.clone(), plan, compaction, Vec::new());
+    if completed {
+        outcome.session.history.push(Message::Assistant {
+            text: answer.clone(),
+            tool_calls: Vec::new(),
+        });
+    }
+    outcome.answer = answer;
+    outcome
+}
+
+/// Ends a run whose last turn left `pending` calls unanswered. They are named in
+/// the session so a resumed run knows which calls never produced an observation.
+fn finish_pending(
+    status: Status,
+    history: Vec<Message>,
+    plan: Option<String>,
+    compaction: &Compaction,
+    pending: Vec<String>,
+) -> Outcome {
     Outcome {
         status,
-        answer,
+        answer: String::new(),
+        session: SessionState {
+            history: history.clone(),
+            summary: compaction.summary.clone(),
+            plan,
+            stub_passes: compaction.stub_passes,
+            fold_passes: compaction.fold_passes,
+            pending_call_ids: pending,
+        },
         history,
     }
 }
@@ -379,23 +661,33 @@ pub fn plan_batches(calls: &[ToolCall], is_read_only: impl Fn(&str) -> bool) -> 
 fn run_calls(
     calls: &[ToolCall],
     plan_enabled: bool,
-    tools: &mut dyn ToolHost,
-    policy: &mut dyn PolicyGate,
-    sink: &mut dyn EventSink,
-    plan: &mut Option<String>,
+    gate: &mut Gate<'_>,
     can_run: &mut dyn FnMut() -> bool,
 ) -> Vec<Option<(String, bool)>> {
-    let available = available_tools(tools.specs(), plan_enabled);
+    let available = available_tools(gate.tools.specs(), plan_enabled);
     let mut results: Vec<Option<(String, bool)>> = vec![None; calls.len()];
-    for batch in plan_batches(calls, |name| tools.is_read_only(name)) {
+    for batch in plan_batches(calls, |name| gate.tools.is_read_only(name)) {
         for idx in batch {
-            if !can_run() {
+            if *gate.canceled || !can_run() {
                 return results;
             }
-            results[idx] = Some(run_one(&calls[idx], &available, tools, policy, sink, plan));
+            results[idx] = Some(run_one(&calls[idx], &available, gate, can_run));
+            poll_after_result(gate);
         }
     }
     results
+}
+
+/// Applies the control that arrives after a tool result (§2.3). A cancel sets
+/// `canceled`; a steer is kept for the next step; an approval waits in the inbox.
+fn poll_after_result(gate: &mut Gate<'_>) {
+    for msg in gate.control.poll() {
+        match msg {
+            Control::Cancel(_) => *gate.canceled = true,
+            Control::Steer(text) => gate.steers.push(text),
+            approval @ Control::Approval { .. } => gate.inbox.push(approval),
+        }
+    }
 }
 
 /// The names a call may use this run. `update_plan` is present only when the
@@ -407,36 +699,117 @@ fn available_tools(mut specs: Vec<String>, plan_enabled: bool) -> Vec<String> {
     specs
 }
 
+/// The borrows one tool call needs, bundled so `run_one` takes the call, the
+/// available names, the gate and the deadline check.
+struct Gate<'a> {
+    tools: &'a mut dyn ToolHost,
+    policy: &'a mut dyn PolicyGate,
+    sink: &'a mut dyn EventSink,
+    plan: &'a mut Option<String>,
+    control: &'a mut dyn ControlSource,
+    inbox: &'a mut Vec<Control>,
+    steers: &'a mut Vec<String>,
+    canceled: &'a mut bool,
+}
+
 fn run_one(
     call: &ToolCall,
     available: &[String],
-    tools: &mut dyn ToolHost,
-    policy: &mut dyn PolicyGate,
-    sink: &mut dyn EventSink,
-    plan: &mut Option<String>,
+    gate: &mut Gate<'_>,
+    can_run: &mut dyn FnMut() -> bool,
 ) -> (String, bool) {
     if !available.iter().any(|name| name == &call.name) {
         return (tools::unknown_tool_observation(&call.name, available), true);
     }
-    match policy.check(call) {
+    match gate.policy.check(call) {
         Verdict::Deny(reason) => return (tools::cap_result(&reason), true),
+        Verdict::Ask(id) => {
+            match await_approval(&id, gate.control, gate.inbox, gate.steers, can_run) {
+                Decision::Approved if !can_run() => {
+                    return ("approval timed out".to_string(), true);
+                }
+                Decision::Approved => {}
+                Decision::Denied => return ("approval denied".to_string(), true),
+                Decision::TimedOut => return ("approval timed out".to_string(), true),
+                Decision::Canceled => {
+                    *gate.canceled = true;
+                    return ("run canceled while awaiting approval".to_string(), true);
+                }
+            }
+        }
         Verdict::Allow => {}
     }
     if call.name == tools::UPDATE_PLAN {
         let text = plan_text(&call.args_json);
-        sink.plan(&text);
-        *plan = Some(text.clone());
+        gate.sink.plan(&text);
+        *gate.plan = Some(text.clone());
         return (tools::cap_result(&text), false);
     }
-    match tools.invoke(call) {
+    match gate.tools.invoke(call) {
         Ok(out) => {
-            emit_tool_output(sink, call, &out);
+            emit_tool_output(gate.sink, call, &out);
             (tools::cap_result(&out), false)
         }
         Err(e) => {
-            emit_tool_output(sink, call, &e);
+            emit_tool_output(gate.sink, call, &e);
             (tools::cap_result(&e), true)
         }
+    }
+}
+
+/// How an `ask` was resolved. Only `Approved` lets the call run.
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Approved,
+    Denied,
+    TimedOut,
+    Canceled,
+}
+
+/// Pause between polls while an approval is awaited. `poll` never blocks, so
+/// without it the wait would spin for as long as a person takes to decide.
+const APPROVAL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Waits for the decision on `id`: first from `inbox`, where an early decision
+/// may already wait, then by polling until one arrives, the run is canceled, or
+/// `can_run` refuses. A cancel is reported, not discarded, so the run stops. A
+/// steer that arrives meanwhile is kept for the next step.
+fn await_approval(
+    id: &str,
+    control: &mut dyn ControlSource,
+    inbox: &mut Vec<Control>,
+    steers: &mut Vec<String>,
+    can_run: &mut dyn FnMut() -> bool,
+) -> Decision {
+    loop {
+        for msg in control.poll() {
+            match msg {
+                Control::Cancel(_) => return Decision::Canceled,
+                Control::Steer(text) => steers.push(text),
+                approval @ Control::Approval { .. } => inbox.push(approval),
+            }
+        }
+        if !can_run() {
+            return Decision::TimedOut;
+        }
+        if let Some(decision) = take_decision(id, inbox) {
+            return decision;
+        }
+        std::thread::sleep(APPROVAL_POLL_INTERVAL);
+    }
+}
+
+/// Removes and returns the decision for `id` from `inbox`, if one is waiting.
+fn take_decision(id: &str, inbox: &mut Vec<Control>) -> Option<Decision> {
+    let at = inbox
+        .iter()
+        .position(|msg| matches!(msg, Control::Approval { id: got, .. } if got == id))?;
+    match inbox.remove(at) {
+        Control::Approval { approved: true, .. } => Some(Decision::Approved),
+        Control::Approval {
+            approved: false, ..
+        } => Some(Decision::Denied),
+        _ => None,
     }
 }
 
@@ -745,6 +1118,8 @@ mod loop_tests {
         Bounds {
             max_turns,
             deadline_ms: u64::MAX,
+            context_window: u32::MAX,
+            fixed_overhead_tokens: 0,
         }
     }
 
@@ -878,6 +1253,39 @@ mod loop_tests {
                 .iter()
                 .any(|m| matches!(m, Message::Nudge(n) if n.contains("plan")))
         );
+    }
+
+    #[test]
+    fn test_fresh_large_plan_triggers_compaction() {
+        let plan = "p".repeat(80_000);
+        let args = serde_json::json!({ "plan": plan }).to_string();
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("update_plan", &args), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: Bounds {
+                context_window: 60_000,
+                ..bounds(5)
+            },
+            plan_enabled: true,
+            answer_schema: None,
+        };
+
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(out.session.stub_passes, 1);
+        assert_eq!(model.seen_plans[0], None);
+        assert_eq!(model.seen_plans[1].as_deref(), Some(plan.as_str()));
+        assert_eq!(config.bounds.fixed_overhead_tokens, 0);
     }
 
     #[test]
@@ -1133,6 +1541,8 @@ mod loop_tests {
             bounds: Bounds {
                 max_turns: 5,
                 deadline_ms: 10,
+                context_window: u32::MAX,
+                fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -1416,6 +1826,8 @@ mod loop_tests {
             bounds: Bounds {
                 max_turns: 5,
                 deadline_ms: 0,
+                context_window: u32::MAX,
+                fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -1455,5 +1867,1729 @@ mod loop_tests {
                 .iter()
                 .any(|m| matches!(m, Message::Nudge(n) if n == SCHEMA_RETRY))
         );
+    }
+
+    /// Hands out `batches` one per poll. Polling past the script fails the test,
+    /// so a wait that never gets its decision ends in a clear failure, not a hang.
+    struct Scripted {
+        batches: VecDeque<Vec<Control>>,
+        polls: u32,
+    }
+
+    impl ControlSource for Scripted {
+        fn poll(&mut self) -> Vec<Control> {
+            self.polls += 1;
+            assert!(
+                self.polls <= 1_000,
+                "control was polled {} times with the script exhausted",
+                self.polls
+            );
+            self.batches.pop_front().unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn test_steer_is_a_user_message_before_the_next_model_call() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([
+                vec![],
+                vec![],
+                vec![],
+                vec![Control::Steer("use cargo".to_string())],
+            ]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        let second_call = &model.seen[1];
+        assert_eq!(
+            second_call.last(),
+            Some(&Message::User("use cargo".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_cancel_stops_at_the_next_step_as_canceled() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("never")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([
+                vec![],
+                vec![],
+                vec![],
+                vec![Control::Cancel("enough".to_string())],
+            ]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Canceled);
+        assert_eq!(model.seen.len(), 1, "no model call after cancel");
+    }
+
+    #[test]
+    fn test_ask_waits_for_approval_then_runs_the_tool() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([
+                vec![],
+                vec![Control::Approval {
+                    id: "id-run_tests".to_string(),
+                    approved: true,
+                }],
+            ]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, is_error: false, .. } if output == "ran run_tests"
+        )));
+    }
+
+    #[test]
+    fn test_ask_denied_by_approval_returns_the_refusal_to_the_model() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([
+                vec![],
+                vec![Control::Approval {
+                    id: "id-run_tests".to_string(),
+                    approved: false,
+                }],
+            ]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { is_error: true, output, .. } if output == "approval denied"
+        )));
+    }
+
+    #[test]
+    fn test_approval_that_arrives_before_its_ask_still_resolves_it() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([vec![Control::Approval {
+                id: "id-run_tests".to_string(),
+                approved: true,
+            }]]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, is_error: false, .. } if output == "ran run_tests"
+        )));
+    }
+
+    #[test]
+    fn test_cancel_during_an_approval_stops_the_rest_of_the_turn() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                Turn {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "a".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{}".to_string(),
+                        },
+                        ToolCall {
+                            id: "b".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{\"n\":2}".to_string(),
+                        },
+                    ],
+                },
+                final_turn("never"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                vec![Control::Cancel("stop now".to_string())],
+            ]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Canceled);
+        assert_eq!(
+            policy.asks, 1,
+            "the second call of the turn must not even be asked about"
+        );
+    }
+
+    #[test]
+    fn test_cancel_between_tool_results_stops_the_next_call_of_the_turn() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                Turn {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "a".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{}".to_string(),
+                        },
+                        ToolCall {
+                            id: "b".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{\"n\":2}".to_string(),
+                        },
+                    ],
+                },
+                final_turn("never"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([vec![], vec![Control::Cancel("stop now".to_string())]]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Canceled);
+        assert!(
+            !out.history.iter().any(|m| matches!(
+                m,
+                Message::Observation { call_id, output, .. }
+                    if call_id == "b" && output == "ran run_tests"
+            )),
+            "the second call must not run after a cancel between the two results"
+        );
+    }
+
+    #[test]
+    fn test_a_canceled_turn_records_its_unanswered_calls_as_pending() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                Turn {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "a".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{}".to_string(),
+                        },
+                        ToolCall {
+                            id: "b".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{\"n\":2}".to_string(),
+                        },
+                    ],
+                },
+                final_turn("never"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([
+                vec![],
+                vec![],
+                vec![],
+                vec![Control::Cancel("stop now".to_string())],
+            ]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.session.pending_call_ids, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn test_a_stopped_turn_keeps_every_call_paired_with_an_observation() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                Turn {
+                    text: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "a".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{}".to_string(),
+                        },
+                        ToolCall {
+                            id: "b".to_string(),
+                            name: "run_tests".to_string(),
+                            args_json: "{\"n\":2}".to_string(),
+                        },
+                    ],
+                },
+                final_turn("never"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([vec![], vec![Control::Cancel("stop now".to_string())]]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        for call in out
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Assistant { tool_calls, .. } => Some(tool_calls),
+                _ => None,
+            })
+            .flatten()
+        {
+            assert!(
+                out.history.iter().any(|m| matches!(
+                    m,
+                    Message::Observation { call_id, .. } if call_id == &call.id
+                )),
+                "call {} has no observation, so a resumed run would send it unpaired",
+                call.id
+            );
+        }
+    }
+
+    fn run_steered(
+        model: &mut ScriptedModel,
+        tools: &mut Tools,
+        policy: &mut dyn PolicyGate,
+        sink: &mut Recorder,
+        control: &mut Scripted,
+        config: &RunConfig<'_>,
+    ) -> Outcome {
+        let mut clock = 0u64;
+        run_with_control(
+            "task",
+            config,
+            RunIo {
+                model,
+                tools,
+                policy,
+                sink,
+                control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        )
+    }
+
+    /// A control source whose every poll advances a shared clock, so the deadline
+    /// expires while an approval is still being waited for.
+    struct TickingControl {
+        now: std::rc::Rc<std::cell::Cell<u64>>,
+        polls: u32,
+    }
+
+    impl ControlSource for TickingControl {
+        fn poll(&mut self) -> Vec<Control> {
+            self.polls += 1;
+            assert!(
+                self.polls < 1_000,
+                "approval wait ignored the deadline after {} polls",
+                self.polls
+            );
+            self.now.set(self.now.get() + 10);
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn test_ask_with_no_decision_before_deadline_never_runs_the_tool() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let now = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let mut control = TickingControl {
+            now: now.clone(),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 5,
+                deadline_ms: 100,
+                context_window: u32::MAX,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let clock = now.clone();
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || clock.get(),
+        );
+
+        assert_eq!(out.status, Status::Deadline);
+        assert!(!out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, .. } if output == "ran run_tests"
+        )));
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, is_error: true, .. } if output == "approval timed out"
+        )));
+    }
+
+    /// Advances the clock by 10 ms per poll and delivers `approve` on the poll
+    /// that carries the clock past the deadline, the way a decision that lands
+    /// during the wait's final pause does.
+    struct LateApprovalControl {
+        now: std::rc::Rc<std::cell::Cell<u64>>,
+        approve_at_ms: u64,
+        id: String,
+    }
+
+    impl ControlSource for LateApprovalControl {
+        fn poll(&mut self) -> Vec<Control> {
+            self.now.set(self.now.get() + 10);
+            if self.now.get() >= self.approve_at_ms {
+                vec![Control::Approval {
+                    id: self.id.clone(),
+                    approved: true,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[test]
+    fn test_an_approval_that_lands_after_the_deadline_never_runs_the_tool() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let now = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let mut control = LateApprovalControl {
+            now: now.clone(),
+            approve_at_ms: 100,
+            id: "id-run_tests".to_string(),
+        };
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 5,
+                deadline_ms: 100,
+                context_window: u32::MAX,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let clock = now.clone();
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || clock.get(),
+        );
+
+        assert_eq!(out.status, Status::Deadline);
+        assert!(
+            !out.history.iter().any(|m| matches!(
+                m,
+                Message::Observation { output, .. } if output == "ran run_tests"
+            )),
+            "an approval decided after the deadline must not run the tool"
+        );
+    }
+
+    /// Hands out a cancel only once the model has answered, so a cancel that
+    /// arrives during a model call is what the loop must act on.
+    struct CancelAfterModel {
+        model_done: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl ControlSource for CancelAfterModel {
+        fn poll(&mut self) -> Vec<Control> {
+            if self.model_done.get() {
+                vec![Control::Cancel("stop now".to_string())]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    /// Answers with `turn` and marks that the call has returned.
+    struct FlaggingModel {
+        turn: Option<Turn>,
+        model_done: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl ModelClient for FlaggingModel {
+        fn respond(
+            &mut self,
+            _history: &[Message],
+            _plan: Option<&str>,
+            _pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            self.model_done.set(true);
+            self.turn
+                .take()
+                .ok_or_else(|| "script exhausted".to_string())
+        }
+    }
+
+    #[test]
+    fn test_cancel_queued_during_a_model_call_stops_before_its_tools_run() {
+        let model_done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mut model = FlaggingModel {
+            turn: Some(turn_call("run_tests", "{}")),
+            model_done: model_done.clone(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = CancelAfterModel { model_done };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || 0,
+        );
+
+        assert_eq!(out.status, Status::Canceled);
+        assert!(
+            !out.history.iter().any(|m| matches!(
+                m,
+                Message::Observation { output, .. } if output == "ran run_tests"
+            )),
+            "a cancel that arrived during the model call must stop the turn before its tools run"
+        );
+    }
+
+    /// Counts its polls and never answers, so an approval wait runs to its deadline.
+    struct SilentControl {
+        polls: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl ControlSource for SilentControl {
+        fn poll(&mut self) -> Vec<Control> {
+            self.polls.set(self.polls.get() + 1);
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn test_an_approval_wait_pauses_between_polls() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let polls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let mut control = SilentControl {
+            polls: polls.clone(),
+        };
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 5,
+                deadline_ms: 50,
+                context_window: u32::MAX,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let started = Instant::now();
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+
+        assert_eq!(out.status, Status::Deadline);
+        assert!(
+            polls.get() < 1_000,
+            "a 50 ms approval wait polled {} times: it spins instead of pausing",
+            polls.get()
+        );
+    }
+
+    /// Answers tool calls with large outputs until its turns run out, and counts
+    /// how often it was asked to summarize.
+    struct BulkyModel {
+        turns: VecDeque<Turn>,
+        summaries: u32,
+    }
+
+    impl ModelClient for BulkyModel {
+        fn respond(
+            &mut self,
+            _history: &[Message],
+            _plan: Option<&str>,
+            _pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            self.turns
+                .pop_front()
+                .ok_or_else(|| "script exhausted".to_string())
+        }
+
+        fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
+            self.summaries += 1;
+            Ok("read the files".to_string())
+        }
+    }
+
+    struct BulkyTools;
+
+    impl ToolHost for BulkyTools {
+        fn specs(&self) -> Vec<String> {
+            vec!["read_file".to_string()]
+        }
+        fn is_read_only(&self, _name: &str) -> bool {
+            true
+        }
+        fn invoke(&mut self, _call: &ToolCall) -> Result<String, String> {
+            Ok("y".repeat(tools::RESULT_CAP_CHARS))
+        }
+    }
+
+    /// Every call returns `bytes` of output, so a test sets history size directly.
+    struct SizedTools {
+        bytes: usize,
+    }
+
+    impl ToolHost for SizedTools {
+        fn specs(&self) -> Vec<String> {
+            vec!["read_file".to_string()]
+        }
+        fn is_read_only(&self, _name: &str) -> bool {
+            true
+        }
+        fn invoke(&mut self, _call: &ToolCall) -> Result<String, String> {
+            Ok("y".repeat(self.bytes))
+        }
+    }
+
+    /// Summarizes only requests that fit `limit_tokens`, and fails the rest the way
+    /// a model does when a request exceeds its context window.
+    struct RejectingSummaryModel {
+        turns: VecDeque<Turn>,
+        limit_tokens: u64,
+        summary_requests: Vec<u64>,
+    }
+
+    impl ModelClient for RejectingSummaryModel {
+        fn respond(
+            &mut self,
+            _history: &[Message],
+            _plan: Option<&str>,
+            _pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            self.turns
+                .pop_front()
+                .ok_or_else(|| "script exhausted".to_string())
+        }
+
+        fn summarize(&mut self, history: &[Message]) -> Result<String, String> {
+            let tokens = crate::compaction::estimate_tokens(history);
+            self.summary_requests.push(tokens);
+            if tokens > self.limit_tokens {
+                return Err(format!(
+                    "summary request of {tokens} tokens exceeds the window"
+                ));
+            }
+            Ok("read three large files".to_string())
+        }
+    }
+
+    #[test]
+    fn test_a_fold_of_an_oversized_middle_never_sends_more_than_the_window() {
+        let three_reads = Turn {
+            text: String::new(),
+            tool_calls: vec![
+                ToolCall {
+                    id: "a".to_string(),
+                    name: "read_file".to_string(),
+                    args_json: "{}".to_string(),
+                },
+                ToolCall {
+                    id: "b".to_string(),
+                    name: "read_file".to_string(),
+                    args_json: "{}".to_string(),
+                },
+                ToolCall {
+                    id: "c".to_string(),
+                    name: "read_file".to_string(),
+                    args_json: "{}".to_string(),
+                },
+            ],
+        };
+        let mut turns = VecDeque::from([three_reads]);
+        turns.extend((0..3).map(|_| turn_call("read_file", "{}")));
+        turns.push_back(final_turn("done"));
+        let window = 12_000u32;
+        let mut model = RejectingSummaryModel {
+            turns,
+            limit_tokens: u64::from(window),
+            summary_requests: Vec::new(),
+        };
+        let mut tools = SizedTools { bytes: 24_000 };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 40,
+                deadline_ms: u64::MAX,
+                context_window: window,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_ne!(
+            out.status,
+            Status::Failed,
+            "a fold whose summary request would exceed the window must be bounded, not fail the run: {}",
+            out.answer
+        );
+        assert!(
+            model
+                .summary_requests
+                .iter()
+                .all(|&t| t <= u64::from(window)),
+            "every summary request must fit the window, got {:?}",
+            model.summary_requests
+        );
+    }
+
+    /// Summarizes cheaply but advances the shared clock by `cost_ms` per call, so a
+    /// fold can carry the run past its deadline. Counts the completions it answers.
+    struct ClockedSummaryModel {
+        clock: std::rc::Rc<std::cell::Cell<u64>>,
+        cost_ms: u64,
+        turns: VecDeque<Turn>,
+        responds: u32,
+    }
+
+    impl ModelClient for ClockedSummaryModel {
+        fn respond(
+            &mut self,
+            _history: &[Message],
+            _plan: Option<&str>,
+            _pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            self.responds += 1;
+            self.turns
+                .pop_front()
+                .ok_or_else(|| "script exhausted".to_string())
+        }
+
+        fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
+            self.clock.set(self.clock.get() + self.cost_ms);
+            Ok("earlier work".to_string())
+        }
+    }
+
+    #[test]
+    fn test_summary_chunks_stop_on_deadline_without_partial_fold() {
+        assert_summary_chunks_stop(false);
+    }
+
+    #[test]
+    fn test_summary_chunks_stop_on_cancel_without_losing_steers() {
+        assert_summary_chunks_stop(true);
+    }
+
+    fn assert_summary_chunks_stop(cancel: bool) {
+        let clock = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut model = ClockedSummaryModel {
+            clock: clock.clone(),
+            cost_ms: 1,
+            turns: VecDeque::new(),
+            responds: 0,
+        };
+        let mut history = vec![
+            Message::User("task".to_string()),
+            Message::User("x".repeat(100_000)),
+        ];
+        for _ in 0..4 {
+            history.push(Message::Assistant {
+                text: "recent".to_string(),
+                tool_calls: Vec::new(),
+            });
+        }
+        let mut tools = SizedTools { bytes: 0 };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        struct CancelAfterSummary(std::rc::Rc<std::cell::Cell<u64>>, bool);
+        impl ControlSource for CancelAfterSummary {
+            fn poll(&mut self) -> Vec<Control> {
+                if self.1 && self.0.get() > 0 {
+                    vec![
+                        Control::Steer("keep this steer".to_string()),
+                        Control::Cancel("stop".to_string()),
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+        let mut control = CancelAfterSummary(clock.clone(), cancel);
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 2,
+                deadline_ms: if cancel { u64::MAX } else { 1 },
+                context_window: 20_000,
+                fixed_overhead_tokens: 14_000,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let out = run_resumed(
+            "new input",
+            SessionState {
+                history: history.clone(),
+                ..SessionState::default()
+            },
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || clock.get(),
+        );
+        assert_eq!(
+            out.status,
+            if cancel {
+                Status::Canceled
+            } else {
+                Status::Deadline
+            }
+        );
+        assert_eq!(
+            clock.get(),
+            1,
+            "a stop must prevent the second summary call"
+        );
+        assert_eq!(out.session.fold_passes, 0);
+        assert!(out.session.summary.is_empty());
+        let mut expected = history;
+        expected.push(Message::User("new input".to_string()));
+        if cancel {
+            expected.push(Message::User("keep this steer".to_string()));
+        }
+        assert_eq!(out.session.history, expected);
+        assert_eq!(model.responds, 0);
+    }
+
+    #[test]
+    fn test_a_deadline_crossed_during_a_fold_skips_the_next_completion() {
+        let clock = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let read = |id: &str| Turn {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                args_json: format!("{{\"n\":\"{id}\"}}"),
+            }],
+        };
+        let mut turns: VecDeque<Turn> = (0..4).map(|i| read(&format!("c{i}"))).collect();
+        turns.push_back(final_turn("done"));
+        let mut model = ClockedSummaryModel {
+            clock: clock.clone(),
+            cost_ms: 500,
+            turns,
+            responds: 0,
+        };
+        let mut tools = SizedTools { bytes: 10_000 };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 40,
+                deadline_ms: 1_000,
+                context_window: 20_000,
+                fixed_overhead_tokens: 14_000,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let read_clock = clock.clone();
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || read_clock.get(),
+        );
+
+        assert_eq!(out.status, Status::Deadline);
+        assert!(
+            model.responds < 5,
+            "a deadline crossed while summarizing must not start another completion, got {} completions",
+            model.responds
+        );
+    }
+
+    #[test]
+    fn test_fixed_request_overhead_counts_toward_the_fold_threshold() {
+        let read = |id: &str| Turn {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                args_json: format!("{{\"n\":\"{id}\"}}"),
+            }],
+        };
+        let mut turns: VecDeque<Turn> = (0..4).map(|i| read(&format!("c{i}"))).collect();
+        turns.push_back(final_turn("done"));
+        let mut model = BulkyModel {
+            turns,
+            summaries: 0,
+        };
+        let mut tools = SizedTools { bytes: 10_000 };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 40,
+                deadline_ms: u64::MAX,
+                context_window: 20_000,
+                fixed_overhead_tokens: 6_000,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert!(
+            out.session.stub_passes >= 1,
+            "fixed overhead must count toward pressure, so the stub threshold is reached even though the history alone stays under it"
+        );
+    }
+
+    #[test]
+    fn test_a_run_folds_its_middle_at_the_fold_threshold() {
+        let read = |id: &str| Turn {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                args_json: format!("{{\"n\":\"{id}\"}}"),
+            }],
+        };
+        let mut turns: VecDeque<Turn> = (0..12).map(|i| read(&format!("c{i}"))).collect();
+        turns.push_back(final_turn("done"));
+        let mut model = BulkyModel {
+            turns,
+            summaries: 0,
+        };
+        let mut tools = BulkyTools;
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 40,
+                deadline_ms: u64::MAX,
+                context_window: 20_000,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert!(
+            out.session.fold_passes >= 2,
+            "the context climbs back to the fold threshold after the first fold, so the middle folds again"
+        );
+        assert!(
+            out.session.fold_passes < 12,
+            "a fold runs at a threshold crossing, not on every turn"
+        );
+        assert_eq!(
+            out.session.summary, "read the files",
+            "the outcome carries the summary so the next run can resume from it"
+        );
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Nudge(n) if n.starts_with("Summary of earlier work:")
+        )));
+    }
+
+    #[test]
+    fn test_outputs_that_enter_the_middle_after_a_stub_pass_are_stubbed() {
+        let read = |id: &str| Turn {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                args_json: format!("{{\"n\":\"{id}\"}}"),
+            }],
+        };
+        let mut turns: VecDeque<Turn> = (0..30).map(|i| read(&format!("c{i}"))).collect();
+        turns.push_back(final_turn("done"));
+        let mut model = BulkyModel {
+            turns,
+            summaries: 0,
+        };
+        let mut tools = BulkyTools;
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 40,
+                deadline_ms: u64::MAX,
+                context_window: 100_000,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert!(
+            out.session.stub_passes >= 2,
+            "each new crossing of the stub threshold runs a stub pass, not only the first: {} ran",
+            out.session.stub_passes
+        );
+        assert_eq!(model.summaries, 0, "twelve outputs stay in the stub band");
+        let observations: Vec<&str> = out
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Observation { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        let stubbed = observations
+            .iter()
+            .filter(|o| **o == crate::compaction::STUB_TEXT)
+            .count();
+        let verbatim = observations.len() - stubbed;
+        assert!(stubbed > 0, "the middle outputs are stubbed");
+        assert!(
+            (2..30).contains(&verbatim),
+            "only the recent window stays verbatim, not every output: {verbatim} verbatim of 30"
+        );
+        assert_eq!(
+            observations
+                .iter()
+                .rev()
+                .take(verbatim)
+                .filter(|o| o.starts_with('y'))
+                .count(),
+            verbatim,
+            "the verbatim outputs are the newest ones, which is where the recent window sits"
+        );
+    }
+
+    #[test]
+    fn test_a_fold_with_no_middle_turns_makes_no_summary_call() {
+        let mut model = BulkyModel {
+            turns: VecDeque::new(),
+            summaries: 0,
+        };
+        let mut history = vec![
+            Message::User("task".to_string()),
+            Message::Assistant {
+                text: "x".repeat(44_000),
+                tool_calls: Vec::new(),
+            },
+            Message::User("next".to_string()),
+        ];
+        let mut compaction = Compaction::default();
+        let bounds = Bounds {
+            max_turns: 1,
+            deadline_ms: u64::MAX,
+            context_window: 12_000,
+            fixed_overhead_tokens: 0,
+        };
+
+        compact_if_needed(
+            &mut history,
+            bounds,
+            &mut model,
+            &mut compaction,
+            &mut |_| None,
+        )
+        .expect("a fold with no middle cannot fail");
+
+        assert_eq!(
+            model.summaries, 0,
+            "a history whose recent window already holds every turn has no middle to summarize"
+        );
+        assert_eq!(
+            compaction.fold_passes, 0,
+            "a fold with nothing to fold must not count as a pass"
+        );
+        assert!(
+            !history.iter().any(|m| matches!(
+                m,
+                Message::Nudge(n) if n.starts_with("Summary of earlier work:")
+            )),
+            "a fold with nothing to fold must not add a summary note"
+        );
+    }
+
+    #[test]
+    fn test_a_run_in_the_stub_band_stubs_without_summarizing() {
+        let read = |id: &str| Turn {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                args_json: format!("{{\"n\":\"{id}\"}}"),
+            }],
+        };
+        let mut turns: VecDeque<Turn> = (0..8).map(|i| read(&format!("c{i}"))).collect();
+        turns.push_back(final_turn("done"));
+        let mut model = BulkyModel {
+            turns,
+            summaries: 0,
+        };
+        let mut tools = BulkyTools;
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 20,
+                deadline_ms: u64::MAX,
+                context_window: 64_000,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut clock = 0u64;
+
+        let out = run_with_control(
+            "task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(model.summaries, 0, "the stub band must not summarize");
+        assert!(out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, .. } if output == crate::compaction::STUB_TEXT
+        )));
+    }
+
+    #[test]
+    fn test_cancel_during_an_approval_wait_is_not_lost() {
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("run_tests", "{}"), final_turn("never")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["run_tests"],
+            fail_with: None,
+        };
+        let mut policy = AskPolicy {
+            asks: 0,
+            id: "id-run_tests".to_string(),
+        };
+        let mut sink = Recorder::default();
+        let mut control = Scripted {
+            batches: VecDeque::from([vec![], vec![Control::Cancel("stop now".to_string())]]),
+            polls: 0,
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+
+        let out = run_steered(
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut control,
+            &config,
+        );
+
+        assert_eq!(out.status, Status::Canceled);
+        assert!(!out.history.iter().any(|m| matches!(
+            m,
+            Message::Observation { output, .. } if output == "ran run_tests"
+        )));
+    }
+
+    #[test]
+    fn test_a_completed_answer_reaches_the_model_of_a_resumed_run() {
+        let mut first = ScriptedModel {
+            turns: VecDeque::from([final_turn("first done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let first_out = run_with_control(
+            "first task",
+            &config,
+            RunIo {
+                model: &mut first,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || 0,
+        );
+        assert_eq!(first_out.status, Status::Completed);
+
+        let stored =
+            SessionState::decode(&first_out.session.encode()).expect("session round-trips");
+        let mut second = ScriptedModel {
+            turns: VecDeque::from([final_turn("second done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut sink = Recorder::default();
+        let out = run_resumed(
+            "second task",
+            stored,
+            &config,
+            RunIo {
+                model: &mut second,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || 0,
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        let resumed_sees_the_answer = second.seen[0].iter().any(|m| {
+            matches!(
+                m,
+                Message::Assistant { text, .. } if text == "first done"
+            )
+        });
+        assert!(
+            resumed_sees_the_answer,
+            "the answer a completed run gave must be in the session the resumed model reads"
+        );
+    }
+
+    #[test]
+    fn test_a_resumed_run_keeps_the_stored_transcript_and_adds_the_input_once() {
+        let transcript = vec![
+            Message::User("first task".to_string()),
+            Message::Assistant {
+                text: "did it".to_string(),
+                tool_calls: Vec::new(),
+            },
+        ];
+        let stored = SessionState {
+            history: transcript.clone(),
+            ..SessionState::default()
+        };
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([final_turn("second done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let mut control = NoControl;
+        let mut clock = 0u64;
+
+        let out = run_resumed(
+            "second task",
+            stored,
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(&out.history[..2], transcript.as_slice());
+        assert_eq!(out.history[2], Message::User("second task".to_string()));
+        let seen_first_call = &model.seen[0];
+        assert_eq!(
+            seen_first_call.len(),
+            3,
+            "the model sees stored turns plus the new input"
+        );
+    }
+
+    #[test]
+    fn test_a_resumed_run_keeps_the_stored_summary_plan_and_counters() {
+        let stored = SessionState {
+            history: vec![Message::User("first task".to_string())],
+            summary: "earlier: read the files".to_string(),
+            plan: Some("1. finish".to_string()),
+            stub_passes: 1,
+            fold_passes: 1,
+            pending_call_ids: Vec::new(),
+        };
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([final_turn("second done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: true,
+            answer_schema: None,
+        };
+        let mut control = NoControl;
+        let mut clock = 0u64;
+
+        let out = run_resumed(
+            "second task",
+            stored,
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(
+            model.seen_plans[0].as_deref(),
+            Some("1. finish"),
+            "the stored plan is injected into the resumed run"
+        );
+        assert_eq!(out.session.summary, "earlier: read the files");
+        assert_eq!(out.session.plan.as_deref(), Some("1. finish"));
+        assert_eq!(out.session.stub_passes, 1);
+        assert_eq!(out.session.fold_passes, 1);
+    }
+
+    struct AskPolicy {
+        asks: u32,
+        id: String,
+    }
+
+    impl PolicyGate for AskPolicy {
+        fn check(&mut self, _call: &ToolCall) -> Verdict {
+            self.asks += 1;
+            Verdict::Ask(self.id.clone())
+        }
     }
 }
