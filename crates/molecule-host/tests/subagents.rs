@@ -174,3 +174,138 @@ async fn test_task_tool_is_absent_at_zero_depth() {
     );
 }
 
+
+#[tokio::test]
+async fn test_fan_out_of_three_runs_every_child_and_sums_their_usage() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![
+            task_call("t1", "child-a", None),
+            task_call("t2", "child-b", None),
+            task_call("t3", "child-c", None),
+        ]),
+        text_turn("parent done", usage(10, 2)),
+    ])
+    .routing(vec![
+        ("child-a".to_string(), vec![text_turn("answer a", usage(1, 1))]),
+        ("child-b".to_string(), vec![text_turn("answer b", usage(1, 1))]),
+        ("child-c".to_string(), vec![text_turn("answer c", usage(1, 1))]),
+    ]);
+    let observer = model.clone();
+    let host = host_with(model, SpawnPolicy { max_depth: 2, max_concurrency: 4 }).expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), request("fan-out", 2))
+        .join()
+        .await
+        .expect("parent run");
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(outcome.usage.input_tokens, 13, "parent 10 + three children of 1");
+    assert_eq!(outcome.usage.output_tokens, 5, "parent 2 + three children of 1");
+
+    let firsts: Vec<String> = observer
+        .requests()
+        .iter()
+        .filter_map(|r| {
+            r.messages
+                .iter()
+                .find(|m| m.role == molecule_host::hooks::Role::User)
+                .map(|m| m.content.clone())
+        })
+        .collect();
+    for child in ["child-a", "child-b", "child-c"] {
+        assert!(
+            firsts.iter().any(|f| f == child),
+            "every fan-out child must run: {firsts:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_concurrency_limit_of_one_still_completes_every_queued_child() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![
+            task_call("t1", "child-a", None),
+            task_call("t2", "child-b", None),
+            task_call("t3", "child-c", None),
+        ]),
+        text_turn("parent done", usage(10, 2)),
+    ])
+    .routing(vec![
+        ("child-a".to_string(), vec![text_turn("answer a", usage(1, 1))]),
+        ("child-b".to_string(), vec![text_turn("answer b", usage(1, 1))]),
+        ("child-c".to_string(), vec![text_turn("answer c", usage(1, 1))]),
+    ]);
+    let host = host_with(model, SpawnPolicy { max_depth: 2, max_concurrency: 1 }).expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), request("queued", 2))
+        .join()
+        .await
+        .expect("parent run");
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(
+        outcome.usage.input_tokens, 13,
+        "queued children must still all run to completion under a limit of one"
+    );
+}
+
+#[tokio::test]
+async fn test_deepest_child_does_not_see_the_task_tool() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![task_call("t1", "child-deep", None)]),
+        text_turn("parent done", usage(1, 1)),
+    ])
+    .routing(vec![(
+        "child-deep".to_string(),
+        vec![text_turn("child done", usage(1, 1))],
+    )]);
+    let observer = model.clone();
+    let host = host_with(model, SpawnPolicy { max_depth: 1, max_concurrency: 4 }).expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    host.run_agent(&bytes, workspace_in(dir.path()), request("depth-one", 1))
+        .join()
+        .await
+        .expect("parent run");
+
+    let requests = observer.requests();
+    let child_request = requests
+        .iter()
+        .find(|r| {
+            r.messages
+                .iter()
+                .find(|m| m.role == molecule_host::hooks::Role::User)
+                .is_some_and(|m| m.content == "child-deep")
+        })
+        .expect("the child must send a model request");
+    assert!(
+        child_request.tools.iter().all(|t| t.name != "task"),
+        "a child at zero remaining depth must not be offered task"
+    );
+    let parent_request = requests
+        .iter()
+        .find(|r| {
+            r.messages
+                .iter()
+                .find(|m| m.role == molecule_host::hooks::Role::User)
+                .is_some_and(|m| m.content == "depth-one")
+        })
+        .expect("the parent must send a model request");
+    assert!(
+        parent_request.tools.iter().any(|t| t.name == "task"),
+        "the parent at depth 1 must still be offered task"
+    );
+}
