@@ -125,6 +125,53 @@ async fn openai_script(replies: Vec<String>) -> (MockServer, Arc<Mutex<Vec<Reque
     (server, requests)
 }
 
+/// A complete Anthropic reply that streams `content` as one text delta.
+fn anthropic_text_reply(content: &str) -> String {
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m1\",\"usage\":{{\"input_tokens\":5}}}}}}\n\n\
+         event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+         event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{content_json}}}}}\n\n\
+         event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":3}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        content_json = serde_json::to_string(content).unwrap()
+    )
+}
+
+/// A complete Anthropic reply that calls `bash` with `command`, in one tool-call
+/// fragment.
+fn anthropic_bash_call(id: &str, command: &str) -> String {
+    let partial = serde_json::to_string(&json!({ "command": command })).unwrap();
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m1\",\"usage\":{{\"input_tokens\":5}}}}}}\n\n\
+         event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":{id_json},\"name\":\"bash\"}}}}\n\n\
+         event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{partial_json}}}}}\n\n\
+         event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":3}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        id_json = serde_json::to_string(id).unwrap(),
+        partial_json = serde_json::to_string(&partial).unwrap()
+    )
+}
+
+/// An Anthropic-compatible mock at `/v1/messages` that serves `replies`
+/// in order and records each request.
+async fn anthropic_script(replies: Vec<String>) -> (MockServer, Arc<Mutex<Vec<Request>>>) {
+    let server = MockServer::start().await;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("x-api-key", KEY))
+        .and(header("anthropic-version", "2023-06-01"))
+        .respond_with(Script {
+            replies: Mutex::new(replies.into()),
+            requests: requests.clone(),
+        })
+        .mount(&server)
+        .await;
+    (server, requests)
+}
+
 #[test]
 fn args_parse_every_flag() {
     let args = parse_run([
@@ -310,4 +357,74 @@ async fn scripted_agent_fixes_the_fixture_repo() {
         "one model request per scripted turn"
     );
     assert!(session.is_file(), "the run's state is written to --session");
+}
+
+/// A scripted agent run against wiremock Anthropic: exercises the Anthropic
+/// dialect mapping, headers (`x-api-key`, `anthropic-version`), tool use
+/// via SSE events, and answer delivery.
+#[tokio::test]
+async fn scripted_agent_runs_against_anthropic_wiremock() {
+    if require_component("molecule-agent").is_none() {
+        eprintln!("skipping: molecule-agent.wasm not built");
+        return;
+    }
+    let components = components_dir().expect("components dir");
+
+    let repo = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+
+    let (server, requests) = anthropic_script(vec![
+        anthropic_bash_call("c1", "printf 'hello anthropic\\n' > /work/greeting.txt"),
+        anthropic_text_reply("Wrote greeting via Anthropic dialect."),
+    ])
+    .await;
+    let url = format!("{}/v1", server.uri());
+
+    let out = tokio::task::spawn_blocking({
+        let home = home.path().to_path_buf();
+        let repo = repo.path().to_path_buf();
+        move || {
+            molecule(&home)
+                .env(KEY_VAR, KEY)
+                .args([
+                    "run",
+                    "--api",
+                    "anthropic",
+                    "--model",
+                    &url,
+                    "--api-key-env",
+                    KEY_VAR,
+                    "--action-space",
+                    "bash",
+                ])
+                .arg("--components")
+                .arg(&components)
+                .arg("--workspace")
+                .arg(&repo)
+                .arg("Write greeting.")
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Wrote greeting via Anthropic dialect"),
+        "answer on stdout: {}",
+        stdout(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("greeting.txt"))
+            .unwrap()
+            .trim(),
+        "hello anthropic"
+    );
+
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        2,
+        "two model requests to the anthropic endpoint"
+    );
 }
