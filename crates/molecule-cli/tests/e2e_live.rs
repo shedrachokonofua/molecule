@@ -33,14 +33,17 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// Builds the `molecule run` command for the live endpoint.
-fn live_run(url: &str, key_var: Option<&str>, model: Option<&str>) -> Command {
+/// Builds the `molecule run` command for the live endpoint. `--api-key-env`
+/// names `KEY_VAR`; the caller forwards the secret under that name, so the key
+/// never appears on the command line.
+fn live_run(url: &str, model: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_molecule"));
-    cmd.arg("run")
+    cmd.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .arg("run")
         .arg("--model")
         .arg(url)
         .arg("--api-key-env")
-        .arg(key_var.unwrap_or("NO_SUCH_VAR"));
+        .arg(KEY_VAR);
     if let Some(model) = model {
         cmd.arg("--model-name").arg(model);
     }
@@ -81,10 +84,11 @@ fn live_endpoint_fixes_and_resumes() {
     let session = session_dir.path().join("session.bin");
 
     // Turn 1: fix the bug in the copy, in one conversation.
-    let out = live_run(&url, key.as_deref(), model.as_deref())
+    let out = live_run(&url, model.as_deref())
         .env_clear()
         .env("HOME", home.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .envs(key.as_deref().map(|k| (KEY_VAR, k)))
         .args(["--workspace"])
         .arg(repo.path())
         .arg("--session")
@@ -111,10 +115,11 @@ fn live_endpoint_fixes_and_resumes() {
 
     // Turn 2: the same session file must resume the conversation, so the
     // answer refers to the prior fix rather than starting over.
-    let out = live_run(&url, key.as_deref(), model.as_deref())
+    let out = live_run(&url, model.as_deref())
         .env_clear()
         .env("HOME", home.path())
         .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .envs(key.as_deref().map(|k| (KEY_VAR, k)))
         .args(["--workspace"])
         .arg(repo.path())
         .arg("--session")
