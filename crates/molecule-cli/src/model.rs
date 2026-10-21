@@ -302,6 +302,7 @@ fn anthropic_messages(messages: &[Message]) -> (Option<serde_json::Value>, serde
 /// What one SSE event maps to on the way to the guest.
 enum Mapped {
     Delta(ModelDelta),
+    Deltas(Vec<ModelDelta>),
     Nothing,
     /// The stream ends after this event, with the carried result.
     End(anyhow::Result<()>),
@@ -315,31 +316,30 @@ struct Accumulated {
     tool_calls: Vec<ToolCall>,
     input_tokens: u64,
     output_tokens: u64,
-    /// A tool call still receiving argument fragments.
-    open_tool: Option<ToolCall>,
+    /// One still-open call per stream position: Chat Completions streams
+    /// parallel calls by `tool_calls[].index` (later fragments of a call omit
+    /// its id and name), and Anthropic numbers its content blocks the same way.
+    open_tools: std::collections::BTreeMap<u32, ToolCall>,
 }
 
 impl Accumulated {
-    /// Extends the open tool call's arguments, opening a new one when the
-    /// fragment starts a different call.
-    fn push_args(&mut self, id: &str, name: &str, args: &str) {
-        let call = match self.open_tool.as_mut() {
-            Some(call) if id.is_empty() || call.id == id => call,
-            _ => {
-                self.close_tool();
-                self.open_tool = Some(ToolCall {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    args_json: String::new(),
-                });
-                self.open_tool.as_mut().expect("just inserted")
-            }
-        };
+    fn push_args_at(&mut self, block: u32, id: &str, name: &str, args: &str) {
+        let call = self.open_tools.entry(block).or_insert_with(|| ToolCall {
+            id: String::new(),
+            name: String::new(),
+            args_json: String::new(),
+        });
+        if !id.is_empty() {
+            call.id = id.to_string();
+        }
+        if !name.is_empty() {
+            call.name = name.to_string();
+        }
         call.args_json.push_str(args);
     }
 
-    fn close_tool(&mut self) {
-        if let Some(mut call) = self.open_tool.take() {
+    fn close_tools(&mut self) {
+        for (_, mut call) in std::mem::take(&mut self.open_tools) {
             if call.name.is_empty() {
                 call.name = "tool".to_string();
             }
@@ -348,7 +348,7 @@ impl Accumulated {
     }
 
     fn completion(&mut self) -> Completion {
-        self.close_tool();
+        self.close_tools();
         Completion {
             id: String::new(),
             message: Message {
@@ -393,6 +393,10 @@ impl Wire for OpenAiWire {
             return Mapped::Nothing;
         };
         let block = choice.get("index").and_then(as_u32).unwrap_or(0);
+        // The whole chunk is consumed before any delta is returned: the
+        // tool_calls array is a list of per-call fragments and content can
+        // ride beside them, so an early return would drop the rest.
+        let mut deltas = Vec::new();
         if let Some(calls) = choice
             .pointer("/delta/tool_calls")
             .and_then(|c| c.as_array())
@@ -407,16 +411,19 @@ impl Wire for OpenAiWire {
                     .pointer("/function/arguments")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                acc.push_args(id, name, args);
+                if id.is_empty() && name.is_empty() && args.is_empty() {
+                    continue;
+                }
+                let position = call.get("index").and_then(as_u32).unwrap_or(0);
+                acc.push_args_at(position, id, name, args);
                 if !args.is_empty() {
-                    return Mapped::Delta(ModelDelta {
-                        block,
+                    deltas.push(ModelDelta {
+                        block: position,
                         kind: ModelDeltaKind::ToolArgs,
                         text: args.to_string(),
                     });
                 }
             }
-            return Mapped::Nothing;
         }
         let reasoning = choice
             .pointer("/delta/reasoning_content")
@@ -425,7 +432,7 @@ impl Wire for OpenAiWire {
             .unwrap_or_default();
         if !reasoning.is_empty() {
             acc.reasoning.push_str(reasoning);
-            return Mapped::Delta(ModelDelta {
+            deltas.push(ModelDelta {
                 block,
                 kind: ModelDeltaKind::Reasoning,
                 text: reasoning.to_string(),
@@ -437,11 +444,14 @@ impl Wire for OpenAiWire {
             .unwrap_or_default();
         if !text.is_empty() {
             acc.text.push_str(text);
-            return Mapped::Delta(ModelDelta {
+            deltas.push(ModelDelta {
                 block,
                 kind: ModelDeltaKind::Text,
                 text: text.to_string(),
             });
+        }
+        if !deltas.is_empty() {
+            return Mapped::Deltas(deltas);
         }
         match choice.get("finish_reason").and_then(|v| v.as_str()) {
             // The stream itself ends at `[DONE]` or on close; usage can arrive
@@ -493,7 +503,9 @@ impl Wire for AnthropicWire {
                             .pointer("/content_block/name")
                             .and_then(|v| v.as_str())
                             .unwrap_or_default();
-                        acc.push_args(id, name, "");
+                        if !id.is_empty() || !name.is_empty() {
+                            acc.push_args_at(block, id, name, "");
+                        }
                         Mapped::Nothing
                     }
                     Some("thinking") => thinking_delta(
@@ -531,11 +543,7 @@ impl Wire for AnthropicWire {
                         if args.is_empty() {
                             return Mapped::Nothing;
                         }
-                        let (id, name) = match &acc.open_tool {
-                            Some(call) => (call.id.clone(), call.name.clone()),
-                            None => (String::new(), String::new()),
-                        };
-                        acc.push_args(&id, &name, args);
+                        acc.push_args_at(block, "", "", args);
                         Mapped::Delta(ModelDelta {
                             block,
                             kind: ModelDeltaKind::ToolArgs,
@@ -687,6 +695,7 @@ struct SseStream<W: Wire> {
     wire: W,
     acc: Accumulated,
     done: bool,
+    pending: std::collections::VecDeque<ModelDelta>,
     /// A failure the server ended the stream with, re-raised by `finish`.
     error: Option<anyhow::Error>,
 }
@@ -705,6 +714,7 @@ impl<W: Wire> SseStream<W> {
             wire,
             acc: Accumulated::default(),
             done: false,
+            pending: Default::default(),
             error: None,
         }
     }
@@ -730,6 +740,9 @@ impl<W: Wire> SseStream<W> {
 impl<W: Wire> ModelCompletionStream for SseStream<W> {
     async fn next_delta(&mut self) -> anyhow::Result<Option<ModelDelta>> {
         loop {
+            if let Some(delta) = self.pending.pop_front() {
+                return Ok(Some(delta));
+            }
             if self.done {
                 return Ok(None);
             }
@@ -739,6 +752,7 @@ impl<W: Wire> ModelCompletionStream for SseStream<W> {
             };
             match self.wire.event(&event.event, &event.data, &mut self.acc) {
                 Mapped::Delta(delta) => return Ok(Some(delta)),
+                Mapped::Deltas(deltas) => self.pending.extend(deltas),
                 Mapped::Nothing => continue,
                 Mapped::End(result) => {
                     self.done = true;
@@ -889,6 +903,85 @@ mod tests {
         assert_eq!(call.id, "call-1");
         assert_eq!(call.name, "bash");
         assert_eq!(call.args_json, "{\"command\":\"ls\"}");
+    }
+
+    /// Chat Completions streams parallel calls by `tool_calls[].index`:
+    /// only the opening fragment carries `id` and `function.name`; every later
+    /// fragment carries just its index and the next slice of arguments.
+    #[tokio::test]
+    async fn test_openai_parallel_tool_calls_reassemble_by_index() {
+        let sse = concat!(
+            // Call A opens on index 0.
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-a\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]}}]}\n\n",
+            // Call B opens on index 1 while A is still open.
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call-b\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\n",
+            // Later fragments omit the id and name, and interleave.
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"{\\\"path\\\":\\\"s\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"rc\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (deltas, completion) = run_wire(OpenAiWire, sse).await;
+        assert_eq!(
+            deltas.iter().map(|d| d.text.as_str()).collect::<Vec<_>>(),
+            vec!["{\"path\":\"s", "{\"command\":\"ls\"}", "rc\"}"],
+            "every fragment surfaces: {deltas:?}"
+        );
+        let completion = completion.expect("completion");
+        assert_eq!(
+            completion.message.tool_calls.len(),
+            2,
+            "both parallel calls survive: {:?}",
+            completion.message.tool_calls
+        );
+        let a = &completion.message.tool_calls[0];
+        assert_eq!((a.id.as_str(), a.name.as_str()), ("call-a", "bash"));
+        assert_eq!(a.args_json, "{\"command\":\"ls\"}");
+        let b = &completion.message.tool_calls[1];
+        assert_eq!((b.id.as_str(), b.name.as_str()), ("call-b", "read_file"));
+        assert_eq!(b.args_json, "{\"path\":\"src\"}");
+    }
+
+    /// One schema-legal chunk may carry several tool_calls entries and content
+    /// at once; every entry is accumulated and the text is not dropped.
+    #[tokio::test]
+    async fn test_openai_chunk_carrying_two_calls_and_content_finishes_all() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"calling\",\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"a\\\":1}\"}},",
+            "{\"index\":1,\"id\":\"call-2\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"b\\\":2}\"}}",
+            "]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (deltas, completion) = run_wire(OpenAiWire, sse).await;
+        assert_eq!(
+            deltas.iter().map(|d| d.kind).collect::<Vec<_>>(),
+            vec![
+                ModelDeltaKind::ToolArgs,
+                ModelDeltaKind::ToolArgs,
+                ModelDeltaKind::Text
+            ],
+            "the call ids surface before the text: {deltas:?}"
+        );
+        let completion = completion.expect("completion");
+        assert_eq!(completion.message.content, "calling");
+        let calls: Vec<_> = completion
+            .message
+            .tool_calls
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str(), c.args_json.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("call-1", "bash", "{\"a\":1}"),
+                ("call-2", "glob", "{\"b\":2}"),
+            ],
+            "both entries in the chunk survive: {:?}",
+            completion.message.tool_calls
+        );
     }
 
     #[tokio::test]
