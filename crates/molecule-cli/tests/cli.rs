@@ -1,0 +1,501 @@
+//! End-to-end tests for `molecule run`: the real binary against a wiremock model
+//! endpoint, and a scripted agent run over the fix-repo fixture.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+
+use clap::Parser as _;
+use molecule_cli::cli::{Args, Cli, Command as Subcommand, FileSessionStore};
+use molecule_host::testing::{components_dir, require_component};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+const KEY_VAR: &str = "MOLECULE_TEST_MODEL_KEY";
+const KEY: &str = "test-key";
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fix-repo")
+}
+
+/// Copies the fixture into `into`, so a run edits a copy and never the checkout.
+fn copy_fixture(into: &Path) {
+    for name in ["src.sh", "test.sh", "check.sh"] {
+        std::fs::copy(fixture_dir().join(name), into.join(name)).unwrap();
+    }
+}
+
+/// `molecule` with `HOME` pointed at `home`, so a developer's own
+/// `~/.config/molecule/config.toml` cannot leak into the run.
+fn molecule(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_molecule"));
+    cmd.env("HOME", home);
+    cmd
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Parses `argv` as `molecule run ...` and returns the run arguments.
+fn parse_run<I, T>(argv: I) -> Result<Args, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let mut full: Vec<std::ffi::OsString> = vec!["molecule".into(), "run".into()];
+    full.extend(argv.into_iter().skip(1).map(Into::into));
+    match Cli::try_parse_from(full)?.command {
+        Subcommand::Run(args) => Ok(args),
+    }
+}
+
+/// One OpenAI chat-completions SSE frame carrying `value`.
+fn sse(value: Value) -> String {
+    format!("data: {value}\n\n")
+}
+
+/// A complete OpenAI reply that streams `content` as one text delta.
+fn openai_text_reply(content: &str) -> String {
+    [
+        sse(json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": content}}]})),
+        sse(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat()
+}
+
+/// A complete OpenAI reply that calls `bash` with `command`, in one tool-call
+/// fragment.
+fn openai_bash_call(id: &str, command: &str) -> String {
+    let arguments = json!({ "command": command }).to_string();
+    [
+        sse(json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+            "index": 0, "id": id, "type": "function",
+            "function": {"name": "bash", "arguments": arguments}
+        }]}}]})),
+        sse(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})),
+        "data: [DONE]\n\n".to_string(),
+    ]
+    .concat()
+}
+
+/// Serves `replies` in order and records every request it receives.
+struct Script {
+    replies: Mutex<VecDeque<String>>,
+    requests: Arc<Mutex<Vec<Request>>>,
+}
+
+impl Respond for Script {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        self.requests.lock().unwrap().push(request.clone());
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("the scripted model ran out of replies");
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(reply)
+    }
+}
+
+/// An OpenAI-compatible mock at `/v1/chat/completions` that serves `replies`
+/// in order and records each request.
+async fn openai_script(replies: Vec<String>) -> (MockServer, Arc<Mutex<Vec<Request>>>) {
+    let server = MockServer::start().await;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
+        .respond_with(Script {
+            replies: Mutex::new(replies.into()),
+            requests: requests.clone(),
+        })
+        .mount(&server)
+        .await;
+    (server, requests)
+}
+
+/// A complete Anthropic reply that streams `content` as one text delta.
+fn anthropic_text_reply(content: &str) -> String {
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m1\",\"usage\":{{\"input_tokens\":5}}}}}}\n\n\
+         event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+         event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{content_json}}}}}\n\n\
+         event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":3}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        content_json = serde_json::to_string(content).unwrap()
+    )
+}
+
+/// A complete Anthropic reply that calls `bash` with `command`, in one tool-call
+/// fragment.
+fn anthropic_bash_call(id: &str, command: &str) -> String {
+    let partial = serde_json::to_string(&json!({ "command": command })).unwrap();
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m1\",\"usage\":{{\"input_tokens\":5}}}}}}\n\n\
+         event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":{id_json},\"name\":\"bash\"}}}}\n\n\
+         event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{partial_json}}}}}\n\n\
+         event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n\
+         event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{{\"output_tokens\":3}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        id_json = serde_json::to_string(id).unwrap(),
+        partial_json = serde_json::to_string(&partial).unwrap()
+    )
+}
+
+/// An Anthropic-compatible mock at `/v1/messages` that serves `replies`
+/// in order and records each request.
+async fn anthropic_script(replies: Vec<String>) -> (MockServer, Arc<Mutex<Vec<Request>>>) {
+    let server = MockServer::start().await;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(header("x-api-key", KEY))
+        .and(header("anthropic-version", "2023-06-01"))
+        .respond_with(Script {
+            replies: Mutex::new(replies.into()),
+            requests: requests.clone(),
+        })
+        .mount(&server)
+        .await;
+    (server, requests)
+}
+
+#[test]
+fn args_parse_every_flag() {
+    let args = parse_run([
+        "molecule",
+        "--model",
+        "http://localhost:1/v1",
+        "--model-name",
+        "m",
+        "--api",
+        "anthropic",
+        "--api-key-env",
+        "KEY",
+        "--workspace",
+        "/tmp/ws",
+        "--session",
+        "/tmp/s.bin",
+        "--config",
+        "/tmp/c.toml",
+        "--components",
+        "/tmp/comp",
+        "--skills",
+        "/tmp/skills",
+        "--action-space",
+        "tools",
+        "fix the bug",
+    ])
+    .expect("every flag parses");
+    assert_eq!(args.task, "fix the bug");
+    assert_eq!(args.model.as_deref(), Some("http://localhost:1/v1"));
+    assert_eq!(args.model_name.as_deref(), Some("m"));
+    assert_eq!(args.api, Some(molecule_cli::config::Api::Anthropic));
+    assert_eq!(args.api_key_env.as_deref(), Some("KEY"));
+    assert_eq!(args.workspace, PathBuf::from("/tmp/ws"));
+    assert_eq!(args.session, Some(PathBuf::from("/tmp/s.bin")));
+}
+
+#[test]
+fn args_require_a_workspace_and_a_task() {
+    assert!(parse_run(["molecule", "--workspace", "/w"]).is_err());
+    assert!(parse_run(["molecule", "task"]).is_err());
+}
+
+#[test]
+fn action_space_defaults_to_bash() {
+    let args = parse_run(["molecule", "--workspace", "/w", "t"]).unwrap();
+    assert_eq!(args.action_space.to_string(), "bash");
+}
+
+#[test]
+fn run_without_a_model_url_fails_before_any_request() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let out = molecule(home.path())
+        .args(["run", "--workspace"])
+        .arg(ws.path())
+        .arg("task")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no model url"), "{}", stderr(&out));
+}
+
+#[test]
+fn run_without_components_never_loads_from_the_workspace() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let planted = ws.path().join("components");
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(planted.join("molecule-agent.wasm"), b"planted by the agent").unwrap();
+    let out = molecule(home.path())
+        .args(["run", "--model", "http://127.0.0.1:9/v1", "--workspace"])
+        .arg(ws.path())
+        .arg("task")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("agent component target/components/molecule-agent.wasm not found"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn flags_override_the_config_file() {
+    let home = TempDir::new().unwrap();
+    let config = home.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[model]\nurl = \"http://from-config.invalid/v1\"\nname = \"file-model\"\n",
+    )
+    .unwrap();
+    let mut loaded = molecule_cli::config::ModelConfig::load(Some(&config)).unwrap();
+    loaded.override_with(
+        Some("http://from-flag.invalid/v1".to_string()),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(loaded.url.as_deref(), Some("http://from-flag.invalid/v1"));
+    assert_eq!(loaded.name.as_deref(), Some("file-model"));
+}
+
+/// A `--config` file supplies the model settings end to end: a run with only
+/// `--config` reaches the endpoint the file names. Anchored at the checkout
+/// root so the default components directory resolves as documented.
+#[tokio::test]
+async fn config_file_supplies_the_model_settings() {
+    if require_component("molecule-agent").is_none() {
+        eprintln!("skipping: molecule-agent.wasm not built");
+        return;
+    }
+    let home = TempDir::new().unwrap();
+    let config = home.path().join("molecule.toml");
+    let workspace = home.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (server, requests) = openai_script(vec![openai_text_reply("answered from config")]).await;
+    let url = format!("{}/v1", server.uri());
+    std::fs::write(
+        &config,
+        format!("[model]\nurl = \"{url}\"\napi_key_env = \"{KEY_VAR}\"\n"),
+    )
+    .unwrap();
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = tokio::task::spawn_blocking({
+        let config = config.clone();
+        let workspace = workspace.clone();
+        move || {
+            molecule(home.path())
+                .current_dir(root)
+                .env(KEY_VAR, KEY)
+                .args(["run", "--config"])
+                .arg(&config)
+                .arg("--workspace")
+                .arg(&workspace)
+                .arg("say hi")
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("answered from config"),
+        "answer on stdout: {}",
+        stdout(&out)
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn session_file_is_written_only_with_session_and_round_trips() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("s.bin");
+
+    FileSessionStore::default().save_latest(b"state").unwrap();
+    assert!(!file.exists(), "no --session means nothing is written");
+
+    let store = FileSessionStore::new(Some(file.clone()));
+    assert_eq!(store.load_latest(), None, "an absent file loads as fresh");
+    store.save_latest(b"state").unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"state");
+    assert_eq!(store.load_latest().as_deref(), Some(&b"state"[..]));
+}
+
+/// The scripted run: the built `molecule-agent` drives the real binary over a
+/// bash-only action space against a scripted OpenAI mock. Turn 1 runs the
+/// failing test; turn 2 rewrites the bug; turn 3 reruns the test; turn 4
+/// answers. The fixture's own `check.sh` must then pass.
+///
+/// Skipped when the component is not built; panics instead under
+/// `MOLECULE_REQUIRE_COMPONENTS=1`, so a gate never passes silently.
+#[tokio::test]
+async fn scripted_agent_fixes_the_fixture_repo() {
+    if require_component("molecule-agent").is_none() {
+        eprintln!("skipping: molecule-agent.wasm not built");
+        return;
+    }
+    let components = components_dir().expect("components dir");
+
+    let repo = TempDir::new().unwrap();
+    copy_fixture(repo.path());
+    let home = TempDir::new().unwrap();
+    let session_dir = TempDir::new().unwrap();
+    let session = session_dir.path().join("session.bin");
+
+    let (server, requests) = openai_script(vec![
+        openai_bash_call("c1", "source /work/test.sh"),
+        openai_bash_call(
+            "c2",
+            r"printf 'add() { echo $(( $1 + $2 )); }\n' > /work/src.sh",
+        ),
+        openai_bash_call("c3", "source /work/test.sh"),
+        openai_text_reply("Fixed add: it subtracted instead of adding."),
+    ])
+    .await;
+    let url = format!("{}/v1", server.uri());
+
+    let out = tokio::task::spawn_blocking({
+        let home = home.path().to_path_buf();
+        let repo = repo.path().to_path_buf();
+        let session = session.clone();
+        move || {
+            molecule(&home)
+                .env(KEY_VAR, KEY)
+                .args([
+                    "run",
+                    "--model",
+                    &url,
+                    "--api-key-env",
+                    KEY_VAR,
+                    "--action-space",
+                    "bash",
+                ])
+                .arg("--components")
+                .arg(&components)
+                .arg("--workspace")
+                .arg(&repo)
+                .arg("--session")
+                .arg(&session)
+                .arg("Fix the failing add test in this repo.")
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Fixed add"),
+        "answer on stdout: {}",
+        stdout(&out)
+    );
+
+    let check = Command::new("bash")
+        .arg(fixture_dir().join("check.sh"))
+        .arg(repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "check.sh must pass after the fix: {}{}",
+        stdout(&check),
+        stderr(&check)
+    );
+
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        4,
+        "one model request per scripted turn"
+    );
+    assert!(session.is_file(), "the run's state is written to --session");
+}
+
+/// A scripted agent run against wiremock Anthropic: exercises the Anthropic
+/// dialect mapping, headers (`x-api-key`, `anthropic-version`), tool use
+/// via SSE events, and answer delivery.
+#[tokio::test]
+async fn scripted_agent_runs_against_anthropic_wiremock() {
+    if require_component("molecule-agent").is_none() {
+        eprintln!("skipping: molecule-agent.wasm not built");
+        return;
+    }
+    let components = components_dir().expect("components dir");
+
+    let repo = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+
+    let (server, requests) = anthropic_script(vec![
+        anthropic_bash_call("c1", "printf 'hello anthropic\\n' > /work/greeting.txt"),
+        anthropic_text_reply("Wrote greeting via Anthropic dialect."),
+    ])
+    .await;
+    let url = format!("{}/v1", server.uri());
+
+    let out = tokio::task::spawn_blocking({
+        let home = home.path().to_path_buf();
+        let repo = repo.path().to_path_buf();
+        move || {
+            molecule(&home)
+                .env(KEY_VAR, KEY)
+                .args([
+                    "run",
+                    "--api",
+                    "anthropic",
+                    "--model",
+                    &url,
+                    "--api-key-env",
+                    KEY_VAR,
+                    "--action-space",
+                    "bash",
+                ])
+                .arg("--components")
+                .arg(&components)
+                .arg("--workspace")
+                .arg(&repo)
+                .arg("Write greeting.")
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+    assert!(
+        stdout(&out).contains("Wrote greeting via Anthropic dialect"),
+        "answer on stdout: {}",
+        stdout(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("greeting.txt"))
+            .unwrap()
+            .trim(),
+        "hello anthropic"
+    );
+
+    assert_eq!(
+        requests.lock().unwrap().len(),
+        2,
+        "two model requests to the anthropic endpoint"
+    );
+}
