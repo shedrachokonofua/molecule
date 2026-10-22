@@ -181,12 +181,7 @@ impl RunState {
         depth_remaining: u32,
         event_path: impl Into<String>,
     ) -> Self {
-        let mut child = Self::new(
-            workspace,
-            self.registry.clone(),
-            self.limits,
-            event_path,
-        );
+        let mut child = Self::new(workspace, self.registry.clone(), self.limits, event_path);
         child.model_provider = self.model_provider.clone();
         child.tool_provider = self.tool_provider.clone();
         child.policy_hook = self.policy_hook.clone();
@@ -313,10 +308,7 @@ impl bindings::molecule::agent::spawn::Host for Arc<RunState> {
         if self.depth_remaining == 0 {
             return Err("spawn depth exhausted: this run may not start subagents".to_string());
         }
-        if self
-            .cancel_called
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if self.cancel_called.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("parent run canceled".to_string());
         }
         let deadline = self.deadline_at;

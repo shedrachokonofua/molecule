@@ -500,17 +500,18 @@ mod component {
             &mut self,
             request: &::molecule::task::TaskRequest,
         ) -> Result<Box<dyn ::molecule::task::ChildRun>, String> {
-            let child = self::molecule::agent::spawn::spawn(&self::molecule::agent::types::SpawnRequest {
-                description: request.description.clone(),
-                prompt: request.prompt.clone(),
-                agent: request.agent.clone(),
-                workspace: request.workspace.map(|kind| match kind {
-                    ::molecule::task::WorkspaceKind::Shared => WitWorkspaceMode::Shared,
-                    ::molecule::task::WorkspaceKind::ReadOnly => WitWorkspaceMode::ReadOnly,
-                    ::molecule::task::WorkspaceKind::Scratch => WitWorkspaceMode::Scratch,
-                }),
-                subpath: request.subpath.clone(),
-            })?;
+            let child =
+                self::molecule::agent::spawn::spawn(&self::molecule::agent::types::SpawnRequest {
+                    description: request.description.clone(),
+                    prompt: request.prompt.clone(),
+                    agent: request.agent.clone(),
+                    workspace: request.workspace.map(|kind| match kind {
+                        ::molecule::task::WorkspaceKind::Shared => WitWorkspaceMode::Shared,
+                        ::molecule::task::WorkspaceKind::ReadOnly => WitWorkspaceMode::ReadOnly,
+                        ::molecule::task::WorkspaceKind::Scratch => WitWorkspaceMode::Scratch,
+                    }),
+                    subpath: request.subpath.clone(),
+                })?;
             Ok(Box::new(WitChild(child)))
         }
     }

@@ -507,8 +507,11 @@ async fn subagent_policy_from_config_reaches_the_model_tool_list() {
         return;
     }
     let components = components_dir().expect("components directory");
-    let (server, requests) =
-        openai_script(vec![openai_text_reply("no spawn"), openai_text_reply("can spawn")]).await;
+    let (server, requests) = openai_script(vec![
+        openai_text_reply("no spawn"),
+        openai_text_reply("can spawn"),
+    ])
+    .await;
     let url = format!("{}/v1", server.uri());
 
     let ws = TempDir::new().unwrap();

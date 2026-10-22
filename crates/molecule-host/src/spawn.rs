@@ -36,7 +36,8 @@ impl ChildHandle {
         self.child_canceled
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.child_cancel.notify_waiters();
-        self.child_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.child_flag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.join.abort();
     }
 

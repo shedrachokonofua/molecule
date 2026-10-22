@@ -328,13 +328,11 @@ mod tests {
 
     impl SubagentHost for FakeSeam {
         fn spawn(&mut self, request: &TaskRequest) -> Result<Box<dyn ChildRun>, String> {
-            self.events
-                .borrow_mut()
-                .push(format!(
-                    "spawn {} {}",
-                    request.prompt,
-                    workspace_label(request.workspace)
-                ));
+            self.events.borrow_mut().push(format!(
+                "spawn {} {}",
+                request.prompt,
+                workspace_label(request.workspace)
+            ));
             if self.fail_spawn {
                 return Err("refused".to_string());
             }

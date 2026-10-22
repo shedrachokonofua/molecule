@@ -174,6 +174,7 @@ pub struct RunHandle {
     cancel_notify: Arc<Notify>,
     /// Wakes a blocked subagent wait when this run is canceled.
     run_cancel: Arc<Notify>,
+    kill_tx: watch::Sender<bool>,
     join_handle: Option<tokio::task::JoinHandle<anyhow::Result<Outcome>>>,
     runtime: tokio::runtime::Handle,
 }
@@ -464,10 +465,12 @@ impl Host {
                 )
                 .await
             };
-            let res = guard_execution(execution, kill_rx, kill_deadline).await.map(|mut outcome| {
-                outcome.usage = cleanup_state.metered_usage();
-                outcome
-            });
+            let res = guard_execution(execution, kill_rx, kill_deadline)
+                .await
+                .map(|mut outcome| {
+                    outcome.usage = cleanup_state.metered_usage();
+                    outcome
+                });
 
             cleanup_state.shutdown_children().await;
             finished_inner.store(true, Ordering::Relaxed);

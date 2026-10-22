@@ -83,7 +83,9 @@ fn text_turn(text: &str, tokens: Usage) -> ScriptedTurn {
 
 fn task_call(id: &str, prompt: &str, workspace: Option<&str>) -> ToolCall {
     let args = match workspace {
-        Some(mode) => serde_json::json!({"description": prompt, "prompt": prompt, "workspace": mode}),
+        Some(mode) => {
+            serde_json::json!({"description": prompt, "prompt": prompt, "workspace": mode})
+        }
         None => serde_json::json!({"description": prompt, "prompt": prompt}),
     };
     ToolCall {
@@ -147,9 +149,10 @@ async fn test_parent_outcome_charges_the_child_usage() {
         task_turn(vec![task_call("t1", "child-work", None)]),
         text_turn("parent done", usage(10, 2)),
     ])
-    .routing(vec![
-        ("child-work".to_string(), vec![text_turn("child done", usage(7, 3))]),
-    ]);
+    .routing(vec![(
+        "child-work".to_string(),
+        vec![text_turn("child done", usage(7, 3))],
+    )]);
     let host = host_with(
         model,
         SpawnPolicy {
@@ -187,7 +190,10 @@ async fn test_task_tool_is_advertised_only_above_zero_depth() {
 
     let sent = observer.requests();
     let names: Vec<&str> = sent[0].tools.iter().map(|t| t.name.as_str()).collect();
-    assert!(names.contains(&"task"), "depth 2 must advertise task: {names:?}");
+    assert!(
+        names.contains(&"task"),
+        "depth 2 must advertise task: {names:?}"
+    );
 }
 
 #[tokio::test]
@@ -207,11 +213,11 @@ async fn test_task_tool_is_absent_at_zero_depth() {
 
     let sent = observer.requests();
     assert!(
-        sent.iter().all(|r| r.tools.iter().all(|t| t.name != "task")),
+        sent.iter()
+            .all(|r| r.tools.iter().all(|t| t.name != "task")),
         "a run at depth 0 must never offer task"
     );
 }
-
 
 #[tokio::test]
 async fn test_fan_out_of_three_runs_every_child_and_sums_their_usage() {
@@ -228,12 +234,28 @@ async fn test_fan_out_of_three_runs_every_child_and_sums_their_usage() {
         text_turn("parent done", usage(10, 2)),
     ])
     .routing(vec![
-        ("child-a".to_string(), vec![text_turn("answer a", usage(1, 1))]),
-        ("child-b".to_string(), vec![text_turn("answer b", usage(1, 1))]),
-        ("child-c".to_string(), vec![text_turn("answer c", usage(1, 1))]),
+        (
+            "child-a".to_string(),
+            vec![text_turn("answer a", usage(1, 1))],
+        ),
+        (
+            "child-b".to_string(),
+            vec![text_turn("answer b", usage(1, 1))],
+        ),
+        (
+            "child-c".to_string(),
+            vec![text_turn("answer c", usage(1, 1))],
+        ),
     ]);
     let observer = model.clone();
-    let host = host_with(model, SpawnPolicy { max_depth: 2, max_concurrency: 4 }).expect("host");
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        },
+    )
+    .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
     let outcome = host
         .run_agent(&bytes, workspace_in(dir.path()), request("fan-out", 2))
@@ -242,8 +264,14 @@ async fn test_fan_out_of_three_runs_every_child_and_sums_their_usage() {
         .expect("parent run");
 
     assert_eq!(outcome.status, Status::Completed);
-    assert_eq!(outcome.usage.input_tokens, 13, "parent 10 + three children of 1");
-    assert_eq!(outcome.usage.output_tokens, 5, "parent 2 + three children of 1");
+    assert_eq!(
+        outcome.usage.input_tokens, 13,
+        "parent 10 + three children of 1"
+    );
+    assert_eq!(
+        outcome.usage.output_tokens, 5,
+        "parent 2 + three children of 1"
+    );
 
     let firsts: Vec<String> = observer
         .requests()
@@ -310,9 +338,18 @@ async fn test_concurrency_limit_of_one_still_completes_every_queued_child() {
         text_turn("parent done", usage(10, 2)),
     ])
     .routing(vec![
-        ("child-a".to_string(), vec![text_turn("answer a", usage(1, 1))]),
-        ("child-b".to_string(), vec![text_turn("answer b", usage(1, 1))]),
-        ("child-c".to_string(), vec![text_turn("answer c", usage(1, 1))]),
+        (
+            "child-a".to_string(),
+            vec![text_turn("answer a", usage(1, 1))],
+        ),
+        (
+            "child-b".to_string(),
+            vec![text_turn("answer b", usage(1, 1))],
+        ),
+        (
+            "child-c".to_string(),
+            vec![text_turn("answer c", usage(1, 1))],
+        ),
     ]);
     let first_started = Arc::new(tokio::sync::Notify::new());
     let second_started = Arc::new(tokio::sync::Notify::new());
@@ -379,7 +416,14 @@ async fn test_a_child_spawns_a_child_under_a_concurrency_limit_of_one() {
         ),
     ]);
     let observer = model.clone();
-    let host = host_with(model, SpawnPolicy { max_depth: 3, max_concurrency: 1 }).expect("host");
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 3,
+            max_concurrency: 1,
+        },
+    )
+    .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
     let outcome = tokio::time::timeout(
         Duration::from_secs(120),
