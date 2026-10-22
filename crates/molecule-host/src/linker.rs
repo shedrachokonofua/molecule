@@ -196,9 +196,10 @@ impl RunState {
         child.depth_remaining = depth_remaining;
         child.deadline_at = self.deadline_at;
         child.agent_bytes = self.agent_bytes.clone();
-        // Each run gates its own children. Sharing one gate across the tree
-        // deadlocks as soon as a child waits on a child of its own while
-        // holding a slot its descendant needs.
+        // Each run gates its own children, and a parent takes a permit only
+        // while its child executes. Sharing one gate across the tree, or
+        // holding a permit across the spawn call itself, deadlocks as soon as
+        // a child waits on a child of its own.
         child.concurrency = Arc::new(tokio::sync::Semaphore::new(child.max_children));
         child.run_cancel = Arc::new(tokio::sync::Notify::new());
         child.cancel_called = Arc::new(std::sync::atomic::AtomicBool::new(false));

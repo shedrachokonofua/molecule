@@ -745,6 +745,19 @@ async fn test_child_events_are_tagged_with_their_path() {
         eprintln!("skipping: molecule-agent component not built");
         return;
     };
+    // A text-only turn emits nothing: the agent forwards streamed deltas and
+    // plan updates, not the finished message. Each child must stream a delta
+    // for its path to be observable.
+    let streamed = |text: &str| ScriptedTurn {
+        deltas: vec![molecule_host::hooks::ModelDelta {
+            block: 0,
+            kind: molecule_host::bindings::molecule::model::chat::DeltaKind::Text,
+            text: text.to_string(),
+        }],
+        tool_calls: Vec::new(),
+        text: text.to_string(),
+        usage: usage(1, 1),
+    };
     let model = ScriptedModel::new(vec![
         task_turn(vec![
             task_call("t1", "child-a", None),
@@ -753,14 +766,8 @@ async fn test_child_events_are_tagged_with_their_path() {
         text_turn("parent done", usage(1, 1)),
     ])
     .routing(vec![
-        (
-            "child-a".to_string(),
-            vec![text_turn("answer a", usage(1, 1))],
-        ),
-        (
-            "child-b".to_string(),
-            vec![text_turn("answer b", usage(1, 1))],
-        ),
+        ("child-a".to_string(), vec![streamed("answer a")]),
+        ("child-b".to_string(), vec![streamed("answer b")]),
     ]);
     let host = host_with(
         model,

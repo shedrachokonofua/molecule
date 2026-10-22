@@ -417,10 +417,11 @@ impl Host {
 
         let (event_sink, event_rx) = event_channel(self.config.event_sink.clone());
 
-        let deadline_at = std::time::Instant::now()
-            + limits
-                .epoch_deadline
-                .min(Duration::from_millis(request.config.limits.deadline_ms));
+        // The host epoch bounds the root store. The request's deadline_ms is
+        // the budget a child inherits, not a second cap on the root: capping
+        // both at the same instant makes a child's deadline indistinguishable
+        // from the parent's and kills the parent while a child is still running.
+        let deadline_at = std::time::Instant::now() + limits.epoch_deadline;
         let mut run_state = RunState::from_config(&self.config, workspace.clone(), "root");
         run_state.agent_bytes = Arc::new(component_bytes.clone());
         run_state.deadline_at = deadline_at;

@@ -105,7 +105,7 @@ pub fn child_workspace(
 
 /// The request a child starts with: the spawn's prompt, one level less depth,
 /// and the policy's concurrency for its own children. `deadline_ms` is the
-/// parent's remaining deadline, so the child's own loop stops no later than the
+/// parent's remaining budget, so the child's own loop stops no later than the
 /// parent does.
 fn child_request(
     req: &SpawnRequest,
@@ -132,12 +132,13 @@ fn child_request(
     }
 }
 
-/// Start a child run for `req` under `parent`. Depth is checked by the caller;
-/// this queues on the parent's concurrency gate, then runs the child on its own
-/// task. `parent_deadline` is the parent's absolute deadline: the child is
-/// capped at whatever of it remains, so a child can never outlive the run that
-/// started it. `child_index` is this child's place among its siblings and tags
-/// its events `parent/child-N`.
+/// Start a child run for `req` under `parent`. Depth is checked by the caller.
+/// The concurrency permit is taken inside the child's task, so `spawn` returns
+/// once the child is queued and a parent that is itself waiting on a child does
+/// not hold the slot its descendant needs. `parent_deadline` is the parent's
+/// absolute deadline: the child is capped at whatever of it remains, so a child
+/// can never outlive the run that started it. `child_index` is this child's
+/// place among its siblings and tags its events `parent/child-N`.
 pub async fn spawn_child(
     parent: &Arc<RunState>,
     req: SpawnRequest,
@@ -159,23 +160,15 @@ pub async fn spawn_child(
         None => Component::from_binary(&parent.registry.engine().clone(), &parent.agent_bytes)?,
     };
 
-    let canceled = parent.run_cancel.notified();
-    tokio::pin!(canceled);
     if parent
         .cancel_called
         .load(std::sync::atomic::Ordering::SeqCst)
     {
         return Err(anyhow::anyhow!("parent run canceled"));
     }
-    let permit = tokio::select! {
-        biased;
-        _ = &mut canceled => {
-            return Err(anyhow::anyhow!("parent run canceled"));
-        }
-        permit = parent.concurrency.clone().acquire_owned() => permit?,
-    };
-    // Measure from the moment the child may actually run: a queued spawn must
-    // not receive budget its parent no longer has.
+    // Measure from the moment the child is queued: the permit is taken by the
+    // child's task, so a queued spawn still receives only the budget its parent
+    // has left when it was accepted.
     let depth_remaining = parent.depth_remaining.saturating_sub(1);
     let deadline_ms = parent_deadline
         .saturating_duration_since(std::time::Instant::now())
@@ -206,8 +199,23 @@ pub async fn spawn_child(
     let engine = parent.registry.engine().clone();
     let child_usage = child_state.usage.clone();
     let parent_usage = parent.usage.clone();
+    let concurrency = parent.concurrency.clone();
+    let parent_cancel_for_gate = parent.run_cancel.clone();
+    let parent_canceled_for_gate = parent.cancel_called.clone();
 
     let join = tokio::spawn(async move {
+        if parent_canceled_for_gate.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("parent run canceled"));
+        }
+        let canceled = parent_cancel_for_gate.notified();
+        tokio::pin!(canceled);
+        let permit = tokio::select! {
+            biased;
+            _ = &mut canceled => {
+                return Err(anyhow::anyhow!("parent run canceled"));
+            }
+            permit = concurrency.acquire_owned() => permit?,
+        };
         let _permit = permit;
         let _scratch = scratch;
         let joined = execute_agent(
