@@ -16,8 +16,8 @@ model = "moira/strong"
 effort = "high"
 budget_usd = 20
 
-# Lens names are daimyo agents in the shared `cicada` project, so they carry
-# the repository's name.
+# Each lens is the daimyo agent `lens-<name>` in daimyo project `molecule`
+# (org cicada).
 [[lenses]]
 name = "molecule-review"
 model = "moira/strong"
