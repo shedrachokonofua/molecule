@@ -83,6 +83,7 @@ struct SubagentsFile {
 /// The whole config file.
 #[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
 struct ConfigFile {
+    #[serde(default)]
     model: ModelFile,
     #[serde(default)]
     subagents: SubagentsFile,
@@ -169,6 +170,11 @@ fn read_file(path: Option<&Path>) -> anyhow::Result<Option<ConfigFile>> {
         .map_err(|e| anyhow::anyhow!("cannot parse config file {}: {e}", path.display()))?;
     Ok(Some(file))
 }
+
+fn default_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".config/molecule/config.toml"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

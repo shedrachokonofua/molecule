@@ -203,6 +203,7 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
             max_depth: subagents.max_depth,
             max_concurrency: subagents.max_concurrency,
         });
+    let host = Host::new(config);
 
     let workspace = match &args.skills {
         Some(dir) => Workspace::new(args.workspace.clone(), WorkspaceMode::ReadWrite)

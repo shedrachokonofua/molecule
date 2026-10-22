@@ -169,12 +169,13 @@ impl RunState {
 
     /// Model usage this run and its descendants have consumed so far.
     pub fn metered_usage(&self) -> crate::hooks::Usage {
-        self.usage.lock().expect("usage lock").clone()
+        *self.usage.lock().expect("usage lock")
     }
 
-    /// State for a child run: its own workspace, depth and event path, sharing
-    /// the parent's usage total and concurrency gate so every descendant is
-    /// charged to the root.
+    /// State for a child run: its own workspace, depth, event path and usage
+    /// meter. `spawn_child` folds that meter into the parent's when the child
+    /// ends, so every ancestor is charged while the child's own answer carries
+    /// only its subtree's usage.
     pub fn child_state(
         &self,
         workspace: Workspace,
@@ -199,7 +200,6 @@ impl RunState {
         // deadlocks as soon as a child waits on a child of its own while
         // holding a slot its descendant needs.
         child.concurrency = Arc::new(tokio::sync::Semaphore::new(child.max_children));
-        child.usage = self.usage.clone();
         child.run_cancel = Arc::new(tokio::sync::Notify::new());
         child.cancel_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         child.cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));

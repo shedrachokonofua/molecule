@@ -153,6 +153,7 @@ async fn test_parent_outcome_charges_the_child_usage() {
         "child-work".to_string(),
         vec![text_turn("child done", usage(7, 3))],
     )]);
+    let observer = model.clone();
     let host = host_with(
         model,
         SpawnPolicy {
@@ -171,6 +172,16 @@ async fn test_parent_outcome_charges_the_child_usage() {
     assert_eq!(outcome.status, Status::Completed);
     assert_eq!(outcome.usage.input_tokens, 17, "parent 10 + child 7");
     assert_eq!(outcome.usage.output_tokens, 5, "parent 2 + child 3");
+
+    // The task tool's observation carries the child's own subtree usage, not
+    // zeros and not the parent's running total.
+    let parent_saw = observer.requests().iter().any(|r| {
+        r.messages.iter().any(|m| {
+            m.content.contains("child done")
+                && m.content.contains("usage: 7 input tokens, 3 output tokens")
+        })
+    });
+    assert!(parent_saw, "the parent must see the child's usage");
 }
 
 #[tokio::test]
@@ -181,7 +192,14 @@ async fn test_task_tool_is_advertised_only_above_zero_depth() {
     };
     let model = ScriptedModel::new(vec![text_turn("done", usage(1, 1))]);
     let observer = model.clone();
-    let host = host_with(model, SpawnPolicy::default()).expect("host");
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        },
+    )
+    .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
     host.run_agent(&bytes, workspace_in(dir.path()), request("advertise", 2))
         .join()
@@ -700,11 +718,13 @@ async fn test_cancelling_the_parent_stops_a_child_in_flight() {
     );
     started.notified().await;
     handle.cancel("stop now");
-    release.notify_one();
     let outcome = tokio::time::timeout(Duration::from_secs(30), handle.join())
         .await
         .expect("a canceled parent must not wait out a grandchild")
         .expect("parent run");
+    // The held child is aborted with the parent, so releasing it now must not
+    // resume it: only a still-live task could wake and reach this notify.
+    release.notify_one();
     assert_ne!(
         outcome.status,
         Status::Completed,
@@ -955,4 +975,3 @@ async fn test_a_named_agent_runs_and_an_unknown_one_is_refused() {
         "the parent must see the unknown-agent refusal as the task observation"
     );
 }
-

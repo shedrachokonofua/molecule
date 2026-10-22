@@ -204,11 +204,13 @@ pub async fn spawn_child(
     let skills_dir: Option<PathBuf> = workspace.skills_dir().map(std::path::Path::to_path_buf);
     let limits = parent.limits;
     let engine = parent.registry.engine().clone();
+    let child_usage = child_state.usage.clone();
+    let parent_usage = parent.usage.clone();
 
     let join = tokio::spawn(async move {
         let _permit = permit;
         let _scratch = scratch;
-        execute_agent(
+        let joined = execute_agent(
             &engine,
             &component,
             AgentExecution {
@@ -221,7 +223,15 @@ pub async fn spawn_child(
                 cancel_flag: child_flag,
             },
         )
-        .await
+        .await;
+        // The child's meter covers its own turns and every descendant it
+        // spawned. Charge the parent even when the child failed, then report
+        // the subtree total in the child's outcome.
+        let used = *child_usage.lock().expect("usage lock");
+        add_usage(&mut parent_usage.lock().expect("usage lock"), &used);
+        let mut outcome = joined?;
+        outcome.usage = used;
+        Ok(outcome)
     });
     Ok(ChildHandle {
         join,
