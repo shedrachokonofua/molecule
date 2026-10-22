@@ -463,6 +463,7 @@ async fn test_a_child_spawns_a_child_under_a_concurrency_limit_of_one() {
     );
 }
 
+
 #[tokio::test]
 async fn test_deepest_child_does_not_see_the_task_tool() {
     let Some(bytes) = agent_bytes() else {
@@ -973,5 +974,64 @@ async fn test_a_named_agent_runs_and_an_unknown_one_is_refused() {
     assert!(
         parent_saw,
         "the parent must see the unknown-agent refusal as the task observation"
+    );
+}
+
+#[tokio::test]
+async fn test_a_scratch_child_writes_its_own_directory_not_the_parents() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let write_call = ToolCall {
+        id: "w1".to_string(),
+        name: "write_file".to_string(),
+        args_json: serde_json::json!({"path": "scratch-note.txt", "content": "mine"}).to_string(),
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![task_call("t1", "child-scratch", Some("scratch"))]),
+        text_turn("parent done", usage(1, 1)),
+    ])
+    .routing(vec![(
+        "child-scratch".to_string(),
+        vec![
+            ScriptedTurn {
+                deltas: Vec::new(),
+                tool_calls: vec![write_call],
+                text: String::new(),
+                usage: usage(1, 1),
+            },
+            text_turn("child done", usage(1, 1)),
+        ],
+    )]);
+    let observer = model.clone();
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        },
+    )
+    .expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), request("parent-scratch", 2))
+        .join()
+        .await
+        .expect("parent run");
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert!(
+        !dir.path().join("scratch-note.txt").exists(),
+        "a scratch child must not write into the parent's workspace"
+    );
+    let parent_saw = observer.requests().iter().any(|r| {
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("wrote") && m.content.contains("scratch-note.txt"))
+    });
+    assert!(
+        parent_saw,
+        "the scratch child's write must succeed inside its own directory"
     );
 }

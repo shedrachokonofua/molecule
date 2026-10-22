@@ -275,4 +275,31 @@ mod tests {
             .expect("a subpath inside the workspace is allowed");
         assert!(child.root().starts_with(parent.root()));
     }
+
+    #[test]
+    fn test_workspace_mode_and_scratch_are_distinct_from_the_parent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = parent_in(dir.path());
+
+        let (shared, none) = child_workspace(&parent, WitWorkspaceMode::Shared, None).unwrap();
+        assert!(none.is_none());
+        assert_eq!(shared.mode(), WorkspaceMode::ReadWrite);
+        assert_eq!(shared.root(), parent.root());
+
+        let (readonly, _) = child_workspace(&parent, WitWorkspaceMode::ReadOnly, None).unwrap();
+        assert_eq!(readonly.mode(), WorkspaceMode::ReadOnly);
+        assert_eq!(readonly.root(), parent.root());
+
+        let (scratch, held) = child_workspace(&parent, WitWorkspaceMode::Scratch, None).unwrap();
+        let held = held.expect("scratch keeps its temp dir alive");
+        assert_eq!(scratch.mode(), WorkspaceMode::ReadWrite);
+        assert_ne!(scratch.root(), parent.root());
+        assert!(scratch.root().starts_with(held.path()));
+
+        let (narrowed, _) =
+            child_workspace(&parent, WitWorkspaceMode::ReadOnly, Some("nested")).unwrap();
+        assert_eq!(narrowed.mode(), WorkspaceMode::ReadOnly);
+        assert!(narrowed.root().starts_with(parent.root()));
+        assert_ne!(narrowed.root(), parent.root());
+    }
 }
