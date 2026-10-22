@@ -23,7 +23,8 @@ name = "molecule-review"
 model = "moira/strong"
 
 # Long builds run through ci_exec, whose declared timeout counts as busy, so
-# silence means a stuck writer; component builds still make progress slow.
+# silence means a stuck writer. A writer pushes (WIP with ci.skip) at least
+# hourly; an hour with no push and no note is a stall.
 [liveness]
 stall_silence = "20m"
-stall_progress = "3h"
+stall_progress = "1h"
