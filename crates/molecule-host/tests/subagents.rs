@@ -260,6 +260,54 @@ async fn test_concurrency_limit_of_one_still_completes_every_queued_child() {
 }
 
 #[tokio::test]
+async fn test_a_child_spawns_a_child_under_a_concurrency_limit_of_one() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![task_call("t1", "mid-nested", None)]),
+        text_turn("root done", usage(10, 2)),
+    ])
+    .routing(vec![
+        (
+            "mid-nested".to_string(),
+            vec![
+                task_turn(vec![task_call("t2", "leaf-nested", None)]),
+                text_turn("mid done", usage(4, 1)),
+            ],
+        ),
+        (
+            "leaf-nested".to_string(),
+            vec![text_turn("leaf answer", usage(2, 1))],
+        ),
+    ]);
+    let observer = model.clone();
+    let host = host_with(model, SpawnPolicy { max_depth: 3, max_concurrency: 1 }).expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(120),
+        host.run_agent(&bytes, workspace_in(dir.path()), request("nested", 3))
+            .join(),
+    )
+    .await
+    .expect("nested spawns must not deadlock while a parent waits on its child")
+    .expect("root run");
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(outcome.usage.input_tokens, 16, "root 10 + mid 4 + leaf 2");
+    assert_eq!(outcome.usage.output_tokens, 4, "root 2 + mid 1 + leaf 1");
+    let sent = observer.requests();
+    assert!(
+        sent.iter().any(|r| r
+            .messages
+            .iter()
+            .any(|m| m.content.contains("leaf answer"))),
+        "the grandchild's answer must reach its parent's transcript"
+    );
+}
+
+#[tokio::test]
 async fn test_deepest_child_does_not_see_the_task_tool() {
     let Some(bytes) = agent_bytes() else {
         eprintln!("skipping: molecule-agent component not built");

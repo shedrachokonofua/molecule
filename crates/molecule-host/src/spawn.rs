@@ -135,6 +135,15 @@ pub async fn spawn_child(
         None => Component::from_binary(&parent.registry.engine().clone(), &parent.agent_bytes)?,
     };
 
+    let permit = tokio::select! {
+        biased;
+        _ = parent.run_cancel.notified() => {
+            return Err(anyhow::anyhow!("parent run canceled"));
+        }
+        permit = parent.concurrency.clone().acquire_owned() => permit?,
+    };
+    // Measure from the moment the child may actually run: a queued spawn must
+    // not receive budget its parent no longer has.
     let depth_remaining = parent.depth_remaining.saturating_sub(1);
     let deadline_ms = parent_deadline
         .saturating_duration_since(std::time::Instant::now())
@@ -156,7 +165,6 @@ pub async fn spawn_child(
     let skills_dir: Option<PathBuf> = workspace.skills_dir().map(std::path::Path::to_path_buf);
     let limits = parent.limits;
     let engine = parent.registry.engine().clone();
-    let permit = parent.concurrency.clone().acquire_owned().await?;
 
     let join = tokio::spawn(async move {
         let _permit = permit;

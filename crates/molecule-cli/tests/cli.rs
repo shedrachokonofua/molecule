@@ -514,7 +514,11 @@ async fn subagent_policy_from_config_reaches_the_model_tool_list() {
     let ws = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
     let config = home.path().join("config.toml");
-    std::fs::write(&config, "[subagents]\nmax_depth = 0\nmax_concurrency = 1\n").unwrap();
+    std::fs::write(
+        &config,
+        "[model]\n[subagents]\nmax_depth = 0\nmax_concurrency = 1\n",
+    )
+    .unwrap();
     let out = tokio::task::spawn_blocking({
         let home = home.path().to_path_buf();
         let ws = ws.path().to_path_buf();

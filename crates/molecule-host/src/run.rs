@@ -430,6 +430,7 @@ impl Host {
         run_state.control_source = combined_control;
         run_state.event_sink = event_sink;
         let run_state_child_deadlines = run_state.child_deadlines.clone();
+        let run_state = Arc::new(run_state);
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
@@ -447,17 +448,17 @@ impl Host {
             let execution = async {
                 let component = Component::from_binary(&engine_for_task, &component_bytes)?;
                 execute_agent(
-                &engine_for_task,
-                &component,
-                AgentExecution {
-                    workspace,
-                    skills_dir,
-                    run_state,
-                    limits,
-                    request,
-                    deadline_at,
-                    cancel_flag: cancel_flag_store,
-                },
+                    &engine_for_task,
+                    &component,
+                    AgentExecution {
+                        workspace,
+                        skills_dir,
+                        run_state,
+                        limits,
+                        request,
+                        deadline_at,
+                        cancel_flag: cancel_flag_store,
+                    },
                 )
                 .await
             };

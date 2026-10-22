@@ -271,6 +271,16 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_carries_the_optional_subpath() {
+        let request = parse_task_args(r#"{"description":"d","prompt":"p"}"#).unwrap();
+        assert_eq!(request.subpath, None);
+        let request =
+            parse_task_args(r#"{"description":"d","prompt":"p","subpath":"crates/molecule"}"#)
+                .unwrap();
+        assert_eq!(request.subpath.as_deref(), Some("crates/molecule"));
+    }
+
+    #[test]
     fn test_observation_reports_answer_usage_and_error_status() {
         let (text, is_error) = observation(&SubagentOutcome {
             answer: "42".to_string(),

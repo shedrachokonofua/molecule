@@ -23,6 +23,7 @@ pub const DEFAULT_MAX_CHILDREN: usize = 16;
 pub const DEFAULT_MAX_STREAMS: usize = 16;
 
 /// Internal storage for host-managed resources in a run.
+#[derive(Default)]
 struct RunResources {
     next_id: u32,
     /// Next `child-N` index. Counts every spawn this run accepts, so a dropped
@@ -195,7 +196,10 @@ impl RunState {
         child.depth_remaining = depth_remaining;
         child.deadline_at = self.deadline_at;
         child.agent_bytes = self.agent_bytes.clone();
-        child.concurrency = self.concurrency.clone();
+        // Each run gates its own children. Sharing one gate across the tree
+        // deadlocks as soon as a child waits on a child of its own while
+        // holding a slot its descendant needs.
+        child.concurrency = Arc::new(tokio::sync::Semaphore::new(child.max_children));
         child.usage = self.usage.clone();
         child.run_cancel = self.run_cancel.clone();
         child.cancel_called = self.cancel_called.clone();
