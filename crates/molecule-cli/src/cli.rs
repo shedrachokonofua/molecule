@@ -13,14 +13,14 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use clap::Parser;
 use molecule_host::hooks::{
     ActionSpace, AgentConfig, AgentLimits, Control, ControlSource, Event, HostConfig, PolicyHook,
-    PolicyVerdict, RunRequest, SessionStore, Status, ToolCall,
+    PolicyVerdict, RunRequest, SessionStore, SpawnPolicy, Status, ToolCall,
 };
 use molecule_host::limits::Limits;
 use molecule_host::registry::Registry;
 use molecule_host::run::Host;
 use molecule_host::workspace::{Workspace, WorkspaceMode};
 
-use crate::config::ModelConfig;
+use crate::config::{ModelConfig, Subagents};
 
 /// Components directory used when `--components` is not given, relative to the
 /// process's working directory: the checkout's build output. It is never read
@@ -146,6 +146,7 @@ pub fn run() -> anyhow::Result<()> {
 /// failed before the agent started; `Some` is how the agent's run ended.
 async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
     let mut model = ModelConfig::load(args.config.as_deref())?;
+    let subagents = Subagents::load(args.config.as_deref())?;
     model.override_with(
         args.model.clone(),
         args.model_name.clone(),
@@ -197,8 +198,11 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
         .model_provider(provider)
         .event_sink(Arc::new(StderrSink::default()))
         .control_source(control)
-        .policy_hook(Arc::new(Allow));
-    let host = Host::new(config);
+        .policy_hook(Arc::new(Allow))
+        .spawn_policy(SpawnPolicy {
+            max_depth: subagents.max_depth,
+            max_concurrency: subagents.max_concurrency,
+        });
 
     let workspace = match &args.skills {
         Some(dir) => Workspace::new(args.workspace.clone(), WorkspaceMode::ReadWrite)
@@ -218,8 +222,8 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
                 max_turns: 40,
                 deadline_ms: 900_000,
                 context_window: 200_000,
-                spawn_depth_remaining: 0,
-                spawn_max_concurrency: 0,
+                spawn_depth_remaining: subagents.max_depth,
+                spawn_max_concurrency: subagents.max_concurrency,
             },
             answer_schema: None,
             plan: false,

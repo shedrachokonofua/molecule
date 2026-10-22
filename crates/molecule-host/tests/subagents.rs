@@ -440,3 +440,165 @@ async fn test_cancelling_the_parent_stops_a_child_in_flight() {
     );
 }
 
+#[tokio::test]
+async fn test_child_events_are_tagged_with_their_path() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![
+            task_call("t1", "child-a", None),
+            task_call("t2", "child-b", None),
+        ]),
+        text_turn("parent done", usage(1, 1)),
+    ])
+    .routing(vec![
+        ("child-a".to_string(), vec![text_turn("answer a", usage(1, 1))]),
+        ("child-b".to_string(), vec![text_turn("answer b", usage(1, 1))]),
+    ]);
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        },
+    )
+    .expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handle = host.run_agent(&bytes, workspace_in(dir.path()), request("parent-events", 2));
+    let mut events = handle.events();
+    let mut child_paths = Vec::new();
+    while let Some(tagged) = events.next().await {
+        if tagged.path != "root" {
+            child_paths.push(tagged.path);
+        }
+    }
+    handle.join().await.expect("parent run");
+
+    assert!(
+        child_paths.iter().any(|p| p == "root/child-0"),
+        "the first child must emit under root/child-0: {child_paths:?}"
+    );
+    assert!(
+        child_paths.iter().any(|p| p == "root/child-1"),
+        "the second child must emit under root/child-1: {child_paths:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_a_subpath_outside_the_parent_workspace_is_rejected() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let widening = ToolCall {
+        id: "t1".to_string(),
+        name: "task".to_string(),
+        args_json: serde_json::json!({
+            "description": "escape",
+            "prompt": "child-wide",
+            "subpath": "../escape",
+        })
+        .to_string(),
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![widening]),
+        text_turn("parent done", usage(1, 1)),
+    ])
+    .routing(vec![(
+        "child-wide".to_string(),
+        vec![text_turn("should not run", usage(9, 9))],
+    )]);
+    let observer = model.clone();
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        },
+    )
+    .expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), request("parent-wide", 2))
+        .join()
+        .await
+        .expect("parent run");
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(
+        outcome.usage, usage(1, 1),
+        "a refused spawn must not charge a child that never started"
+    );
+    assert!(
+        observer.requests().iter().all(|r| {
+            r.messages
+                .iter()
+                .find(|m| m.role == molecule_host::hooks::Role::User)
+                .is_none_or(|m| m.content != "child-wide")
+        }),
+        "a child whose subpath escapes the workspace must never start"
+    );
+    let parent_saw = observer
+        .requests()
+        .iter()
+        .flat_map(|r| r.messages.iter())
+        .any(|m| m.content.contains("subpath") || m.content.contains("escape"));
+    assert!(
+        parent_saw,
+        "the parent must see the widening refusal as the task observation"
+    );
+}
+
+#[tokio::test]
+async fn test_child_deadline_is_capped_at_the_parent_remaining() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![task_call("t1", "child-deadline", None)]),
+        text_turn("parent done", usage(1, 1)),
+    ])
+    .routing(vec![(
+        "child-deadline".to_string(),
+        vec![text_turn("child done", usage(1, 1))],
+    )]);
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        },
+    )
+    .expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut req = request("parent-deadline", 2);
+    req.config.limits.deadline_ms = 5_000;
+    let handle = host.run_agent(&bytes, workspace_in(dir.path()), req);
+    // The parent pushes the child's deadline when it spawns, before the child
+    // task starts; wait for that spawn rather than racing the join.
+    let deadlines = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let deadlines = handle.child_deadlines();
+            if !deadlines.is_empty() {
+                break deadlines;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the parent must spawn a child");
+    handle.join().await.expect("parent run");
+
+    // The host epoch is 600s; the parent's own budget is 5s. The child inherits
+    // the parent's remaining budget, never the host epoch.
+    assert_eq!(deadlines.len(), 1, "the parent spawned exactly one child");
+    assert!(
+        deadlines[0] <= 5_000,
+        "child deadline {}ms must not exceed the parent's 5000ms",
+        deadlines[0]
+    );
+}
+

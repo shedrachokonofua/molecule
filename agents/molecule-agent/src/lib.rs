@@ -509,7 +509,7 @@ mod component {
                     ::molecule::task::WorkspaceKind::ReadOnly => WitWorkspaceMode::ReadOnly,
                     ::molecule::task::WorkspaceKind::Scratch => WitWorkspaceMode::Scratch,
                 }),
-                subpath: None,
+                subpath: request.subpath.clone(),
             })?;
             Ok(Box::new(WitChild(child)))
         }

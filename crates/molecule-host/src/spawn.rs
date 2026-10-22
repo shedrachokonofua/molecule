@@ -80,8 +80,15 @@ pub fn child_workspace(
 }
 
 /// The request a child starts with: the spawn's prompt, one level less depth,
-/// and the policy's concurrency for its own children.
-fn child_request(req: &SpawnRequest, depth_remaining: u32, max_concurrency: u32) -> Request {
+/// and the policy's concurrency for its own children. `deadline_ms` is the
+/// parent's remaining deadline, so the child's own loop stops no later than the
+/// parent does.
+fn child_request(
+    req: &SpawnRequest,
+    depth_remaining: u32,
+    max_concurrency: u32,
+    deadline_ms: u64,
+) -> Request {
     Request {
         input: req.prompt.clone(),
         config: Config {
@@ -89,7 +96,7 @@ fn child_request(req: &SpawnRequest, depth_remaining: u32, max_concurrency: u32)
             action_space: ActionSpace::Tools,
             limits: AgentLimits {
                 max_turns: 40,
-                deadline_ms: 900_000,
+                deadline_ms,
                 context_window: 200_000,
                 spawn_depth_remaining: depth_remaining,
                 spawn_max_concurrency: max_concurrency,
@@ -103,14 +110,21 @@ fn child_request(req: &SpawnRequest, depth_remaining: u32, max_concurrency: u32)
 
 /// Start a child run for `req` under `parent`. Depth is checked by the caller;
 /// this queues on the parent's concurrency gate, then runs the child on its own
-/// task. The child's deadline is the parent's remaining deadline, so a child can
-/// never outlive the run that started it.
+/// task. `parent_deadline` is the parent's absolute deadline: the child is
+/// capped at whatever of it remains, so a child can never outlive the run that
+/// started it. `child_index` is this child's place among its siblings and tags
+/// its events `parent/child-N`.
 pub async fn spawn_child(
     parent: &Arc<RunState>,
     req: SpawnRequest,
     parent_deadline: std::time::Instant,
+    child_index: u32,
 ) -> anyhow::Result<ChildHandle> {
-    let (workspace, scratch) = child_workspace(&parent.workspace, req.workspace.unwrap_or(WitWorkspaceMode::Shared), req.subpath.as_deref())?;
+    let (workspace, scratch) = child_workspace(
+        &parent.workspace,
+        req.workspace.unwrap_or(WitWorkspaceMode::Shared),
+        req.subpath.as_deref(),
+    )?;
 
     let component = match &req.agent {
         Some(name) => parent
@@ -122,8 +136,23 @@ pub async fn spawn_child(
     };
 
     let depth_remaining = parent.depth_remaining.saturating_sub(1);
-    let request = child_request(&req, depth_remaining, parent.spawn_policy.max_concurrency);
-    let child_state = Arc::new(parent.child_state(workspace.clone(), depth_remaining));
+    let deadline_ms = parent_deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    parent
+        .child_deadlines
+        .lock()
+        .expect("child deadlines")
+        .push(deadline_ms);
+    let request = child_request(
+        &req,
+        depth_remaining,
+        parent.spawn_policy.max_concurrency,
+        deadline_ms,
+    );
+    let child_path = format!("{}/child-{child_index}", parent.event_path);
+    let child_state = Arc::new(parent.child_state(workspace.clone(), depth_remaining, child_path));
     let skills_dir: Option<PathBuf> = workspace.skills_dir().map(std::path::Path::to_path_buf);
     let limits = parent.limits;
     let engine = parent.registry.engine().clone();

@@ -23,9 +23,11 @@ pub const DEFAULT_MAX_CHILDREN: usize = 16;
 pub const DEFAULT_MAX_STREAMS: usize = 16;
 
 /// Internal storage for host-managed resources in a run.
-#[derive(Default)]
 struct RunResources {
     next_id: u32,
+    /// Next `child-N` index. Counts every spawn this run accepts, so a dropped
+    /// child does not reuse a sibling's path.
+    next_child: u32,
     children: HashMap<u32, Arc<tokio::sync::Mutex<ChildProcess>>>,
     streams: HashMap<u32, Arc<tokio::sync::Mutex<Box<dyn ModelCompletionStream>>>>,
     subagents: HashMap<u32, crate::spawn::ChildHandle>,
@@ -59,6 +61,8 @@ pub struct RunState {
     pub max_streams: usize,
     /// Subagent levels this run may still start; a child of this run gets one less.
     pub depth_remaining: u32,
+    /// Absolute deadline shared with the parent: a child never runs past it.
+    pub deadline_at: std::time::Instant,
     /// The agent component bytes a child runs when it names no other agent.
     pub agent_bytes: Arc<Vec<u8>>,
     /// Bounds how many children of this run execute at once.
@@ -69,6 +73,8 @@ pub struct RunState {
     pub run_cancel: Arc<tokio::sync::Notify>,
     /// Set once the run has been canceled; a wait that starts later still sees it.
     pub cancel_called: Arc<std::sync::atomic::AtomicBool>,
+    /// `deadline_ms` given to each child this run spawned, in spawn order.
+    pub child_deadlines: Arc<std::sync::Mutex<Vec<u64>>>,
     resources: tokio::sync::Mutex<RunResources>,
 }
 
@@ -95,6 +101,7 @@ impl RunState {
             max_children: DEFAULT_MAX_CHILDREN,
             max_streams: DEFAULT_MAX_STREAMS,
             depth_remaining: 0,
+            deadline_at: std::time::Instant::now() + limits.epoch_deadline,
             agent_bytes: Arc::new(Vec::new()),
             concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
             usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
@@ -103,6 +110,7 @@ impl RunState {
             })),
             run_cancel: Arc::new(tokio::sync::Notify::new()),
             cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            child_deadlines: Arc::new(std::sync::Mutex::new(Vec::new())),
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
@@ -138,6 +146,7 @@ impl RunState {
             session_store: config.session_store.clone(),
             spawn_policy: config.spawn_policy,
             depth_remaining: config.spawn_policy.max_depth,
+            deadline_at: std::time::Instant::now() + config.limits.epoch_deadline,
             agent_bytes: Arc::new(Vec::new()),
             concurrency: Arc::new(tokio::sync::Semaphore::new(max_children)),
             usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
@@ -146,6 +155,7 @@ impl RunState {
             })),
             run_cancel: Arc::new(tokio::sync::Notify::new()),
             cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            child_deadlines: Arc::new(std::sync::Mutex::new(Vec::new())),
             max_children,
             max_streams: DEFAULT_MAX_STREAMS,
             resources: tokio::sync::Mutex::new(RunResources::default()),
@@ -157,14 +167,20 @@ impl RunState {
         self.usage.lock().expect("usage lock").clone()
     }
 
-    /// State for a child run: its own workspace and depth, sharing the parent's
-    /// usage total and concurrency gate so every descendant is charged to the root.
-    pub fn child_state(&self, workspace: Workspace, depth_remaining: u32) -> Self {
+    /// State for a child run: its own workspace, depth and event path, sharing
+    /// the parent's usage total and concurrency gate so every descendant is
+    /// charged to the root.
+    pub fn child_state(
+        &self,
+        workspace: Workspace,
+        depth_remaining: u32,
+        event_path: impl Into<String>,
+    ) -> Self {
         let mut child = Self::new(
             workspace,
             self.registry.clone(),
             self.limits,
-            self.event_path.clone(),
+            event_path,
         );
         child.model_provider = self.model_provider.clone();
         child.tool_provider = self.tool_provider.clone();
@@ -177,11 +193,13 @@ impl RunState {
         child.max_children = self.max_children;
         child.max_streams = self.max_streams;
         child.depth_remaining = depth_remaining;
+        child.deadline_at = self.deadline_at;
         child.agent_bytes = self.agent_bytes.clone();
         child.concurrency = self.concurrency.clone();
         child.usage = self.usage.clone();
         child.run_cancel = self.run_cancel.clone();
         child.cancel_called = self.cancel_called.clone();
+        child.child_deadlines = self.child_deadlines.clone();
         child
     }
 
@@ -276,8 +294,14 @@ impl bindings::molecule::agent::spawn::Host for Arc<RunState> {
         if self.depth_remaining == 0 {
             return Err("spawn depth exhausted: this run may not start subagents".to_string());
         }
-        let deadline = std::time::Instant::now() + self.limits.epoch_deadline;
-        let handle = crate::spawn::spawn_child(self, req, deadline)
+        let deadline = self.deadline_at;
+        let child_index = {
+            let mut guard = self.resources.lock().await;
+            let index = guard.next_child;
+            guard.next_child = guard.next_child.saturating_add(1);
+            index
+        };
+        let handle = crate::spawn::spawn_child(self, req, deadline, child_index)
             .await
             .map_err(|e| e.to_string())?;
         let mut guard = self.resources.lock().await;

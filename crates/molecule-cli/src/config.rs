@@ -93,23 +93,15 @@ impl ModelConfig {
     /// `None` and that file exists. A missing default file is an empty config;
     /// a missing explicit `--config` file is an error.
     pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
-        let path = match path {
-            Some(p) => p.to_path_buf(),
-            None => match default_path() {
-                Some(p) if p.exists() => p,
-                _ => return Ok(Self::default()),
-            },
-        };
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| anyhow::anyhow!("cannot read config file {}: {e}", path.display()))?;
-        let file: ConfigFile = toml::from_str(&text)
-            .map_err(|e| anyhow::anyhow!("cannot parse config file {}: {e}", path.display()))?;
-        Ok(Self {
-            url: file.model.url,
-            name: file.model.name,
-            api: file.model.api,
-            api_key_env: file.model.api_key_env,
-        })
+        let file = read_file(path)?;
+        Ok(file
+            .map(|file| Self {
+                url: file.model.url,
+                name: file.model.name,
+                api: file.model.api,
+                api_key_env: file.model.api_key_env,
+            })
+            .unwrap_or_default())
     }
 
     /// Applies the flag values over the file values: a flag that is present
@@ -143,11 +135,40 @@ impl ModelConfig {
     }
 }
 
-/// `~/.config/molecule/config.toml` under the user's home directory.
-fn default_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".config/molecule/config.toml"))
+impl Subagents {
+    /// A missing default file or a table without those keys yields the
+    /// defaults: two levels, four concurrent children.
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        let file = read_file(path)?;
+        let mut subagents = Self::default();
+        if let Some(file) = file {
+            if let Some(depth) = file.subagents.max_depth {
+                subagents.max_depth = depth;
+            }
+            if let Some(concurrency) = file.subagents.max_concurrency {
+                subagents.max_concurrency = concurrency;
+            }
+        }
+        Ok(subagents)
+    }
 }
 
+/// Parses the config file at `path`, or the user default when `path` is
+/// `None` and that file exists. `None` means there is no file to apply.
+fn read_file(path: Option<&Path>) -> anyhow::Result<Option<ConfigFile>> {
+    let path = match path {
+        Some(p) => p.to_path_buf(),
+        None => match default_path() {
+            Some(p) if p.exists() => p,
+            _ => return Ok(None),
+        },
+    };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| anyhow::anyhow!("cannot read config file {}: {e}", path.display()))?;
+    let file: ConfigFile = toml::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("cannot parse config file {}: {e}", path.display()))?;
+    Ok(Some(file))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +244,43 @@ mod tests {
         assert_eq!(
             "OpenAI".parse::<Api>().err().as_deref(),
             Some("unknown api `OpenAI` (expected `openai` or `anthropic`)")
+        );
+    }
+
+    #[test]
+    fn test_subagents_table_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(
+            dir.path(),
+            "[subagents]\nmax_depth = 3\nmax_concurrency = 1\n",
+        );
+        let subagents = Subagents::load(Some(&path)).expect("load subagents");
+        assert_eq!(subagents.max_depth, 3);
+        assert_eq!(subagents.max_concurrency, 1);
+    }
+
+    #[test]
+    fn test_subagents_default_to_two_levels_and_four_children() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(dir.path(), "[model]\nurl = \"http://localhost:1/v1\"\n");
+        assert_eq!(
+            Subagents::load(Some(&path)).expect("load subagents"),
+            Subagents::default()
+        );
+        assert_eq!(
+            Subagents::default(),
+            Subagents {
+                max_depth: 2,
+                max_concurrency: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn test_a_missing_subagents_file_is_the_default() {
+        assert_eq!(
+            Subagents::load(None).expect("default subagents"),
+            Subagents::default()
         );
     }
 }

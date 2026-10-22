@@ -22,10 +22,12 @@ pub const TASK_DESCRIPTION: &str = "Run a subagent with `prompt` and return only
 Use several `task` calls in one turn to run children in parallel. \
 `agent` (optional) names a registered agent to run; it defaults to this agent. \
 `workspace` (optional) is `shared`, `read-only`, or `scratch`; it defaults to \
-`read-only` when several tasks run in one turn and `shared` otherwise.";
+`read-only` when several tasks run in one turn and `shared` otherwise. \
+`subpath` (optional) narrows the child's workspace to a directory inside it; \
+a path that escapes the workspace is refused.";
 
 /// The `task` tool parameter schema.
-pub const TASK_PARAMETERS: &str = r#"{"type":"object","properties":{"description":{"type":"string"},"prompt":{"type":"string"},"agent":{"type":"string"},"workspace":{"type":"string"}},"required":["description","prompt"]}"#;
+pub const TASK_PARAMETERS: &str = r#"{"type":"object","properties":{"description":{"type":"string"},"prompt":{"type":"string"},"agent":{"type":"string"},"workspace":{"type":"string"},"subpath":{"type":"string"}},"required":["description","prompt"]}"#;
 
 /// The workspace a child gets. `Shared` is the single-task default and
 /// `ReadOnly` is the parallel default, chosen by `default_workspace`.
@@ -97,6 +99,8 @@ pub struct TaskRequest {
     pub agent: Option<String>,
     /// The workspace the child gets.
     pub workspace: WorkspaceKind,
+    /// A directory inside `workspace` the child is confined to, when set.
+    pub subpath: Option<String>,
 }
 
 /// Parse a `task` tool call's arguments.
@@ -119,11 +123,16 @@ pub fn parse_task_args(args_json: &str) -> Result<TaskRequest, String> {
         .and_then(|v| v.as_str())
         .map(String::from);
     let workspace = WorkspaceKind::parse(object.get("workspace").and_then(|v| v.as_str()))?;
+    let subpath = object
+        .get("subpath")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     Ok(TaskRequest {
         description: description.to_string(),
         prompt: prompt.to_string(),
         agent,
         workspace,
+        subpath,
     })
 }
 

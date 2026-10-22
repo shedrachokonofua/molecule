@@ -15,6 +15,14 @@ use crate::limits::{Limits, MemoryLimiter};
 use crate::linker::{RunState, add_to_linker, add_wasi_to_linker};
 use crate::workspace::Workspace;
 
+/// One event from a run, tagged with the path of the agent that emitted it
+/// (`root`, or `root/child-2` for a subagent).
+#[derive(Clone, Debug)]
+pub struct TaggedEvent {
+    pub path: String,
+    pub event: Event,
+}
+
 /// Asynchronous stream of agent events.
 #[derive(Clone)]
 pub struct EventStream {
@@ -22,11 +30,11 @@ pub struct EventStream {
 }
 
 impl EventStream {
-    pub async fn next(&mut self) -> Option<Event> {
+    pub async fn next(&mut self) -> Option<TaggedEvent> {
         self.receiver.lock().await.recv().await
     }
 
-    pub async fn recv(&mut self) -> Option<Event> {
+    pub async fn recv(&mut self) -> Option<TaggedEvent> {
         self.receiver.lock().await.recv().await
     }
 }
@@ -56,15 +64,15 @@ fn event_payload_bytes(event: &Event) -> usize {
 }
 
 struct EventReceiver {
-    rx: mpsc::Receiver<Event>,
+    rx: mpsc::Receiver<TaggedEvent>,
     bytes: Arc<Semaphore>,
 }
 
 impl EventReceiver {
-    async fn recv(&mut self) -> Option<Event> {
-        let event = self.rx.recv().await?;
-        self.release(&event);
-        Some(event)
+    async fn recv(&mut self) -> Option<TaggedEvent> {
+        let tagged = self.rx.recv().await?;
+        self.release(&tagged.event);
+        Some(tagged)
     }
 
     fn release(&self, event: &Event) {
@@ -73,7 +81,7 @@ impl EventReceiver {
 }
 
 struct ForwardingEventSink {
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::Sender<TaggedEvent>,
     bytes: Arc<Semaphore>,
     external: Arc<dyn EventSink>,
 }
@@ -82,9 +90,13 @@ struct ForwardingEventSink {
 impl EventSink for ForwardingEventSink {
     async fn emit(&self, path: &str, event: Event) {
         let size = event_payload_bytes(&event);
+        let tagged = TaggedEvent {
+            path: path.to_string(),
+            event: event.clone(),
+        };
         if let Ok(permits) = u32::try_from(size)
             && let Ok(permit) = self.bytes.clone().try_acquire_many_owned(permits)
-            && self.tx.try_send(event.clone()).is_ok()
+            && self.tx.try_send(tagged).is_ok()
         {
             permit.forget();
         }
@@ -153,9 +165,10 @@ pub struct RunHandle {
     event_rx: Arc<Mutex<EventReceiver>>,
     cancel_flag: Arc<AtomicBool>,
     cancel_called: Arc<AtomicBool>,
+    /// `deadline_ms` handed to each child this run spawned, in spawn order.
+    child_deadlines: Arc<std::sync::Mutex<Vec<u64>>>,
     finished: Arc<AtomicBool>,
     grace_period: Duration,
-    cancel_notify: Arc<Notify>,
     run_cancel: Arc<Notify>,
     kill_tx: watch::Sender<bool>,
     join_handle: Option<tokio::task::JoinHandle<anyhow::Result<Outcome>>>,
@@ -168,6 +181,14 @@ impl RunHandle {
         EventStream {
             receiver: self.event_rx.clone(),
         }
+    }
+
+    /// `deadline_ms` handed to each child this run spawned, in spawn order.
+    pub fn child_deadlines(&self) -> Vec<u64> {
+        self.child_deadlines
+            .lock()
+            .expect("child deadlines")
+            .clone()
     }
 
     /// Steer the agent with new instruction.
@@ -392,13 +413,23 @@ impl Host {
 
         let (event_sink, event_rx) = event_channel(self.config.event_sink.clone());
 
+        let deadline_at = std::time::Instant::now()
+            + limits
+                .epoch_deadline
+                .min(Duration::from_millis(request.config.limits.deadline_ms));
         let mut run_state = RunState::from_config(&self.config, workspace.clone(), "root");
         run_state.agent_bytes = Arc::new(component_bytes.clone());
+        run_state.deadline_at = deadline_at;
+        run_state.depth_remaining = self
+            .config
+            .spawn_policy
+            .max_depth
+            .min(request.config.limits.spawn_depth_remaining);
         run_state.run_cancel = run_cancel.clone();
         run_state.cancel_called = cancel_called.clone();
         run_state.control_source = combined_control;
         run_state.event_sink = event_sink;
-        let run_state = Arc::new(run_state);
+        let run_state_child_deadlines = run_state.child_deadlines.clone();
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
@@ -409,10 +440,8 @@ impl Host {
         let finished_inner = finished.clone();
         let cancel_notify_inner = cancel_notify.clone();
         let engine_for_task = engine.clone();
-        let deadline_at = std::time::Instant::now() + limits.epoch_deadline;
         let kill_deadline = tokio::time::Instant::from_std(deadline_at);
         let cleanup_state = run_state.clone();
-
         let join_handle = tokio::spawn(async move {
             let _kill_sender = kill_tx_for_task;
             let execution = async {
@@ -449,6 +478,7 @@ impl Host {
             event_rx: Arc::new(Mutex::new(event_rx)),
             cancel_flag,
             cancel_called,
+            child_deadlines: run_state_child_deadlines,
             finished,
             grace_period: Duration::from_secs(2),
             cancel_notify,
@@ -691,9 +721,10 @@ mod tests {
 
     async fn drain_queued(rx: &mut EventReceiver) -> Vec<Event> {
         let mut queued = Vec::new();
-        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(10), rx.recv()).await
+        while let Ok(Some(tagged)) =
+            tokio::time::timeout(Duration::from_millis(10), rx.recv()).await
         {
-            queued.push(event);
+            queued.push(tagged.event);
         }
         queued
     }

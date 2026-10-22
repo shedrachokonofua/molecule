@@ -311,7 +311,7 @@ async fn test_deltas_stream_and_are_delivered_before_the_run_finishes() -> anyho
     );
     let mut events = handle.events();
     let first_delta = loop {
-        match events.next().await {
+        match events.next().await.map(|tagged| tagged.event) {
             Some(Event::Delta(d)) => break d,
             Some(_) => continue,
             None => anyhow::bail!("the event stream ended before any delta arrived"),
@@ -457,7 +457,7 @@ async fn test_bash_space_with_plan_emits_plan_and_runs_shell() -> anyhow::Result
     let handle = host.run_agent(&bytes, workspace_in(dir.path()), req);
     let mut events = handle.events();
     let mut saw_plan = false;
-    while let Some(event) = events.next().await {
+    while let Some(event) = events.next().await.map(|tagged| tagged.event) {
         if matches!(&event, Event::Plan(p) if p == "1. list files") {
             saw_plan = true;
         }
