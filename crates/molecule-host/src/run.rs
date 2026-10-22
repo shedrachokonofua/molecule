@@ -441,6 +441,7 @@ impl Host {
         let engine_for_task = engine.clone();
         let kill_deadline = tokio::time::Instant::from_std(deadline_at);
         let cleanup_state = run_state.clone();
+        let cancel_flag_store = cancel_flag.clone();
         let join_handle = tokio::spawn(async move {
             let _kill_sender = kill_tx_for_task;
             let execution = async {

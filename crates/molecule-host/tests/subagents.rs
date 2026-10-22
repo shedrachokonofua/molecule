@@ -44,7 +44,10 @@ fn request(input: &str, spawn_depth_remaining: u32) -> RunRequest {
     }
 }
 
-fn host_with(model: ScriptedModel, policy: SpawnPolicy) -> anyhow::Result<Host> {
+fn host_with<M>(model: M, policy: SpawnPolicy) -> anyhow::Result<Host>
+where
+    M: molecule_host::hooks::ModelProvider + 'static,
+{
     let components = molecule_host::testing::components_dir()
         .ok_or_else(|| anyhow::anyhow!("components directory missing"))?;
     let registry = Registry::load(&components)?;
@@ -225,6 +228,38 @@ async fn test_fan_out_of_three_runs_every_child_and_sums_their_usage() {
     }
 }
 
+/// Holds the first child's model turn open and records whether a second child
+/// reaches the model. With a concurrency limit of one the second must stay
+/// queued until the first completes.
+struct GateFirstChild {
+    inner: ScriptedModel,
+    first_started: Arc<tokio::sync::Notify>,
+    second_started: Arc<tokio::sync::Notify>,
+    release_first: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl molecule_host::hooks::ModelProvider for GateFirstChild {
+    async fn complete(
+        &self,
+        request: molecule_host::hooks::ChatRequest,
+    ) -> anyhow::Result<Box<dyn molecule_host::hooks::ModelCompletionStream>> {
+        let prompt = request
+            .messages
+            .iter()
+            .find(|m| m.role == molecule_host::hooks::Role::User)
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        if prompt == "child-a" {
+            self.first_started.notify_one();
+            self.release_first.notified().await;
+        } else if prompt == "child-b" {
+            self.second_started.notify_one();
+        }
+        self.inner.complete(request).await
+    }
+}
+
 #[tokio::test]
 async fn test_concurrency_limit_of_one_still_completes_every_queued_child() {
     let Some(bytes) = agent_bytes() else {
@@ -244,12 +279,38 @@ async fn test_concurrency_limit_of_one_still_completes_every_queued_child() {
         ("child-b".to_string(), vec![text_turn("answer b", usage(1, 1))]),
         ("child-c".to_string(), vec![text_turn("answer c", usage(1, 1))]),
     ]);
-    let host = host_with(model, SpawnPolicy { max_depth: 2, max_concurrency: 1 }).expect("host");
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let second_started = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let model = GateFirstChild {
+        inner: model,
+        first_started: first_started.clone(),
+        second_started: second_started.clone(),
+        release_first: release_first.clone(),
+    };
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 1,
+        },
+    )
+    .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
-    let outcome = host
-        .run_agent(&bytes, workspace_in(dir.path()), request("queued", 2))
-        .join()
+    let handle = host.run_agent(&bytes, workspace_in(dir.path()), request("queued", 2));
+    tokio::time::timeout(Duration::from_secs(30), first_started.notified())
         .await
+        .expect("the admitted child must reach the model");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), second_started.notified())
+            .await
+            .is_err(),
+        "a second child must stay queued while the only permit is held"
+    );
+    release_first.notify_one();
+    let outcome = tokio::time::timeout(Duration::from_secs(30), handle.join())
+        .await
+        .expect("queued children must not deadlock")
         .expect("parent run");
 
     assert_eq!(outcome.status, Status::Completed);
@@ -407,6 +468,8 @@ struct HoldChildModel {
     child_key: String,
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    /// Fires only if the held child actually resumes after release.
+    resumed: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait::async_trait]
@@ -424,6 +487,7 @@ impl molecule_host::hooks::ModelProvider for HoldChildModel {
         if is_child {
             self.started.notify_one();
             self.release.notified().await;
+            self.resumed.notify_one();
         }
         Ok(stream)
     }
@@ -452,14 +516,15 @@ async fn test_cancelling_the_parent_stops_a_child_in_flight() {
             vec![text_turn("grandchild done", usage(1, 1))],
         ),
     ]);
-    let observer = model.clone();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let resumed = Arc::new(tokio::sync::Notify::new());
     let holding = HoldChildModel {
         inner: model,
         child_key: "child-slow".to_string(),
         started: started.clone(),
         release: release.clone(),
+        resumed: resumed.clone(),
     };
     let components = molecule_host::testing::components_dir().expect("components");
     let registry = molecule_host::registry::Registry::load(&components).expect("registry");
@@ -489,15 +554,11 @@ async fn test_cancelling_the_parent_stops_a_child_in_flight() {
         Status::Completed,
         "a parent canceled while a grandchild is in flight must not complete"
     );
-
-    let grandchild_finished = observer.requests().iter().any(|r| {
-        r.messages
-            .iter()
-            .any(|m| m.content.contains("grandchild done"))
-    });
     assert!(
-        !grandchild_finished,
-        "canceling the parent must stop the grandchild before it answers"
+        tokio::time::timeout(Duration::from_millis(500), resumed.notified())
+            .await
+            .is_err(),
+        "canceling the parent must abort the grandchild, not just its parent"
     );
 }
 

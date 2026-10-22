@@ -67,6 +67,12 @@ impl ChildHandle {
     }
 }
 
+impl Drop for ChildHandle {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 /// Map a WIT workspace request onto a child workspace. `Shared` reuses the
 /// parent's directory, `ReadOnly` is the parallel default, and `Scratch` is an
 /// empty temporary directory the caller keeps alive for the child's lifetime.
@@ -186,7 +192,14 @@ pub async fn spawn_child(
         deadline_ms,
     );
     let child_path = format!("{}/child-{child_index}", parent.event_path);
-    let child_state = Arc::new(parent.child_state(workspace.clone(), depth_remaining, child_path));
+    let child_deadline = std::time::Instant::now() + std::time::Duration::from_millis(deadline_ms);
+    let mut child_state = parent.child_state(workspace.clone(), depth_remaining, child_path);
+    child_state.deadline_at = child_deadline;
+    let child_state = Arc::new(child_state);
+    let child_cancel = child_state.run_cancel.clone();
+    let child_canceled = child_state.cancel_called.clone();
+    let child_flag = child_state.cancel_flag.clone();
+    let handle_flag = child_flag.clone();
     let skills_dir: Option<PathBuf> = workspace.skills_dir().map(std::path::Path::to_path_buf);
     let limits = parent.limits;
     let engine = parent.registry.engine().clone();
@@ -203,8 +216,8 @@ pub async fn spawn_child(
                 run_state: child_state,
                 limits,
                 request,
-                deadline_at: parent_deadline,
-                cancel_flag: child_state.cancel_flag.clone(),
+                deadline_at: child_deadline,
+                cancel_flag: child_flag,
             },
         )
         .await
@@ -213,9 +226,9 @@ pub async fn spawn_child(
         join,
         parent_cancel: parent.run_cancel.clone(),
         parent_canceled: parent.cancel_called.clone(),
-        child_cancel: child_state.run_cancel.clone(),
-        child_canceled: child_state.cancel_called.clone(),
-        child_flag: child_state.cancel_flag.clone(),
+        child_cancel,
+        child_canceled,
+        child_flag: handle_flag,
     })
 }
 
