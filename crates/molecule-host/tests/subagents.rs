@@ -395,10 +395,8 @@ async fn test_a_child_spawns_a_child_under_a_concurrency_limit_of_one() {
     assert_eq!(outcome.usage.output_tokens, 4, "root 2 + mid 1 + leaf 1");
     let sent = observer.requests();
     assert!(
-        sent.iter().any(|r| r
-            .messages
-            .iter()
-            .any(|m| m.content.contains("leaf answer"))),
+        sent.iter()
+            .any(|r| r.messages.iter().any(|m| m.content.contains("leaf answer"))),
         "the grandchild's answer must reach its parent's transcript"
     );
 }
@@ -418,7 +416,14 @@ async fn test_deepest_child_does_not_see_the_task_tool() {
         vec![text_turn("child done", usage(1, 1))],
     )]);
     let observer = model.clone();
-    let host = host_with(model, SpawnPolicy { max_depth: 1, max_concurrency: 4 }).expect("host");
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 1,
+            max_concurrency: 4,
+        },
+    )
+    .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
     host.run_agent(&bytes, workspace_in(dir.path()), request("depth-one", 1))
         .join()
@@ -469,21 +474,26 @@ async fn test_read_only_child_cannot_write_to_the_workspace() {
         task_turn(vec![task_call("t1", "child-writer", Some("read-only"))]),
         text_turn("parent done", usage(1, 1)),
     ])
-    .routing(vec![
-        (
-            "child-writer".to_string(),
-            vec![
-                ScriptedTurn {
-                    deltas: Vec::new(),
-                    tool_calls: vec![write_call],
-                    text: String::new(),
-                    usage: usage(1, 1),
-                },
-                text_turn("child done", usage(1, 1)),
-            ],
-        ),
-    ]);
-    let host = host_with(model, SpawnPolicy { max_depth: 2, max_concurrency: 4 }).expect("host");
+    .routing(vec![(
+        "child-writer".to_string(),
+        vec![
+            ScriptedTurn {
+                deltas: Vec::new(),
+                tool_calls: vec![write_call],
+                text: String::new(),
+                usage: usage(1, 1),
+            },
+            text_turn("child done", usage(1, 1)),
+        ],
+    )]);
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        },
+    )
+    .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
     host.run_agent(&bytes, workspace_in(dir.path()), request("parent-ro", 2))
         .join()
@@ -532,15 +542,28 @@ async fn test_an_explicit_shared_child_can_write_the_parent_workspace() {
             vec![text_turn("child read", usage(1, 1))],
         ),
     ]);
-    let host = host_with(model, SpawnPolicy { max_depth: 2, max_concurrency: 4 }).expect("host");
+    let host = host_with(
+        model,
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        },
+    )
+    .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
-    host.run_agent(&bytes, workspace_in(dir.path()), request("parent-shared", 2))
-        .join()
-        .await
-        .expect("parent run");
+    host.run_agent(
+        &bytes,
+        workspace_in(dir.path()),
+        request("parent-shared", 2),
+    )
+    .join()
+    .await
+    .expect("parent run");
 
     assert_eq!(
-        std::fs::read_to_string(dir.path().join("child-wrote.txt")).ok().as_deref(),
+        std::fs::read_to_string(dir.path().join("child-wrote.txt"))
+            .ok()
+            .as_deref(),
         Some("yes"),
         "an explicit shared workspace must not be rewritten to read-only"
     );
@@ -626,7 +649,11 @@ async fn test_cancelling_the_parent_stops_a_child_in_flight() {
     let host = Host::new(config);
     let dir = tempfile::tempdir().expect("tempdir");
 
-    let handle = host.run_agent(&bytes, workspace_in(dir.path()), request("parent-cancel", 3));
+    let handle = host.run_agent(
+        &bytes,
+        workspace_in(dir.path()),
+        request("parent-cancel", 3),
+    );
     started.notified().await;
     handle.cancel("stop now");
     release.notify_one();
@@ -661,8 +688,14 @@ async fn test_child_events_are_tagged_with_their_path() {
         text_turn("parent done", usage(1, 1)),
     ])
     .routing(vec![
-        ("child-a".to_string(), vec![text_turn("answer a", usage(1, 1))]),
-        ("child-b".to_string(), vec![text_turn("answer b", usage(1, 1))]),
+        (
+            "child-a".to_string(),
+            vec![text_turn("answer a", usage(1, 1))],
+        ),
+        (
+            "child-b".to_string(),
+            vec![text_turn("answer b", usage(1, 1))],
+        ),
     ]);
     let host = host_with(
         model,
@@ -673,7 +706,11 @@ async fn test_child_events_are_tagged_with_their_path() {
     )
     .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
-    let handle = host.run_agent(&bytes, workspace_in(dir.path()), request("parent-events", 2));
+    let handle = host.run_agent(
+        &bytes,
+        workspace_in(dir.path()),
+        request("parent-events", 2),
+    );
     let mut events = handle.events();
     let mut child_paths = Vec::new();
     while let Some(tagged) = events.next().await {
@@ -735,7 +772,8 @@ async fn test_a_subpath_outside_the_parent_workspace_is_rejected() {
 
     assert_eq!(outcome.status, Status::Completed);
     assert_eq!(
-        outcome.usage, usage(1, 1),
+        outcome.usage,
+        usage(1, 1),
         "a refused spawn must not charge a child that never started"
     );
     assert!(
@@ -838,11 +876,7 @@ async fn test_a_named_agent_runs_and_an_unknown_one_is_refused() {
     .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
     let outcome = host
-        .run_agent(
-            &bytes,
-            workspace_in(dir.path()),
-            request("parent-named", 2),
-        )
+        .run_agent(&bytes, workspace_in(dir.path()), request("parent-named", 2))
         .join()
         .await
         .expect("parent run");
@@ -854,17 +888,17 @@ async fn test_a_named_agent_runs_and_an_unknown_one_is_refused() {
         "the named child's usage is charged and the unknown agent never runs"
     );
     assert!(
-        observer.requests().iter().any(|r| r
-            .messages
+        observer
+            .requests()
             .iter()
-            .any(|m| m.content == "child-named")),
+            .any(|r| r.messages.iter().any(|m| m.content == "child-named")),
         "the registered agent must run"
     );
     assert!(
-        observer.requests().iter().all(|r| r
-            .messages
+        observer
+            .requests()
             .iter()
-            .all(|m| m.content != "child-missing")),
+            .all(|r| r.messages.iter().all(|m| m.content != "child-missing")),
         "an unknown agent must be refused before it starts"
     );
     let parent_saw = observer

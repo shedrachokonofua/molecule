@@ -4,13 +4,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use wasmtime::component::Component;
 
 use crate::bindings::molecule::agent::spawn::SpawnRequest;
 use crate::bindings::molecule::agent::types::{
-    ActionSpace, Config, Limits as AgentLimits, Outcome, Request, Usage, WorkspaceMode as WitWorkspaceMode,
+    ActionSpace, Config, Limits as AgentLimits, Outcome, Request, Usage,
+    WorkspaceMode as WitWorkspaceMode,
 };
 use crate::linker::RunState;
 use crate::run::{AgentExecution, execute_agent};

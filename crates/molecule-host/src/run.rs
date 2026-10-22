@@ -169,8 +169,11 @@ pub struct RunHandle {
     child_deadlines: Arc<std::sync::Mutex<Vec<u64>>>,
     finished: Arc<AtomicBool>,
     grace_period: Duration,
+    /// Wakes the grace timer once the run has finished, so a cancel that landed
+    /// in time does not kill the store afterwards.
+    cancel_notify: Arc<Notify>,
+    /// Wakes a blocked subagent wait when this run is canceled.
     run_cancel: Arc<Notify>,
-    kill_tx: watch::Sender<bool>,
     join_handle: Option<tokio::task::JoinHandle<anyhow::Result<Outcome>>>,
     runtime: tokio::runtime::Handle,
 }
