@@ -309,3 +309,45 @@ async fn test_deepest_child_does_not_see_the_task_tool() {
         "the parent at depth 1 must still be offered task"
     );
 }
+
+#[tokio::test]
+async fn test_read_only_child_cannot_write_to_the_workspace() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let write_call = ToolCall {
+        id: "w1".to_string(),
+        name: "write_file".to_string(),
+        args_json: serde_json::json!({"path": "child-wrote.txt", "content": "nope"}).to_string(),
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![task_call("t1", "child-writer", Some("read-only"))]),
+        text_turn("parent done", usage(1, 1)),
+    ])
+    .routing(vec![
+        (
+            "child-writer".to_string(),
+            vec![
+                ScriptedTurn {
+                    deltas: Vec::new(),
+                    tool_calls: vec![write_call],
+                    text: String::new(),
+                    usage: usage(1, 1),
+                },
+                text_turn("child done", usage(1, 1)),
+            ],
+        ),
+    ]);
+    let host = host_with(model, SpawnPolicy { max_depth: 2, max_concurrency: 4 }).expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    host.run_agent(&bytes, workspace_in(dir.path()), request("parent-ro", 2))
+        .join()
+        .await
+        .expect("parent run");
+
+    assert!(
+        !dir.path().join("child-wrote.txt").exists(),
+        "a read-only child must not create files in the parent's workspace"
+    );
+}
