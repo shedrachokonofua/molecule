@@ -463,7 +463,6 @@ async fn test_a_child_spawns_a_child_under_a_concurrency_limit_of_one() {
     );
 }
 
-
 #[tokio::test]
 async fn test_deepest_child_does_not_see_the_task_tool() {
     let Some(bytes) = agent_bytes() else {
@@ -891,11 +890,11 @@ async fn test_child_deadline_is_capped_at_the_parent_remaining() {
     .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
     let mut req = request("parent-deadline", 2);
-    req.config.limits.deadline_ms = 5_000;
+    req.config.limits.deadline_ms = 30_000;
     let handle = host.run_agent(&bytes, workspace_in(dir.path()), req);
     // The parent pushes the child's deadline when it spawns, before the child
     // task starts; wait for that spawn rather than racing the join.
-    let deadlines = tokio::time::timeout(Duration::from_secs(30), async {
+    let deadlines = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let deadlines = handle.child_deadlines();
             if !deadlines.is_empty() {
@@ -908,12 +907,12 @@ async fn test_child_deadline_is_capped_at_the_parent_remaining() {
     .expect("the parent must spawn a child");
     handle.join().await.expect("parent run");
 
-    // The host epoch is 600s; the parent's own budget is 5s. The child inherits
+    // The host epoch is 600s; the parent's own budget is 30s. The child inherits
     // the parent's remaining budget, never the host epoch.
     assert_eq!(deadlines.len(), 1, "the parent spawned exactly one child");
     assert!(
-        deadlines[0] <= 5_000,
-        "child deadline {}ms must not exceed the parent's 5000ms",
+        deadlines[0] <= 30_000,
+        "child deadline {}ms must not exceed the parent's 30000ms",
         deadlines[0]
     );
 }
@@ -1021,7 +1020,11 @@ async fn test_a_scratch_child_writes_its_own_directory_not_the_parents() {
     .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
     let outcome = host
-        .run_agent(&bytes, workspace_in(dir.path()), request("parent-scratch", 2))
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("parent-scratch", 2),
+        )
         .join()
         .await
         .expect("parent run");

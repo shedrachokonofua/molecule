@@ -675,8 +675,7 @@ fn plan_batches(calls: &[ToolCall], class_of: impl Fn(&str) -> BatchClass) -> Ve
             Some(batch)
                 if class != BatchClass::Serial
                     && open == Some(class)
-                    && (class == BatchClass::FanOut
-                        || batch.len() < MAX_PARALLEL_READ_ONLY) =>
+                    && (class == BatchClass::FanOut || batch.len() < MAX_PARALLEL_READ_ONLY) =>
             {
                 batch.push(idx);
             }
@@ -1102,9 +1101,7 @@ mod tests {
 
     #[test]
     fn test_fan_out_batch_is_not_capped_by_the_read_only_limit() {
-        let calls: Vec<ToolCall> = (0..12)
-            .map(|i| call("task", &format!("{i}")))
-            .collect();
+        let calls: Vec<ToolCall> = (0..12).map(|i| call("task", &format!("{i}"))).collect();
         let batches = plan_batches(&calls, |_| BatchClass::FanOut);
         assert_eq!(
             batches,
