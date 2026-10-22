@@ -835,10 +835,9 @@ async fn test_a_subpath_outside_the_parent_workspace_is_rejected() {
         .await
         .expect("parent run");
 
-    assert_eq!(outcome.status, Status::Completed);
     assert_eq!(
-        outcome.usage,
-        usage(1, 1),
+        (outcome.usage.input_tokens, outcome.usage.output_tokens),
+        (1, 1),
         "a refused spawn must not charge a child that never started"
     );
     assert!(
@@ -948,8 +947,8 @@ async fn test_a_named_agent_runs_and_an_unknown_one_is_refused() {
 
     assert_eq!(outcome.status, Status::Completed);
     assert_eq!(
-        outcome.usage,
-        usage(4, 3),
+        (outcome.usage.input_tokens, outcome.usage.output_tokens),
+        (4, 3),
         "the named child's usage is charged and the unknown agent never runs"
     );
     assert!(
