@@ -156,6 +156,7 @@ pub struct RunHandle {
     finished: Arc<AtomicBool>,
     grace_period: Duration,
     cancel_notify: Arc<Notify>,
+    run_cancel: Arc<Notify>,
     kill_tx: watch::Sender<bool>,
     join_handle: Option<tokio::task::JoinHandle<anyhow::Result<Outcome>>>,
     runtime: tokio::runtime::Handle,
@@ -195,6 +196,7 @@ impl RunHandle {
             return;
         }
         let _ = self.control_tx.send(Control::Cancel(reason.into()));
+        self.run_cancel.notify_waiters();
 
         let cancel_flag = self.cancel_flag.clone();
         let kill_tx = self.kill_tx.clone();
@@ -380,6 +382,8 @@ impl Host {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let control_rx = Arc::new(Mutex::new(control_rx));
         let cancel_notify = Arc::new(Notify::new());
+        let run_cancel = Arc::new(Notify::new());
+        let cancel_called = Arc::new(AtomicBool::new(false));
 
         let combined_control = Arc::new(CombinedControlSource {
             rx: control_rx.clone(),
@@ -390,12 +394,13 @@ impl Host {
 
         let mut run_state = RunState::from_config(&self.config, workspace.clone(), "root");
         run_state.agent_bytes = Arc::new(component_bytes.clone());
+        run_state.run_cancel = run_cancel.clone();
+        run_state.cancel_called = cancel_called.clone();
         run_state.control_source = combined_control;
         run_state.event_sink = event_sink;
         let run_state = Arc::new(run_state);
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_called = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let (kill_tx, kill_rx) = watch::channel(false);
         let kill_tx_for_task = kill_tx.clone();
@@ -447,6 +452,7 @@ impl Host {
             finished,
             grace_period: Duration::from_secs(2),
             cancel_notify,
+            run_cancel,
             kill_tx,
             join_handle: Some(join_handle),
             runtime: tokio::runtime::Handle::current(),

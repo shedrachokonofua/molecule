@@ -16,9 +16,12 @@ use crate::linker::RunState;
 use crate::run::{AgentExecution, execute_agent};
 use crate::workspace::{Workspace, WorkspaceMode};
 
-/// A started child. `wait` yields its outcome once the child has ended.
+/// A started child. `wait` yields its outcome once the child has ended, or aborts
+/// the child and reports the cancel when the parent is canceled first.
 pub struct ChildHandle {
     join: tokio::task::JoinHandle<anyhow::Result<Outcome>>,
+    parent_cancel: Arc<tokio::sync::Notify>,
+    parent_canceled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ChildHandle {
@@ -27,11 +30,22 @@ impl ChildHandle {
         self.join.abort();
     }
 
-    pub async fn wait(self) -> Result<Outcome, String> {
-        match self.join.await {
-            Ok(Ok(outcome)) => Ok(outcome),
-            Ok(Err(e)) => Err(e.to_string()),
-            Err(e) => Err(format!("subagent task failed: {e}")),
+    pub async fn wait(mut self) -> Result<Outcome, String> {
+        if self.parent_canceled.load(std::sync::atomic::Ordering::SeqCst) {
+            self.join.abort();
+            return Err("parent run canceled".to_string());
+        }
+        tokio::select! {
+            biased;
+            _ = self.parent_cancel.notified() => {
+                self.join.abort();
+                Err("parent run canceled".to_string())
+            }
+            result = &mut self.join => match result {
+                Ok(Ok(outcome)) => Ok(outcome),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(format!("subagent task failed: {e}")),
+            },
         }
     }
 }
@@ -133,7 +147,11 @@ pub async fn spawn_child(
         )
         .await
     });
-    Ok(ChildHandle { join })
+    Ok(ChildHandle {
+        join,
+        parent_cancel: parent.run_cancel.clone(),
+        parent_canceled: parent.cancel_called.clone(),
+    })
 }
 
 /// Add a child's usage into a parent's running total.

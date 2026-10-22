@@ -65,6 +65,10 @@ pub struct RunState {
     pub concurrency: Arc<tokio::sync::Semaphore>,
     /// Model usage from this run and every descendant, charged as completions finish.
     pub usage: Arc<std::sync::Mutex<crate::hooks::Usage>>,
+    /// Fires when this run is canceled, so a blocked subagent wait can wake at once.
+    pub run_cancel: Arc<tokio::sync::Notify>,
+    /// Set once the run has been canceled; a wait that starts later still sees it.
+    pub cancel_called: Arc<std::sync::atomic::AtomicBool>,
     resources: tokio::sync::Mutex<RunResources>,
 }
 
@@ -97,6 +101,8 @@ impl RunState {
                 input_tokens: 0,
                 output_tokens: 0,
             })),
+            run_cancel: Arc::new(tokio::sync::Notify::new()),
+            cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
@@ -138,6 +144,8 @@ impl RunState {
                 input_tokens: 0,
                 output_tokens: 0,
             })),
+            run_cancel: Arc::new(tokio::sync::Notify::new()),
+            cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             max_children,
             max_streams: DEFAULT_MAX_STREAMS,
             resources: tokio::sync::Mutex::new(RunResources::default()),
@@ -172,6 +180,8 @@ impl RunState {
         child.agent_bytes = self.agent_bytes.clone();
         child.concurrency = self.concurrency.clone();
         child.usage = self.usage.clone();
+        child.run_cancel = self.run_cancel.clone();
+        child.cancel_called = self.cancel_called.clone();
         child
     }
 

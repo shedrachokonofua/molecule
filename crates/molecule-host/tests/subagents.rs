@@ -351,3 +351,92 @@ async fn test_read_only_child_cannot_write_to_the_workspace() {
         "a read-only child must not create files in the parent's workspace"
     );
 }
+
+/// A model that holds a named child's turn open until released, so a test can
+/// cancel the parent while that child is provably in flight.
+struct HoldChildModel {
+    inner: ScriptedModel,
+    child_key: String,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl molecule_host::hooks::ModelProvider for HoldChildModel {
+    async fn complete(
+        &self,
+        request: molecule_host::hooks::ChatRequest,
+    ) -> anyhow::Result<Box<dyn molecule_host::hooks::ModelCompletionStream>> {
+        let is_child = request
+            .messages
+            .iter()
+            .find(|m| m.role == molecule_host::hooks::Role::User)
+            .is_some_and(|m| m.content == self.child_key);
+        let stream = self.inner.complete(request).await?;
+        if is_child {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+        Ok(stream)
+    }
+}
+
+#[tokio::test]
+async fn test_cancelling_the_parent_stops_a_child_in_flight() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let model = ScriptedModel::new(vec![task_turn(vec![task_call("t1", "child-slow", None)])])
+        .routing(vec![(
+            "child-slow".to_string(),
+            vec![text_turn("child done", usage(1, 1))],
+        )]);
+    let observer = model.clone();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let holding = HoldChildModel {
+        inner: model,
+        child_key: "child-slow".to_string(),
+        started: started.clone(),
+        release: release.clone(),
+    };
+    let components = molecule_host::testing::components_dir().expect("components");
+    let registry = molecule_host::registry::Registry::load(&components).expect("registry");
+    let config = molecule_host::hooks::HostConfig::new(registry)
+        .limits(Limits {
+            epoch_deadline: Duration::from_secs(600),
+            memory_bytes: 512 * 1024 * 1024,
+        })
+        .model_provider(Arc::new(holding))
+        .spawn_policy(SpawnPolicy { max_depth: 2, max_concurrency: 4 });
+    let host = Host::new(config);
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let handle = host.run_agent(&bytes, workspace_in(dir.path()), request("parent-cancel", 2));
+    started.notified().await;
+    handle.cancel("stop now");
+    release.notify_one();
+    let _ = handle.join().await;
+
+    let child_requests = observer
+        .requests()
+        .iter()
+        .filter(|r| {
+            r.messages
+                .iter()
+                .find(|m| m.role == molecule_host::hooks::Role::User)
+                .is_some_and(|m| m.content == "child-slow")
+        })
+        .count();
+    assert_eq!(
+        child_requests, 1,
+        "the child was in flight, so it had issued its one request before the cancel"
+    );
+    assert!(
+        observer.requests().len() <= 2,
+        "after cancel the child must not begin further model turns: {} requests",
+        observer.requests().len()
+    );
+}
+
