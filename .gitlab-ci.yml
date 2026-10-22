@@ -1,5 +1,13 @@
 image: rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6
 
+# Merge request pipelines (Cicada's lander starts one per reviewed head;
+# writers push with `-o ci.skip`), the default branch and tags.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
 fmt:
   script:
     - cargo fmt --all -- --check
