@@ -30,7 +30,7 @@ a path that escapes the workspace is refused.";
 pub const TASK_PARAMETERS: &str = r#"{"type":"object","properties":{"description":{"type":"string"},"prompt":{"type":"string"},"agent":{"type":"string"},"workspace":{"type":"string"},"subpath":{"type":"string"}},"required":["description","prompt"]}"#;
 
 /// The workspace a child gets. `Shared` is the single-task default and
-/// `ReadOnly` is the parallel default, chosen by `default_workspace`.
+/// `ReadOnly` is the parallel default, chosen by `fan_out`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceKind {
     Shared,
@@ -39,14 +39,14 @@ pub enum WorkspaceKind {
 }
 
 impl WorkspaceKind {
-    /// The workspace named by the model's `workspace` argument, `Shared` when absent.
-    pub fn parse(name: Option<&str>) -> Result<Self, String> {
+    /// The workspace named by the model's `workspace` argument, `None` when
+    /// absent so the caller can apply the single/parallel default.
+    pub fn parse(name: &str) -> Result<Self, String> {
         match name {
-            None => Ok(WorkspaceKind::Shared),
-            Some("shared") => Ok(WorkspaceKind::Shared),
-            Some("read-only") => Ok(WorkspaceKind::ReadOnly),
-            Some("scratch") => Ok(WorkspaceKind::Scratch),
-            Some(other) => Err(format!(
+            "shared" => Ok(WorkspaceKind::Shared),
+            "read-only" => Ok(WorkspaceKind::ReadOnly),
+            "scratch" => Ok(WorkspaceKind::Scratch),
+            other => Err(format!(
                 "unknown workspace `{other}`: expected shared, read-only, or scratch"
             )),
         }
@@ -97,8 +97,8 @@ pub struct TaskRequest {
     pub prompt: String,
     /// The registered agent to run, or `None` for the parent's own component.
     pub agent: Option<String>,
-    /// The workspace the child gets.
-    pub workspace: WorkspaceKind,
+    /// The workspace the child gets, or `None` when the model named none.
+    pub workspace: Option<WorkspaceKind>,
     /// A directory inside `workspace` the child is confined to, when set.
     pub subpath: Option<String>,
 }
@@ -122,7 +122,15 @@ pub fn parse_task_args(args_json: &str) -> Result<TaskRequest, String> {
         .get("agent")
         .and_then(|v| v.as_str())
         .map(String::from);
-    let workspace = WorkspaceKind::parse(object.get("workspace").and_then(|v| v.as_str()))?;
+    let workspace = match object.get("workspace") {
+        None => None,
+        Some(value) => {
+            let name = value
+                .as_str()
+                .ok_or_else(|| "task `workspace` must be a string".to_string())?;
+            Some(WorkspaceKind::parse(name)?)
+        }
+    };
     let subpath = object
         .get("subpath")
         .and_then(|v| v.as_str())
@@ -182,8 +190,8 @@ pub fn fan_out(seam: &mut dyn SubagentHost, calls: &[ToolCall]) -> Vec<(String, 
     for (index, call) in calls.iter().enumerate() {
         match parse_task_args(&call.args_json) {
             Ok(mut request) => {
-                if calls.len() > 1 && request.workspace == WorkspaceKind::Shared {
-                    request.workspace = WorkspaceKind::parallel_default();
+                if calls.len() > 1 && request.workspace.is_none() {
+                    request.workspace = Some(WorkspaceKind::parallel_default());
                 }
                 parsed.push((index, request));
             }
@@ -248,7 +256,7 @@ mod tests {
     fn test_parse_defaults_and_workspace_names() {
         let request = parse_task_args(r#"{"description":"d","prompt":"p"}"#).unwrap();
         assert_eq!(request.agent, None);
-        assert_eq!(request.workspace, WorkspaceKind::Shared);
+        assert_eq!(request.workspace, None);
         assert_eq!(request.description, "d");
 
         let request = parse_task_args(r#"{"description":"d","prompt":"p","agent":"researcher"}"#);
@@ -265,7 +273,7 @@ mod tests {
             let request = parse_task_args(&format!(
                 r#"{{"description":"d","prompt":"p","workspace":"{name}"}}"#
             ));
-            assert_eq!(request.unwrap().workspace, kind);
+            assert_eq!(request.unwrap().workspace, Some(kind));
         }
         assert!(parse_task_args(r#"{"description":"d","prompt":"p","workspace":"root"}"#).is_err());
     }
@@ -309,11 +317,24 @@ mod tests {
         fail_spawn: bool,
     }
 
+    fn workspace_label(workspace: Option<WorkspaceKind>) -> &'static str {
+        match workspace {
+            None => "default",
+            Some(WorkspaceKind::Shared) => "shared",
+            Some(WorkspaceKind::ReadOnly) => "read-only",
+            Some(WorkspaceKind::Scratch) => "scratch",
+        }
+    }
+
     impl SubagentHost for FakeSeam {
         fn spawn(&mut self, request: &TaskRequest) -> Result<Box<dyn ChildRun>, String> {
             self.events
                 .borrow_mut()
-                .push(format!("spawn {} {:?}", request.prompt, request.workspace));
+                .push(format!(
+                    "spawn {} {}",
+                    request.prompt,
+                    workspace_label(request.workspace)
+                ));
             if self.fail_spawn {
                 return Err("refused".to_string());
             }
@@ -358,8 +379,8 @@ mod tests {
 
         assert_eq!(
             events.borrow().clone(),
-            vec!["spawn a ReadOnly", "spawn b ReadOnly", "wait 1", "wait 2"],
-            "all spawns precede the waits; a fan-out defaults to read-only workspaces"
+            vec!["spawn a shared", "spawn b read-only", "wait 1", "wait 2"],
+            "all spawns precede the waits; an omitted workspace turns read-only in a fan-out"
         );
         assert!(results.iter().all(|(_, is_error)| !*is_error));
         assert!(results[0].0.contains("answer 1"));
@@ -387,10 +408,10 @@ mod tests {
 
         assert_eq!(
             events.borrow()[0],
-            "spawn a Scratch",
+            "spawn a scratch",
             "an explicit workspace argument is never overridden"
         );
-        assert_eq!(events.borrow()[1], "spawn b ReadOnly");
+        assert_eq!(events.borrow()[1], "spawn b read-only");
     }
 
     #[test]
@@ -433,8 +454,8 @@ mod tests {
 
         assert_eq!(
             events.borrow().clone(),
-            vec!["spawn a Shared", "wait 1"],
-            "a single child defaults to the shared workspace"
+            vec!["spawn a default", "wait 1"],
+            "a single child leaves the workspace to the host's shared default"
         );
         assert!(!results[0].1);
     }

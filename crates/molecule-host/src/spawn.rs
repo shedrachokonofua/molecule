@@ -22,23 +22,40 @@ pub struct ChildHandle {
     join: tokio::task::JoinHandle<anyhow::Result<Outcome>>,
     parent_cancel: Arc<tokio::sync::Notify>,
     parent_canceled: Arc<std::sync::atomic::AtomicBool>,
+    /// The child's own cancel signal, so a canceled parent stops the child's children too.
+    child_cancel: Arc<tokio::sync::Notify>,
+    child_canceled: Arc<std::sync::atomic::AtomicBool>,
+    /// The flag the child's store traps on, set before its task is dropped.
+    child_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ChildHandle {
-    /// Stop the child. Dropping its task drops the child's store with it.
+    /// Stop the child and the children it spawned. Dropping its task drops the
+    /// child's store with it.
     pub fn abort(&self) {
+        self.child_canceled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.child_cancel.notify_waiters();
+        self.child_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         self.join.abort();
     }
 
     pub async fn wait(mut self) -> Result<Outcome, String> {
-        if self.parent_canceled.load(std::sync::atomic::Ordering::SeqCst) {
-            self.join.abort();
+        // Subscribe before the flag check so a cancel that lands between the
+        // two cannot be missed: `notify_waiters` only wakes an existing wait.
+        let cancel = self.parent_cancel.notified();
+        tokio::pin!(cancel);
+        if self
+            .parent_canceled
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.abort();
             return Err("parent run canceled".to_string());
         }
         tokio::select! {
             biased;
-            _ = self.parent_cancel.notified() => {
-                self.join.abort();
+            _ = &mut cancel => {
+                self.abort();
                 Err("parent run canceled".to_string())
             }
             result = &mut self.join => match result {
@@ -135,9 +152,17 @@ pub async fn spawn_child(
         None => Component::from_binary(&parent.registry.engine().clone(), &parent.agent_bytes)?,
     };
 
+    let canceled = parent.run_cancel.notified();
+    tokio::pin!(canceled);
+    if parent
+        .cancel_called
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(anyhow::anyhow!("parent run canceled"));
+    }
     let permit = tokio::select! {
         biased;
-        _ = parent.run_cancel.notified() => {
+        _ = &mut canceled => {
             return Err(anyhow::anyhow!("parent run canceled"));
         }
         permit = parent.concurrency.clone().acquire_owned() => permit?,
@@ -179,7 +204,7 @@ pub async fn spawn_child(
                 limits,
                 request,
                 deadline_at: parent_deadline,
-                cancel_flag: Arc::new(AtomicBool::new(false)),
+                cancel_flag: child_state.cancel_flag.clone(),
             },
         )
         .await
@@ -188,6 +213,9 @@ pub async fn spawn_child(
         join,
         parent_cancel: parent.run_cancel.clone(),
         parent_canceled: parent.cancel_called.clone(),
+        child_cancel: child_state.run_cancel.clone(),
+        child_canceled: child_state.cancel_called.clone(),
+        child_flag: child_state.cancel_flag.clone(),
     })
 }
 

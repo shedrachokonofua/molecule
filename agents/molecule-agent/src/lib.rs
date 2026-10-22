@@ -308,27 +308,27 @@ mod component {
         spawn_depth_remaining: u32,
     ) -> Vec<model_types::ToolSpec> {
         let bash_only = matches!(action_space, ActionSpace::Bash);
-        let mut names: Vec<&str> = ::molecule::tools::builtin_names(bash_only).to_vec();
+        let mut names = ::molecule::tools::advertised_names(bash_only, spawn_depth_remaining);
         if plan_enabled {
             names.push(::molecule::tools::UPDATE_PLAN);
         }
+        let task = ::molecule::task::task_tool_spec(spawn_depth_remaining);
         let mut specs: Vec<model_types::ToolSpec> = names
             .into_iter()
-            .map(|name| model_types::ToolSpec {
-                name: name.to_string(),
-                description: builtin_description(name).to_string(),
-                parameters_json: builtin_parameters(name).to_string(),
+            .map(|name| {
+                let (description, parameters_json) = match task {
+                    Some((task_name, description, parameters)) if name == task_name => {
+                        (description, parameters)
+                    }
+                    _ => (builtin_description(name), builtin_parameters(name)),
+                };
+                model_types::ToolSpec {
+                    name: name.to_string(),
+                    description: description.to_string(),
+                    parameters_json: parameters_json.to_string(),
+                }
             })
             .collect();
-        if let Some((name, description, parameters)) =
-            ::molecule::task::task_tool_spec(spawn_depth_remaining)
-        {
-            specs.push(model_types::ToolSpec {
-                name: name.to_string(),
-                description: description.to_string(),
-                parameters_json: parameters.to_string(),
-            });
-        }
         specs.extend(tool_call::list());
         specs
     }
@@ -504,7 +504,7 @@ mod component {
                 description: request.description.clone(),
                 prompt: request.prompt.clone(),
                 agent: request.agent.clone(),
-                workspace: Some(match request.workspace {
+                workspace: request.workspace.map(|kind| match kind {
                     ::molecule::task::WorkspaceKind::Shared => WitWorkspaceMode::Shared,
                     ::molecule::task::WorkspaceKind::ReadOnly => WitWorkspaceMode::ReadOnly,
                     ::molecule::task::WorkspaceKind::Scratch => WitWorkspaceMode::Scratch,

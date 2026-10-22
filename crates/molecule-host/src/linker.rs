@@ -74,6 +74,8 @@ pub struct RunState {
     pub run_cancel: Arc<tokio::sync::Notify>,
     /// Set once the run has been canceled; a wait that starts later still sees it.
     pub cancel_called: Arc<std::sync::atomic::AtomicBool>,
+    /// The store's epoch callback reads this and traps the run once it is set.
+    pub cancel_flag: Arc<std::sync::atomic::AtomicBool>,
     /// `deadline_ms` given to each child this run spawned, in spawn order.
     pub child_deadlines: Arc<std::sync::Mutex<Vec<u64>>>,
     resources: tokio::sync::Mutex<RunResources>,
@@ -111,6 +113,7 @@ impl RunState {
             })),
             run_cancel: Arc::new(tokio::sync::Notify::new()),
             cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             child_deadlines: Arc::new(std::sync::Mutex::new(Vec::new())),
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
@@ -156,6 +159,7 @@ impl RunState {
             })),
             run_cancel: Arc::new(tokio::sync::Notify::new()),
             cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             child_deadlines: Arc::new(std::sync::Mutex::new(Vec::new())),
             max_children,
             max_streams: DEFAULT_MAX_STREAMS,
@@ -201,9 +205,10 @@ impl RunState {
         // holding a slot its descendant needs.
         child.concurrency = Arc::new(tokio::sync::Semaphore::new(child.max_children));
         child.usage = self.usage.clone();
-        child.run_cancel = self.run_cancel.clone();
-        child.cancel_called = self.cancel_called.clone();
-        child.child_deadlines = self.child_deadlines.clone();
+        child.run_cancel = Arc::new(tokio::sync::Notify::new());
+        child.cancel_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        child.cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        child.child_deadlines = Arc::new(std::sync::Mutex::new(Vec::new()));
         child
     }
 
@@ -247,7 +252,17 @@ impl HasData for RunStateData {
 // ---------------------------------------------------------------------------
 impl bindings::molecule::agent::control::Host for Arc<RunState> {
     async fn poll(&mut self) -> Vec<bindings::molecule::agent::control::ControlMsg> {
-        self.control_source.poll().await
+        let mut messages = self.control_source.poll().await;
+        if self.cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+            && !messages
+                .iter()
+                .any(|m| matches!(m, bindings::molecule::agent::control::ControlMsg::Cancel(_)))
+        {
+            messages.push(bindings::molecule::agent::control::ControlMsg::Cancel(
+                "parent run canceled".to_string(),
+            ));
+        }
+        messages
     }
 }
 
@@ -297,6 +312,12 @@ impl bindings::molecule::agent::spawn::Host for Arc<RunState> {
     ) -> Result<Resource<bindings::molecule::agent::spawn::Subagent>, String> {
         if self.depth_remaining == 0 {
             return Err("spawn depth exhausted: this run may not start subagents".to_string());
+        }
+        if self
+            .cancel_called
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("parent run canceled".to_string());
         }
         let deadline = self.deadline_at;
         let child_index = {

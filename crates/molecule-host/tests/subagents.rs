@@ -435,11 +435,23 @@ async fn test_cancelling_the_parent_stops_a_child_in_flight() {
         eprintln!("skipping: molecule-agent component not built");
         return;
     };
-    let model = ScriptedModel::new(vec![task_turn(vec![task_call("t1", "child-slow", None)])])
-        .routing(vec![(
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![task_call("t1", "child-mid", None)]),
+        text_turn("parent done", usage(1, 1)),
+    ])
+    .routing(vec![
+        (
+            "child-mid".to_string(),
+            vec![
+                task_turn(vec![task_call("t2", "child-slow", None)]),
+                text_turn("mid done", usage(1, 1)),
+            ],
+        ),
+        (
             "child-slow".to_string(),
-            vec![text_turn("child done", usage(1, 1))],
-        )]);
+            vec![text_turn("grandchild done", usage(1, 1))],
+        ),
+    ]);
     let observer = model.clone();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -457,34 +469,35 @@ async fn test_cancelling_the_parent_stops_a_child_in_flight() {
             memory_bytes: 512 * 1024 * 1024,
         })
         .model_provider(Arc::new(holding))
-        .spawn_policy(SpawnPolicy { max_depth: 2, max_concurrency: 4 });
+        .spawn_policy(SpawnPolicy {
+            max_depth: 3,
+            max_concurrency: 4,
+        });
     let host = Host::new(config);
     let dir = tempfile::tempdir().expect("tempdir");
 
-    let handle = host.run_agent(&bytes, workspace_in(dir.path()), request("parent-cancel", 2));
+    let handle = host.run_agent(&bytes, workspace_in(dir.path()), request("parent-cancel", 3));
     started.notified().await;
     handle.cancel("stop now");
     release.notify_one();
-    let _ = handle.join().await;
-
-    let child_requests = observer
-        .requests()
-        .iter()
-        .filter(|r| {
-            r.messages
-                .iter()
-                .find(|m| m.role == molecule_host::hooks::Role::User)
-                .is_some_and(|m| m.content == "child-slow")
-        })
-        .count();
-    assert_eq!(
-        child_requests, 1,
-        "the child was in flight, so it had issued its one request before the cancel"
+    let outcome = tokio::time::timeout(Duration::from_secs(30), handle.join())
+        .await
+        .expect("a canceled parent must not wait out a grandchild")
+        .expect("parent run");
+    assert_ne!(
+        outcome.status,
+        Status::Completed,
+        "a parent canceled while a grandchild is in flight must not complete"
     );
+
+    let grandchild_finished = observer.requests().iter().any(|r| {
+        r.messages
+            .iter()
+            .any(|m| m.content.contains("grandchild done"))
+    });
     assert!(
-        observer.requests().len() <= 2,
-        "after cancel the child must not begin further model turns: {} requests",
-        observer.requests().len()
+        !grandchild_finished,
+        "canceling the parent must stop the grandchild before it answers"
     );
 }
 

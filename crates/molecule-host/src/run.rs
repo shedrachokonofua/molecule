@@ -430,14 +430,12 @@ impl Host {
         run_state.control_source = combined_control;
         run_state.event_sink = event_sink;
         let run_state_child_deadlines = run_state.child_deadlines.clone();
-        let run_state = Arc::new(run_state);
-
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        run_state.cancel_flag = cancel_flag.clone();
+        let run_state = Arc::new(run_state);
         let finished = Arc::new(AtomicBool::new(false));
         let (kill_tx, kill_rx) = watch::channel(false);
         let kill_tx_for_task = kill_tx.clone();
-
-        let cancel_flag_store = cancel_flag.clone();
         let finished_inner = finished.clone();
         let cancel_notify_inner = cancel_notify.clone();
         let engine_for_task = engine.clone();
