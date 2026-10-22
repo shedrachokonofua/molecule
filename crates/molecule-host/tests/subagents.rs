@@ -102,6 +102,41 @@ fn task_turn(calls: Vec<ToolCall>) -> ScriptedTurn {
     }
 }
 
+fn task_call_agent(id: &str, prompt: &str, agent: &str) -> ToolCall {
+    ToolCall {
+        id: id.to_string(),
+        name: "task".to_string(),
+        args_json: serde_json::json!({
+            "description": prompt,
+            "prompt": prompt,
+            "agent": agent,
+        })
+        .to_string(),
+    }
+}
+
+/// A host whose registry contains the built components plus `alias` pointing at
+/// the same binary as `molecule-agent`.
+fn host_with_alias<M>(model: M, policy: SpawnPolicy, alias: &str) -> anyhow::Result<Host>
+where
+    M: molecule_host::hooks::ModelProvider + 'static,
+{
+    let components = molecule_host::testing::components_dir()
+        .ok_or_else(|| anyhow::anyhow!("components directory missing"))?;
+    let mut registry = Registry::load(&components)?;
+    let bytes = std::fs::read(components.join("molecule-agent.wasm"))?;
+    let component = wasmtime::component::Component::from_binary(registry.engine(), &bytes)?;
+    registry.insert(alias.to_string(), component);
+    let config = HostConfig::new(registry)
+        .limits(Limits {
+            epoch_deadline: Duration::from_secs(600),
+            memory_bytes: 512 * 1024 * 1024,
+        })
+        .model_provider(Arc::new(model))
+        .spawn_policy(policy);
+    Ok(Host::new(config))
+}
+
 #[tokio::test]
 async fn test_parent_outcome_charges_the_child_usage() {
     let Some(bytes) = agent_bytes() else {
@@ -461,6 +496,56 @@ async fn test_read_only_child_cannot_write_to_the_workspace() {
     );
 }
 
+#[tokio::test]
+async fn test_an_explicit_shared_child_can_write_the_parent_workspace() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let write_call = ToolCall {
+        id: "w1".to_string(),
+        name: "write_file".to_string(),
+        args_json: serde_json::json!({"path": "child-wrote.txt", "content": "yes"}).to_string(),
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![
+            task_call("t1", "child-writer", Some("shared")),
+            task_call("t2", "child-reader", Some("shared")),
+        ]),
+        text_turn("parent done", usage(1, 1)),
+    ])
+    .routing(vec![
+        (
+            "child-writer".to_string(),
+            vec![
+                ScriptedTurn {
+                    deltas: Vec::new(),
+                    tool_calls: vec![write_call],
+                    text: String::new(),
+                    usage: usage(1, 1),
+                },
+                text_turn("child wrote", usage(1, 1)),
+            ],
+        ),
+        (
+            "child-reader".to_string(),
+            vec![text_turn("child read", usage(1, 1))],
+        ),
+    ]);
+    let host = host_with(model, SpawnPolicy { max_depth: 2, max_concurrency: 4 }).expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    host.run_agent(&bytes, workspace_in(dir.path()), request("parent-shared", 2))
+        .join()
+        .await
+        .expect("parent run");
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("child-wrote.txt")).ok().as_deref(),
+        Some("yes"),
+        "an explicit shared workspace must not be rewritten to read-only"
+    );
+}
+
 /// A model that holds a named child's turn open until released, so a test can
 /// cancel the parent while that child is provably in flight.
 struct HoldChildModel {
@@ -721,6 +806,75 @@ async fn test_child_deadline_is_capped_at_the_parent_remaining() {
         deadlines[0] <= 5_000,
         "child deadline {}ms must not exceed the parent's 5000ms",
         deadlines[0]
+    );
+}
+
+#[tokio::test]
+async fn test_a_named_agent_runs_and_an_unknown_one_is_refused() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![
+            task_call_agent("t1", "child-named", "alias-agent"),
+            task_call_agent("t2", "child-missing", "no-such-agent"),
+        ]),
+        text_turn("parent done", usage(1, 1)),
+    ])
+    .routing(vec![(
+        "child-named".to_string(),
+        vec![text_turn("named answer", usage(3, 2))],
+    )]);
+    let observer = model.clone();
+    let host = host_with_alias(
+        model,
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        },
+        "alias-agent",
+    )
+    .expect("host");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("parent-named", 2),
+        )
+        .join()
+        .await
+        .expect("parent run");
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(
+        outcome.usage,
+        usage(4, 3),
+        "the named child's usage is charged and the unknown agent never runs"
+    );
+    assert!(
+        observer.requests().iter().any(|r| r
+            .messages
+            .iter()
+            .any(|m| m.content == "child-named")),
+        "the registered agent must run"
+    );
+    assert!(
+        observer.requests().iter().all(|r| r
+            .messages
+            .iter()
+            .all(|m| m.content != "child-missing")),
+        "an unknown agent must be refused before it starts"
+    );
+    let parent_saw = observer
+        .requests()
+        .iter()
+        .flat_map(|r| r.messages.iter())
+        .any(|m| m.content.contains("unknown agent"));
+    assert!(
+        parent_saw,
+        "the parent must see the unknown-agent refusal as the task observation"
     );
 }
 
