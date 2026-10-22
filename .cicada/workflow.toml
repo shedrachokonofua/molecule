@@ -22,7 +22,8 @@ budget_usd = 20
 name = "molecule-review"
 model = "moira/strong"
 
-# Component builds and the full workspace test take tens of minutes.
+# Long builds run through ci_exec, whose declared timeout counts as busy, so
+# silence means a stuck writer; component builds still make progress slow.
 [liveness]
-stall_silence = "45m"
+stall_silence = "20m"
 stall_progress = "3h"
