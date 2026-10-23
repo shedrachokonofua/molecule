@@ -87,7 +87,7 @@ fn work_handle(ctx: &mut SharedCtx) -> anyhow::Result<same_file::Handle> {
         if name == "/work" {
             ensure!(found.is_none(), "duplicate /work preopen");
             let Descriptor::Dir(dir) = descriptor else { anyhow::bail!("/work is not a directory") };
-            ensure!(dir.perms.contains(FsPerms::READ | FsPerms::MUTATE), "/work must be read-write");
+            ensure!(dir.perms == FsPerms::ReadWrite, "/work must be read-write");
             found = Some(same_file::Handle::from_file(dir.dir.try_clone()?)?);
         }
     }
@@ -111,11 +111,11 @@ impl GuestCall for RunCall {
                 let mut expected = SharedCtx::new(wash_runtime::engine::ctx::CtxBuilder::new("validation", "validation").with_wasi_ctx(builder.build()).build());
                 ensure!(actual == work_handle(&mut expected)?, "workspace does not match workload /work mount");
                 let export = instance.get_export(&mut access, None, RUN).context("agent run interface missing")?;
-                let export = instance.get_export(&mut access, Some(&export), "run").context("agent run function missing")?;
+                let (_, export) = instance.get_export(&mut access, Some(&export.1), "run").context("agent run function missing")?;
                 Ok(instance.get_typed_func::<(RunRequest,), (Result<Outcome, String>,)>(&mut access, export)?)
             });
-            let result = match function {
-                Ok(function) => function.call_concurrent(accessor, (self.request,)).await.map(|(result,)| result).and_then(|result| result.map_err(anyhow::Error::msg)),
+            let result: anyhow::Result<Outcome> = match function {
+                Ok(function) => function.call_concurrent(accessor, (self.request,)).await?.0.map_err(anyhow::Error::msg),
                 Err(error) => Err(error),
             };
             let failed = result.is_err();
