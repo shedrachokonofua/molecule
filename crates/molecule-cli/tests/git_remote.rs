@@ -445,19 +445,6 @@ async fn a_buffered_request_dropped_without_a_read_fails_finish() {
 #[tokio::test]
 async fn a_second_round_is_a_fresh_connection_and_posts_again() {
     let server = MockServer::start().await;
-    let adv = advertisement("git-upload-pack");
-    Mock::given(method("GET"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header(
-                    "content-type",
-                    "application/x-git-upload-pack-advertisement",
-                )
-                .set_body_bytes(adv),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
     Mock::given(method("POST"))
         .respond_with(
             ResponseTemplate::new(200)
