@@ -495,12 +495,13 @@ impl bindings::molecule::process::spawn::Host for Arc<RunState> {
             stdin: req.stdin,
         };
 
-        let child = crate::process::spawn_command(
+        let child = crate::process::spawn_command_with_git_remote(
             &self.registry,
             &self.workspace,
             &spec,
             &self.limits,
             self.workspace.skills_dir(),
+            self.git_remote.clone(),
         );
 
         let id = guard.alloc_id();

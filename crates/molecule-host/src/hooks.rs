@@ -242,8 +242,8 @@ impl HostConfig {
 
     /// Sets the GitRemote hook.
     ///
-    /// Note: Reserved for future agent/git integration; currently stored in `RunState`
-    /// but not read by current linker implementations.
+    /// The hook is propagated to every command a run spawns (directly or
+    /// through a subagent); the default denies every connection.
     pub fn git_remote(mut self, remote: Arc<dyn GitRemote>) -> Self {
         self.git_remote = remote;
         self

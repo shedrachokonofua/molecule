@@ -34,16 +34,17 @@ impl git_bindings::molecule::git::remote::Host for CommandStoreState {
         url: String,
         service: git_bindings::molecule::git::remote::Service,
     ) -> Result<wasmtime::component::Resource<GitConnectionResource>, String> {
-        use crate::hooks::{GitRemote, GitService};
+        use crate::hooks::GitService;
         use git_bindings::molecule::git::remote::Service;
         let service = match service {
             Service::UploadPack => GitService::UploadPack,
             Service::ReceivePack => GitService::ReceivePack,
         };
-        let connection = crate::hooks::DefaultGitRemote
+        let connection = self
+            .git_remote
             .connect(&url, service)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))?;
         self.table
             .push(GitConnectionResource(connection))
             .map_err(|e| e.to_string())
@@ -154,6 +155,7 @@ struct CommandStoreState {
     ctx: WasiCtx,
     table: ResourceTable,
     limiter: MemoryLimiter,
+    git_remote: Arc<dyn crate::hooks::GitRemote>,
 }
 
 /// Trap a command once its absolute deadline passes, yielding to the executor at
@@ -242,6 +244,34 @@ pub async fn run_command_with_output_cap(
     skills_dir: Option<&Path>,
     output_cap: usize,
 ) -> anyhow::Result<CommandOutput> {
+    run_command_with_git_remote(
+        registry,
+        workspace,
+        spec,
+        limits,
+        skills_dir,
+        output_cap,
+        Arc::new(crate::hooks::DefaultGitRemote),
+    )
+    .await
+}
+
+/// Run a command with an explicit [`crate::hooks::GitRemote`] hook.
+///
+/// The git command component reaches remotes only through this hook; the
+/// default hook denies every connection. `run_command` and its variants use
+/// that default, so embedders that configure a remote must call this entry
+/// point (agent runs take the hook from `HostConfig::git_remote` instead).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_command_with_git_remote(
+    registry: &Registry,
+    workspace: &Workspace,
+    spec: &CommandSpec,
+    limits: &Limits,
+    skills_dir: Option<&Path>,
+    output_cap: usize,
+    git_remote: Arc<dyn crate::hooks::GitRemote>,
+) -> anyhow::Result<CommandOutput> {
     let component = match registry.get(&spec.name) {
         Some(c) => c,
         None => {
@@ -290,6 +320,7 @@ pub async fn run_command_with_output_cap(
         ctx: wasi_ctx,
         table: ResourceTable::new(),
         limiter: MemoryLimiter::new(limits.memory_bytes),
+        git_remote,
     };
 
     let mut store = Store::new(registry.engine(), state);
@@ -560,12 +591,34 @@ fn preopen_cwd(
 }
 
 /// Spawn a command streaming stdout and stderr chunks into a ChildProcess.
+///
+/// Remote access uses the default-deny [`crate::hooks::GitRemote`]; use
+/// [`spawn_command_with_git_remote`] to configure one.
 pub fn spawn_command(
     registry: &Registry,
     workspace: &Workspace,
     spec: &CommandSpec,
     limits: &Limits,
     skills_dir: Option<&Path>,
+) -> ChildProcess {
+    spawn_command_with_git_remote(
+        registry,
+        workspace,
+        spec,
+        limits,
+        skills_dir,
+        Arc::new(crate::hooks::DefaultGitRemote),
+    )
+}
+
+/// Spawn a command with an explicit [`crate::hooks::GitRemote`] hook.
+pub fn spawn_command_with_git_remote(
+    registry: &Registry,
+    workspace: &Workspace,
+    spec: &CommandSpec,
+    limits: &Limits,
+    skills_dir: Option<&Path>,
+    git_remote: Arc<dyn crate::hooks::GitRemote>,
 ) -> ChildProcess {
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
     let output_failed = Arc::new(AtomicBool::new(false));
@@ -634,6 +687,7 @@ pub fn spawn_command(
             ctx: wasi_ctx,
             table: ResourceTable::new(),
             limiter: MemoryLimiter::new(limits.memory_bytes),
+            git_remote,
         };
 
         let mut store = Store::new(&engine, state);
