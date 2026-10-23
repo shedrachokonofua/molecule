@@ -21,7 +21,7 @@ mod git_bindings {
         world: "git-imports",
         imports: { default: async },
         with: {
-            "molecule:git/remote@0.1.0/connection": super::GitConnectionResource,
+            "molecule:git/remote.connection": super::GitConnectionResource,
         },
     });
 }
@@ -56,24 +56,39 @@ impl git_bindings::molecule::git::remote::HostConnection for CommandStoreState {
         connection: wasmtime::component::Resource<GitConnectionResource>,
         data: Vec<u8>,
     ) -> Result<(), String> {
-        self.table.get_mut(&connection).map_err(|e| e.to_string())?
-            .0.write(data).await.map_err(|e| e.to_string())
+        self.table
+            .get_mut(&connection)
+            .map_err(|e| e.to_string())?
+            .0
+            .write(data)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn read(
         &mut self,
         connection: wasmtime::component::Resource<GitConnectionResource>,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.table.get_mut(&connection).map_err(|e| e.to_string())?
-            .0.read().await.map_err(|e| e.to_string())
+        self.table
+            .get_mut(&connection)
+            .map_err(|e| e.to_string())?
+            .0
+            .read()
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn finish(
         &mut self,
         connection: wasmtime::component::Resource<GitConnectionResource>,
     ) -> Result<(), String> {
-        self.table.get_mut(&connection).map_err(|e| e.to_string())?
-            .0.finish().await.map_err(|e| e.to_string())
+        self.table
+            .get_mut(&connection)
+            .map_err(|e| e.to_string())?
+            .0
+            .finish()
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn drop(

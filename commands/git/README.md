@@ -33,6 +33,9 @@ connection: first read requests the advertisement; first write begins a single
 stateless service POST. Credentials, URL policy and HTTP are host responsibilities.
 The component has no socket or HTTP imports; it cannot run credential helpers.
 Relative paths still resolve through the host's `.` preopen for command cwd.
+The host links the remote connection resource for both captured and streaming
+commands, including local porcelain. Connections currently use the default-deny
+host policy; configured remote-hook integration is supplied by the host follow-on.
 
 Author and committer come from `GIT_AUTHOR_*` and `GIT_COMMITTER_*`, including
 dates in unix-seconds or ISO 8601 form. Hooks never run.
