@@ -5,7 +5,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-
 use crate::bindings::molecule::agent::spawn::SpawnRequest;
 use crate::bindings::molecule::agent::types::{
     ActionSpace, Config, Limits as AgentLimits, Outcome, Request, Usage,
