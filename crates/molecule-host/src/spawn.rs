@@ -188,7 +188,7 @@ pub async fn spawn_child(
         deadline_ms,
     );
     let child_path = format!("{}/child-{child_index}", parent.event_path);
-    let child_deadline = std::time::Instant::now() + std::time::Duration::from_millis(deadline_ms);
+    let child_deadline = parent_deadline;
     let mut child_state = parent.child_state(workspace.clone(), depth_remaining, child_path);
     child_state.deadline_at = child_deadline;
     let child_state = Arc::new(child_state);
@@ -200,7 +200,6 @@ pub async fn spawn_child(
     let limits = parent.limits;
     let engine = parent.registry.engine().clone();
     let child_usage = child_state.usage.clone();
-    let parent_usage = parent.usage.clone();
     let concurrency = parent.concurrency.clone();
     let parent_cancel_for_gate = parent.run_cancel.clone();
     let parent_canceled_for_gate = parent.cancel_called.clone();
@@ -216,11 +215,14 @@ pub async fn spawn_child(
             _ = &mut canceled => {
                 return Err(anyhow::anyhow!("parent run canceled"));
             }
+            _ = tokio::time::sleep_until(child_deadline.into()) => {
+                return Err(anyhow::anyhow!("child deadline exceeded"));
+            }
             permit = concurrency.acquire_owned() => permit?,
         };
         let _permit = permit;
         let _scratch = scratch;
-        let joined = execute_agent(
+        let execution = execute_agent(
             &engine,
             &component,
             AgentExecution {
@@ -232,13 +234,16 @@ pub async fn spawn_child(
                 deadline_at: child_deadline,
                 cancel_flag: child_flag,
             },
-        )
-        .await;
-        // The child's meter covers its own turns and every descendant it
-        // spawned. Charge the parent even when the child failed, then report
-        // the subtree total in the child's outcome.
+        );
+        tokio::pin!(execution);
+        let joined = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(child_deadline.into()) => {
+                return Err(anyhow::anyhow!("child deadline exceeded"));
+            }
+            result = &mut execution => result,
+        };
         let used = *child_usage.lock().expect("usage lock");
-        add_usage(&mut parent_usage.lock().expect("usage lock"), &used);
         let mut outcome = joined?;
         outcome.usage = used;
         Ok(outcome)
@@ -306,6 +311,9 @@ mod tests {
         assert_ne!(scratch.root(), parent.root());
         assert!(scratch.root().starts_with(held.path()));
 
+        assert!(child_workspace(&parent, WitWorkspaceMode::ReadOnly, Some("missing/deep")).is_err());
+        assert!(!dir.path().join("missing").exists());
+        std::fs::create_dir(dir.path().join("nested")).expect("existing subdirectory");
         let (narrowed, _) =
             child_workspace(&parent, WitWorkspaceMode::ReadOnly, Some("nested")).unwrap();
         assert_eq!(narrowed.mode(), WorkspaceMode::ReadOnly);

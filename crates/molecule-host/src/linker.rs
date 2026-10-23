@@ -71,6 +71,7 @@ pub struct RunState {
     pub concurrency: Arc<tokio::sync::Semaphore>,
     /// Model usage from this run and every descendant, charged as completions finish.
     pub usage: Arc<std::sync::Mutex<crate::hooks::Usage>>,
+    usage_ancestors: Vec<Arc<std::sync::Mutex<crate::hooks::Usage>>>,
     /// Fires when this run is canceled, so a blocked subagent wait can wake at once.
     pub run_cancel: Arc<tokio::sync::Notify>,
     /// Set once the run has been canceled; a wait that starts later still sees it.
@@ -112,6 +113,7 @@ impl RunState {
                 input_tokens: 0,
                 output_tokens: 0,
             })),
+            usage_ancestors: Vec::new(),
             run_cancel: Arc::new(tokio::sync::Notify::new()),
             cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -158,6 +160,7 @@ impl RunState {
                 input_tokens: 0,
                 output_tokens: 0,
             })),
+            usage_ancestors: Vec::new(),
             run_cancel: Arc::new(tokio::sync::Notify::new()),
             cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -173,10 +176,8 @@ impl RunState {
         *self.usage.lock().expect("usage lock")
     }
 
-    /// State for a child run: its own workspace, depth, event path and usage
-    /// meter. `spawn_child` folds that meter into the parent's when the child
-    /// ends, so every ancestor is charged while the child's own answer carries
-    /// only its subtree's usage.
+    /// Child meters include only their subtree; completed turns are charged to
+    /// every ancestor immediately, including when execution is later aborted.
     pub fn child_state(
         &self,
         workspace: Workspace,
@@ -196,6 +197,8 @@ impl RunState {
         child.max_streams = self.max_streams;
         child.depth_remaining = depth_remaining;
         child.deadline_at = self.deadline_at;
+        child.usage_ancestors = self.usage_ancestors.clone();
+        child.usage_ancestors.push(self.usage.clone());
         // Each run gates its own children, and a parent takes a permit only
         // while its child executes. Sharing one gate across the tree, or
         // holding a permit across the spawn call itself, deadlocks as soon as
@@ -364,6 +367,12 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
                 &mut self.usage.lock().expect("usage lock"),
                 &completion.usage,
             );
+            for ancestor in &self.usage_ancestors {
+                crate::spawn::add_usage(
+                    &mut ancestor.lock().expect("usage lock"),
+                    &completion.usage,
+                );
+            }
             Ok(completion)
         } else {
             Err("completion stream not found".to_string())

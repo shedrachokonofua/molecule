@@ -94,13 +94,15 @@ max_concurrency = 4
 ```
 
 These are the defaults. Each child runs in a fresh store, inherits one less
-depth, and shares its parent's remaining deadline. Child model usage is
-included in the parent's usage. Sibling spawns beyond the concurrency limit
-queue until a slot is available; canceling a parent stops its descendants.
+depth, and shares its parent's remaining deadline, including while awaiting
+host providers or a concurrency slot. Completed child model turns are charged
+to every ancestor immediately, even if a child is later canceled. Sibling
+spawns beyond the concurrency limit queue; canceling a parent stops its descendants.
 
 Sequential tasks share `/work` by default; parallel tasks default to read-only.
 A task can explicitly request `shared`, `read-only`, or an empty `scratch`
-workspace, and an optional subpath can only narrow its access. Child events
+workspace, and an optional subpath can only narrow its access. Read-only
+subpaths must already exist; narrowing cannot create directories. Child events
 carry paths such as `root/child-1`. Embedders set the same limits through
 `HostConfig::spawn_policy`; cloned registries reuse compiled agent binaries,
 but every execution keeps its own store and workspace.
