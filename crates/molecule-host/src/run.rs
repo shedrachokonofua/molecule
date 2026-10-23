@@ -316,6 +316,7 @@ pub(crate) async fn execute_agent(
         deadline_at,
         cancel_flag,
     } = execution;
+    let _ = run_state.agent_component.set(component.clone());
     let mut linker = Linker::<AgentStoreState>::new(engine);
     add_wasi_to_linker(&mut linker)?;
     add_to_linker(&mut linker, |s| s.run_state.clone())?;
@@ -428,7 +429,6 @@ impl Host {
                 .epoch_deadline
                 .min(Duration::from_millis(request.config.limits.deadline_ms));
         let mut run_state = RunState::from_config(&self.config, workspace.clone(), "root");
-        run_state.agent_bytes = Arc::new(component_bytes.clone());
         run_state.deadline_at = budget_deadline_at;
         run_state.depth_remaining = self
             .config

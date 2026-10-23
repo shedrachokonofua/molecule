@@ -64,8 +64,8 @@ pub struct RunState {
     pub depth_remaining: u32,
     /// Absolute deadline shared with the parent: a child never runs past it.
     pub deadline_at: std::time::Instant,
-    /// The agent component bytes a child runs when it names no other agent.
-    pub agent_bytes: Arc<Vec<u8>>,
+    /// Compiled component for same-agent children; stores remain isolated.
+    pub agent_component: std::sync::OnceLock<wasmtime::component::Component>,
     /// Bounds how many children of this run execute at once.
     pub concurrency: Arc<tokio::sync::Semaphore>,
     /// Model usage from this run and every descendant, charged as completions finish.
@@ -151,7 +151,7 @@ impl RunState {
             spawn_policy: config.spawn_policy,
             depth_remaining: config.spawn_policy.max_depth,
             deadline_at: std::time::Instant::now() + config.limits.epoch_deadline,
-            agent_bytes: Arc::new(Vec::new()),
+            agent_component: std::sync::OnceLock::new(),
             concurrency: Arc::new(tokio::sync::Semaphore::new(max_children)),
             usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
                 input_tokens: 0,
@@ -195,7 +195,6 @@ impl RunState {
         child.max_streams = self.max_streams;
         child.depth_remaining = depth_remaining;
         child.deadline_at = self.deadline_at;
-        child.agent_bytes = self.agent_bytes.clone();
         // Each run gates its own children, and a parent takes a permit only
         // while its child executes. Sharing one gate across the tree, or
         // holding a permit across the spawn call itself, deadlocks as soon as

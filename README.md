@@ -43,6 +43,10 @@ Node, a browser or native tools are a poor fit.
   `git` (libgit2), coreutils (uutils), `rg`, `jq`, `python3`, `sqlite3`.
 - **wasmCloud plugin** — run agents on wasmCloud host groups.
 
+Subagents reuse their parent's compiled component (or a named registry agent)
+but execute in fresh stores with separate memory and workspace limits. Queued
+children do not recompile the component before acquiring an execution slot.
+
 ```sh
 # planned
 molecule run --model https://api.example.com/v1 --workspace ./repo \

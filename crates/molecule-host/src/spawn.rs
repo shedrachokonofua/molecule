@@ -5,7 +5,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use wasmtime::component::Component;
 
 use crate::bindings::molecule::agent::spawn::SpawnRequest;
 use crate::bindings::molecule::agent::types::{
@@ -157,7 +156,11 @@ pub async fn spawn_child(
             .get(name)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown agent `{name}`"))?,
-        None => Component::from_binary(&parent.registry.engine().clone(), &parent.agent_bytes)?,
+        None => parent
+            .agent_component
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("parent agent component is not initialized"))?,
     };
 
     if parent
