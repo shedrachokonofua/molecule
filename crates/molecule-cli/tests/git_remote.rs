@@ -134,7 +134,10 @@ async fn canonical_parent_segments_cannot_escape_the_credential_prefix() {
         .and(header("authorization", BASIC))
         .respond_with(
             ResponseTemplate::new(200)
-                .insert_header("content-type", "application/x-git-upload-pack-advertisement")
+                .insert_header(
+                    "content-type",
+                    "application/x-git-upload-pack-advertisement",
+                )
                 .set_body_bytes(adv.clone()),
         )
         .expect(1)
