@@ -34,8 +34,11 @@ stateless service POST. Credentials, URL policy and HTTP are host responsibiliti
 The component has no socket or HTTP imports; it cannot run credential helpers.
 Relative paths still resolve through the host's `.` preopen for command cwd.
 The host links the remote connection resource for both captured and streaming
-commands, including local porcelain. Connections currently use the default-deny
-host policy; configured remote-hook integration is supplied by the host follow-on.
+commands, including local porcelain. Every connection goes through the
+configured `GitRemote` hook: `HostConfig::git_remote` for agent-spawned
+commands (including subagents), `run_command_with_git_remote` and
+`spawn_command_with_git_remote` for direct runs. Without a configured hook
+the default policy denies every connection.
 
 Author and committer come from `GIT_AUTHOR_*` and `GIT_COMMITTER_*`, including
 dates in unix-seconds or ISO 8601 form. Hooks never run.
