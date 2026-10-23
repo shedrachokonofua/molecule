@@ -6,4 +6,5 @@ pub mod grep;
 pub mod react;
 pub mod session;
 pub mod skills;
+pub mod task;
 pub mod tools;

@@ -95,6 +95,9 @@ impl Workspace {
         let child_file = match cap_primitives::fs::open_dir(parent, rel_path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.mode == WorkspaceMode::ReadOnly {
+                    anyhow::bail!("cannot create subdirectory in read-only workspace: {rel}");
+                }
                 let mut prefix = PathBuf::new();
                 for c in rel_path.components() {
                     if let Component::Normal(name) = c {

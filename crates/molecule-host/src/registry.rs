@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wasmtime::Engine;
 use wasmtime::component::Component;
 
@@ -14,6 +14,13 @@ pub struct Registry {
     components: HashMap<String, Component>,
     names: Vec<String>,
     _ticker: Arc<EpochTicker>,
+    /// Compiled agent binaries, keyed by their exact bytes.
+    ///
+    /// `Host::run_agent` accepts raw wasm, so without this every run of the
+    /// same binary pays a full wasmtime compile. Keying by the bytes keeps
+    /// each component tied to the binary that produced it, and clones of the
+    /// registry share one cache.
+    agent_cache: Arc<Mutex<HashMap<Vec<u8>, Component>>>,
 }
 
 /// Rejects engines without epoch interruption: every store the host builds sets an epoch
@@ -41,6 +48,7 @@ impl Registry {
             components: HashMap::new(),
             names: Vec::new(),
             _ticker: ticker,
+            agent_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -72,6 +80,7 @@ impl Registry {
                 components,
                 names,
                 _ticker: ticker,
+                agent_cache: Arc::new(Mutex::new(HashMap::new())),
             });
         }
 
@@ -137,6 +146,7 @@ impl Registry {
             components,
             names,
             _ticker: ticker,
+            agent_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -160,11 +170,60 @@ impl Registry {
     pub fn names(&self) -> Vec<String> {
         self.names.clone()
     }
+
+    /// Compile an agent binary for this registry's engine, reusing an earlier
+    /// compilation of the same bytes.
+    ///
+    /// The cache lock is held across the compile, so concurrent runs of one
+    /// binary compile it once. A different binary never reuses a component.
+    pub fn component_from_bytes(&self, bytes: &[u8]) -> anyhow::Result<Component> {
+        let mut cache = self.agent_cache.lock().expect("agent component cache");
+        if let Some(component) = cache.get(bytes) {
+            return Ok(component.clone());
+        }
+        let component = Component::from_binary(&self.engine, bytes)?;
+        cache.insert(bytes.to_vec(), component.clone());
+        Ok(component)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_agent_cache_keeps_different_binaries_distinct() {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.epoch_interruption(true);
+        let registry = Registry::new(Engine::new(&config).expect("engine")).expect("registry");
+        let binary = |value| {
+            wat::parse_str(format!(
+                r#"(component
+                    (core module $m
+                        (func (export "value") (result i32) i32.const {value}))
+                    (core instance $i (instantiate $m))
+                    (func (export "value") (result s32)
+                        (canon lift (core func $i "value"))))"#
+            ))
+            .expect("component bytes")
+        };
+        let first = binary(17);
+        let second = binary(29);
+        for (bytes, expected) in [(&first, 17), (&second, 29), (&first, 17)] {
+            let component = registry.component_from_bytes(bytes).expect("compile");
+            let mut store = wasmtime::Store::new(registry.engine(), ());
+            store.set_epoch_deadline(10_000);
+            let linker = wasmtime::component::Linker::new(registry.engine());
+            let instance = linker
+                .instantiate(&mut store, &component)
+                .expect("instance");
+            let function = instance
+                .get_typed_func::<(), (i32,)>(&mut store, "value")
+                .expect("value export");
+            assert_eq!(function.call(&mut store, ()).expect("call"), (expected,));
+        }
+    }
 
     fn engine_without_epochs() -> Engine {
         let mut config = wasmtime::Config::new();

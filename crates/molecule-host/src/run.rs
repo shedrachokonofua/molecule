@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -10,9 +11,17 @@ use crate::bindings;
 use crate::hooks::{
     ApprovalPayload, Control, ControlSource, Event, EventSink, HostConfig, Outcome, RunRequest,
 };
-use crate::limits::MemoryLimiter;
+use crate::limits::{Limits, MemoryLimiter};
 use crate::linker::{RunState, add_to_linker, add_wasi_to_linker};
 use crate::workspace::Workspace;
+
+/// One event from a run, tagged with the path of the agent that emitted it
+/// (`root`, or `root/child-2` for a subagent).
+#[derive(Clone, Debug)]
+pub struct TaggedEvent {
+    pub path: String,
+    pub event: Event,
+}
 
 /// Asynchronous stream of agent events.
 #[derive(Clone)]
@@ -21,11 +30,11 @@ pub struct EventStream {
 }
 
 impl EventStream {
-    pub async fn next(&mut self) -> Option<Event> {
+    pub async fn next(&mut self) -> Option<TaggedEvent> {
         self.receiver.lock().await.recv().await
     }
 
-    pub async fn recv(&mut self) -> Option<Event> {
+    pub async fn recv(&mut self) -> Option<TaggedEvent> {
         self.receiver.lock().await.recv().await
     }
 }
@@ -55,15 +64,15 @@ fn event_payload_bytes(event: &Event) -> usize {
 }
 
 struct EventReceiver {
-    rx: mpsc::Receiver<Event>,
+    rx: mpsc::Receiver<TaggedEvent>,
     bytes: Arc<Semaphore>,
 }
 
 impl EventReceiver {
-    async fn recv(&mut self) -> Option<Event> {
-        let event = self.rx.recv().await?;
-        self.release(&event);
-        Some(event)
+    async fn recv(&mut self) -> Option<TaggedEvent> {
+        let tagged = self.rx.recv().await?;
+        self.release(&tagged.event);
+        Some(tagged)
     }
 
     fn release(&self, event: &Event) {
@@ -72,7 +81,7 @@ impl EventReceiver {
 }
 
 struct ForwardingEventSink {
-    tx: mpsc::Sender<Event>,
+    tx: mpsc::Sender<TaggedEvent>,
     bytes: Arc<Semaphore>,
     external: Arc<dyn EventSink>,
 }
@@ -81,9 +90,13 @@ struct ForwardingEventSink {
 impl EventSink for ForwardingEventSink {
     async fn emit(&self, path: &str, event: Event) {
         let size = event_payload_bytes(&event);
+        let tagged = TaggedEvent {
+            path: path.to_string(),
+            event: event.clone(),
+        };
         if let Ok(permits) = u32::try_from(size)
             && let Ok(permit) = self.bytes.clone().try_acquire_many_owned(permits)
-            && self.tx.try_send(event.clone()).is_ok()
+            && self.tx.try_send(tagged).is_ok()
         {
             permit.forget();
         }
@@ -152,9 +165,15 @@ pub struct RunHandle {
     event_rx: Arc<Mutex<EventReceiver>>,
     cancel_flag: Arc<AtomicBool>,
     cancel_called: Arc<AtomicBool>,
+    /// `deadline_ms` handed to each child this run spawned, in spawn order.
+    child_deadlines: Arc<std::sync::Mutex<Vec<u64>>>,
     finished: Arc<AtomicBool>,
     grace_period: Duration,
+    /// Wakes the grace timer once the run has finished, so a cancel that landed
+    /// in time does not kill the store afterwards.
     cancel_notify: Arc<Notify>,
+    /// Wakes a blocked subagent wait when this run is canceled.
+    run_cancel: Arc<Notify>,
     kill_tx: watch::Sender<bool>,
     join_handle: Option<tokio::task::JoinHandle<anyhow::Result<Outcome>>>,
     runtime: tokio::runtime::Handle,
@@ -166,6 +185,14 @@ impl RunHandle {
         EventStream {
             receiver: self.event_rx.clone(),
         }
+    }
+
+    /// `deadline_ms` handed to each child this run spawned, in spawn order.
+    pub fn child_deadlines(&self) -> Vec<u64> {
+        self.child_deadlines
+            .lock()
+            .expect("child deadlines")
+            .clone()
     }
 
     /// Steer the agent with new instruction.
@@ -194,6 +221,7 @@ impl RunHandle {
             return;
         }
         let _ = self.control_tx.send(Control::Cancel(reason.into()));
+        self.run_cancel.notify_waiters();
 
         let cancel_flag = self.cancel_flag.clone();
         let kill_tx = self.kill_tx.clone();
@@ -244,7 +272,7 @@ impl ControlSource for RunHandle {
     }
 }
 
-struct AgentStoreState {
+pub(crate) struct AgentStoreState {
     ctx: WasiCtx,
     table: ResourceTable,
     limiter: MemoryLimiter,
@@ -257,6 +285,84 @@ impl WasiView for AgentStoreState {
             ctx: &mut self.ctx,
             table: &mut self.table,
         }
+    }
+}
+
+/// Everything one agent execution needs beyond its engine and component.
+pub(crate) struct AgentExecution {
+    pub workspace: Workspace,
+    pub skills_dir: Option<PathBuf>,
+    pub run_state: Arc<RunState>,
+    pub limits: Limits,
+    pub request: RunRequest,
+    pub deadline_at: std::time::Instant,
+    pub cancel_flag: Arc<AtomicBool>,
+}
+
+/// Run one agent component in a fresh store until it returns or the deadline
+/// passes. Root runs and subagent children share this path, so both get the same
+/// isolation, limits and cancel behavior.
+pub(crate) async fn execute_agent(
+    engine: &wasmtime::Engine,
+    component: &Component,
+    execution: AgentExecution,
+) -> anyhow::Result<Outcome> {
+    let AgentExecution {
+        workspace,
+        skills_dir,
+        run_state,
+        limits,
+        request,
+        deadline_at,
+        cancel_flag,
+    } = execution;
+    // A child spawned without a named agent executes exactly this component.
+    let _ = run_state.agent_component.set(component.clone());
+
+    let mut linker = Linker::<AgentStoreState>::new(engine);
+    add_wasi_to_linker(&mut linker)?;
+    add_to_linker(&mut linker, |s| s.run_state.clone())?;
+
+    let mut builder = WasiCtxBuilder::new();
+    let effective_skills = skills_dir.as_deref().or_else(|| workspace.skills_dir());
+    let effective_ws = workspace
+        .clone()
+        .with_skills_dir(effective_skills.map(std::path::Path::to_path_buf));
+    effective_ws.apply_to_wasi(&mut builder)?;
+    let wasi_ctx = builder.build();
+
+    let state = AgentStoreState {
+        ctx: wasi_ctx,
+        table: ResourceTable::new(),
+        limiter: MemoryLimiter::new(limits.memory_bytes),
+        run_state,
+    };
+
+    let mut store = Store::new(engine, state);
+    store.limiter(|s| &mut s.limiter);
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(move |_ctx| {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(wasmtime::Error::msg("run canceled"));
+        }
+        if std::time::Instant::now() >= deadline_at {
+            return Err(wasmtime::Error::msg("epoch deadline exceeded"));
+        }
+        Ok(UpdateDeadline::YieldCustom(
+            1,
+            Box::pin(tokio::task::yield_now()),
+        ))
+    });
+
+    let instance = linker.instantiate_async(&mut store, component).await?;
+    let agent = bindings::Agent::new(&mut store, &instance)?;
+    let run_res = agent
+        .molecule_agent_run()
+        .call_run(&mut store, &request)
+        .await?;
+    match run_res {
+        Ok(outcome) => Ok(outcome),
+        Err(err_msg) => anyhow::bail!("agent error: {err_msg}"),
     }
 }
 
@@ -305,6 +411,8 @@ impl Host {
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let control_rx = Arc::new(Mutex::new(control_rx));
         let cancel_notify = Arc::new(Notify::new());
+        let run_cancel = Arc::new(Notify::new());
+        let cancel_called = Arc::new(AtomicBool::new(false));
 
         let combined_control = Arc::new(CombinedControlSource {
             rx: control_rx.clone(),
@@ -313,76 +421,65 @@ impl Host {
 
         let (event_sink, event_rx) = event_channel(self.config.event_sink.clone());
 
+        // The host epoch bounds the root store and its kill timer. The
+        // request's deadline_ms is the budget a child inherits (and the
+        // guest's own loop budget), not a second cap on the root store:
+        // capping both at the same instant kills the parent while the child
+        // it is waiting for is still compiling.
+        let deadline_at = std::time::Instant::now() + limits.epoch_deadline;
+        let budget_deadline_at = std::time::Instant::now()
+            + limits
+                .epoch_deadline
+                .min(Duration::from_millis(request.config.limits.deadline_ms));
         let mut run_state = RunState::from_config(&self.config, workspace.clone(), "root");
+        run_state.deadline_at = budget_deadline_at;
+        run_state.depth_remaining = self
+            .config
+            .spawn_policy
+            .max_depth
+            .min(request.config.limits.spawn_depth_remaining);
+        run_state.run_cancel = run_cancel.clone();
+        run_state.cancel_called = cancel_called.clone();
         run_state.control_source = combined_control;
         run_state.event_sink = event_sink;
-        let run_state = Arc::new(run_state);
-
+        let run_state_child_deadlines = run_state.child_deadlines.clone();
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_called = Arc::new(AtomicBool::new(false));
+        run_state.cancel_flag = cancel_flag.clone();
+        let run_state = Arc::new(run_state);
         let finished = Arc::new(AtomicBool::new(false));
         let (kill_tx, kill_rx) = watch::channel(false);
         let kill_tx_for_task = kill_tx.clone();
-
-        let cancel_flag_store = cancel_flag.clone();
         let finished_inner = finished.clone();
         let cancel_notify_inner = cancel_notify.clone();
         let engine_for_task = engine.clone();
-        let deadline_at = std::time::Instant::now() + limits.epoch_deadline;
         let kill_deadline = tokio::time::Instant::from_std(deadline_at);
         let cleanup_state = run_state.clone();
-
+        let cancel_flag_store = cancel_flag.clone();
         let join_handle = tokio::spawn(async move {
             let _kill_sender = kill_tx_for_task;
             let execution = async {
-                let component = Component::from_binary(&engine_for_task, &component_bytes)?;
-                let mut linker = Linker::<AgentStoreState>::new(&engine_for_task);
-                add_wasi_to_linker(&mut linker)?;
-                add_to_linker(&mut linker, |s| s.run_state.clone())?;
-
-                let mut builder = WasiCtxBuilder::new();
-                let effective_skills = skills_dir.as_deref().or_else(|| workspace.skills_dir());
-                let effective_ws = workspace
-                    .clone()
-                    .with_skills_dir(effective_skills.map(std::path::Path::to_path_buf));
-                effective_ws.apply_to_wasi(&mut builder)?;
-                let wasi_ctx = builder.build();
-
-                let state = AgentStoreState {
-                    ctx: wasi_ctx,
-                    table: ResourceTable::new(),
-                    limiter: MemoryLimiter::new(limits.memory_bytes),
-                    run_state,
-                };
-
-                let mut store = Store::new(&engine_for_task, state);
-                store.limiter(|s| &mut s.limiter);
-                store.set_epoch_deadline(1);
-                store.epoch_deadline_callback(move |_ctx| {
-                    if cancel_flag_store.load(Ordering::Relaxed) {
-                        return Err(wasmtime::Error::msg("run canceled"));
-                    }
-                    if std::time::Instant::now() >= deadline_at {
-                        return Err(wasmtime::Error::msg("epoch deadline exceeded"));
-                    }
-                    Ok(UpdateDeadline::YieldCustom(
-                        1,
-                        Box::pin(tokio::task::yield_now()),
-                    ))
-                });
-
-                let agent =
-                    bindings::Agent::instantiate_async(&mut store, &component, &linker).await?;
-                let run_res = agent
-                    .molecule_agent_run()
-                    .call_run(&mut store, &request)
-                    .await?;
-                match run_res {
-                    Ok(outcome) => Ok(outcome),
-                    Err(err_msg) => anyhow::bail!("agent error: {err_msg}"),
-                }
+                let component = run_state.registry.component_from_bytes(&component_bytes)?;
+                execute_agent(
+                    &engine_for_task,
+                    &component,
+                    AgentExecution {
+                        workspace,
+                        skills_dir,
+                        run_state,
+                        limits,
+                        request,
+                        deadline_at,
+                        cancel_flag: cancel_flag_store,
+                    },
+                )
+                .await
             };
-            let res = guard_execution(execution, kill_rx, kill_deadline).await;
+            let res = guard_execution(execution, kill_rx, kill_deadline)
+                .await
+                .map(|mut outcome| {
+                    outcome.usage = cleanup_state.metered_usage();
+                    outcome
+                });
 
             cleanup_state.shutdown_children().await;
             finished_inner.store(true, Ordering::Relaxed);
@@ -396,9 +493,11 @@ impl Host {
             event_rx: Arc::new(Mutex::new(event_rx)),
             cancel_flag,
             cancel_called,
+            child_deadlines: run_state_child_deadlines,
             finished,
             grace_period: Duration::from_secs(2),
             cancel_notify,
+            run_cancel,
             kill_tx,
             join_handle: Some(join_handle),
             runtime: tokio::runtime::Handle::current(),
@@ -637,9 +736,10 @@ mod tests {
 
     async fn drain_queued(rx: &mut EventReceiver) -> Vec<Event> {
         let mut queued = Vec::new();
-        while let Ok(Some(event)) = tokio::time::timeout(Duration::from_millis(10), rx.recv()).await
+        while let Ok(Some(tagged)) =
+            tokio::time::timeout(Duration::from_millis(10), rx.recv()).await
         {
-            queued.push(event);
+            queued.push(tagged.event);
         }
         queued
     }

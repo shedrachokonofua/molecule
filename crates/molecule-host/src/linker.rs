@@ -26,8 +26,12 @@ pub const DEFAULT_MAX_STREAMS: usize = 16;
 #[derive(Default)]
 struct RunResources {
     next_id: u32,
+    /// Next `child-N` index. Counts every spawn this run accepts, so a dropped
+    /// child does not reuse a sibling's path.
+    next_child: u32,
     children: HashMap<u32, Arc<tokio::sync::Mutex<ChildProcess>>>,
     streams: HashMap<u32, Arc<tokio::sync::Mutex<Box<dyn ModelCompletionStream>>>>,
+    subagents: HashMap<u32, crate::spawn::ChildHandle>,
 }
 
 impl RunResources {
@@ -56,6 +60,26 @@ pub struct RunState {
     pub spawn_policy: SpawnPolicy,
     pub max_children: usize,
     pub max_streams: usize,
+    /// Subagent levels this run may still start; a child of this run gets one less.
+    pub depth_remaining: u32,
+    /// Absolute deadline shared with the parent: a child never runs past it.
+    pub deadline_at: std::time::Instant,
+    /// The component this run executes, set before the guest starts. Children
+    /// spawned without a named agent inherit it instead of the registry's.
+    pub agent_component: std::sync::OnceLock<wasmtime::component::Component>,
+    /// Bounds how many children of this run execute at once.
+    pub concurrency: Arc<tokio::sync::Semaphore>,
+    /// Model usage from this run and every descendant, charged as completions finish.
+    pub usage: Arc<std::sync::Mutex<crate::hooks::Usage>>,
+    usage_ancestors: Vec<Arc<std::sync::Mutex<crate::hooks::Usage>>>,
+    /// Fires when this run is canceled, so a blocked subagent wait can wake at once.
+    pub run_cancel: Arc<tokio::sync::Notify>,
+    /// Set once the run has been canceled; a wait that starts later still sees it.
+    pub cancel_called: Arc<std::sync::atomic::AtomicBool>,
+    /// The store's epoch callback reads this and traps the run once it is set.
+    pub cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// `deadline_ms` given to each child this run spawned, in spawn order.
+    pub child_deadlines: Arc<std::sync::Mutex<Vec<u64>>>,
     resources: tokio::sync::Mutex<RunResources>,
 }
 
@@ -81,6 +105,19 @@ impl RunState {
             spawn_policy: SpawnPolicy::default(),
             max_children: DEFAULT_MAX_CHILDREN,
             max_streams: DEFAULT_MAX_STREAMS,
+            depth_remaining: 0,
+            deadline_at: std::time::Instant::now() + limits.epoch_deadline,
+            agent_component: std::sync::OnceLock::new(),
+            concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
+            usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+            })),
+            usage_ancestors: Vec::new(),
+            run_cancel: Arc::new(tokio::sync::Notify::new()),
+            cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            child_deadlines: Arc::new(std::sync::Mutex::new(Vec::new())),
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
@@ -115,10 +152,63 @@ impl RunState {
             git_remote: config.git_remote.clone(),
             session_store: config.session_store.clone(),
             spawn_policy: config.spawn_policy,
+            depth_remaining: config.spawn_policy.max_depth,
+            deadline_at: std::time::Instant::now() + config.limits.epoch_deadline,
+            agent_component: std::sync::OnceLock::new(),
+            concurrency: Arc::new(tokio::sync::Semaphore::new(max_children)),
+            usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+            })),
+            usage_ancestors: Vec::new(),
+            run_cancel: Arc::new(tokio::sync::Notify::new()),
+            cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            child_deadlines: Arc::new(std::sync::Mutex::new(Vec::new())),
             max_children,
             max_streams: DEFAULT_MAX_STREAMS,
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
+    }
+
+    /// Model usage this run and its descendants have consumed so far.
+    pub fn metered_usage(&self) -> crate::hooks::Usage {
+        *self.usage.lock().expect("usage lock")
+    }
+
+    /// Child meters include only their subtree; completed turns are charged to
+    /// every ancestor immediately, including when execution is later aborted.
+    pub fn child_state(
+        &self,
+        workspace: Workspace,
+        depth_remaining: u32,
+        event_path: impl Into<String>,
+    ) -> Self {
+        let mut child = Self::new(workspace, self.registry.clone(), self.limits, event_path);
+        child.model_provider = self.model_provider.clone();
+        child.tool_provider = self.tool_provider.clone();
+        child.policy_hook = self.policy_hook.clone();
+        child.control_source = self.control_source.clone();
+        child.event_sink = self.event_sink.clone();
+        child.git_remote = self.git_remote.clone();
+        child.session_store = self.session_store.clone();
+        child.spawn_policy = self.spawn_policy;
+        child.max_children = self.max_children;
+        child.max_streams = self.max_streams;
+        child.depth_remaining = depth_remaining;
+        child.deadline_at = self.deadline_at;
+        child.usage_ancestors = self.usage_ancestors.clone();
+        child.usage_ancestors.push(self.usage.clone());
+        // Each run gates its own children, and a parent takes a permit only
+        // while its child executes. Sharing one gate across the tree, or
+        // holding a permit across the spawn call itself, deadlocks as soon as
+        // a child waits on a child of its own.
+        child.concurrency = Arc::new(tokio::sync::Semaphore::new(child.max_children));
+        child.run_cancel = Arc::new(tokio::sync::Notify::new());
+        child.cancel_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        child.cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        child.child_deadlines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        child
     }
 
     pub fn with_max_children(mut self, max: usize) -> Self {
@@ -161,7 +251,17 @@ impl HasData for RunStateData {
 // ---------------------------------------------------------------------------
 impl bindings::molecule::agent::control::Host for Arc<RunState> {
     async fn poll(&mut self) -> Vec<bindings::molecule::agent::control::ControlMsg> {
-        self.control_source.poll().await
+        let mut messages = self.control_source.poll().await;
+        if self.cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+            && !messages
+                .iter()
+                .any(|m| matches!(m, bindings::molecule::agent::control::ControlMsg::Cancel(_)))
+        {
+            messages.push(bindings::molecule::agent::control::ControlMsg::Cancel(
+                "parent run canceled".to_string(),
+            ));
+        }
+        messages
     }
 }
 
@@ -180,15 +280,26 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
 impl bindings::molecule::agent::spawn::HostSubagent for Arc<RunState> {
     async fn wait(
         &mut self,
-        _self_: Resource<bindings::molecule::agent::spawn::Subagent>,
+        self_: Resource<bindings::molecule::agent::spawn::Subagent>,
     ) -> Result<bindings::molecule::agent::spawn::Outcome, String> {
-        Err("subagents disabled".to_string())
+        let handle = {
+            let mut guard = self.resources.lock().await;
+            guard.subagents.remove(&self_.rep())
+        };
+        match handle {
+            Some(handle) => handle.wait().await,
+            None => Err("subagent already waited or dropped".to_string()),
+        }
     }
 
     async fn drop(
         &mut self,
-        _rep: Resource<bindings::molecule::agent::spawn::Subagent>,
+        rep: Resource<bindings::molecule::agent::spawn::Subagent>,
     ) -> wasmtime::Result<()> {
+        let handle = self.resources.lock().await.subagents.remove(&rep.rep());
+        if let Some(handle) = handle {
+            handle.abort();
+        }
         Ok(())
     }
 }
@@ -196,9 +307,28 @@ impl bindings::molecule::agent::spawn::HostSubagent for Arc<RunState> {
 impl bindings::molecule::agent::spawn::Host for Arc<RunState> {
     async fn spawn(
         &mut self,
-        _req: bindings::molecule::agent::spawn::SpawnRequest,
+        req: bindings::molecule::agent::spawn::SpawnRequest,
     ) -> Result<Resource<bindings::molecule::agent::spawn::Subagent>, String> {
-        Err("subagents disabled".to_string())
+        if self.depth_remaining == 0 {
+            return Err("spawn depth exhausted: this run may not start subagents".to_string());
+        }
+        if self.cancel_called.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("parent run canceled".to_string());
+        }
+        let deadline = self.deadline_at;
+        let child_index = {
+            let mut guard = self.resources.lock().await;
+            let index = guard.next_child;
+            guard.next_child = guard.next_child.saturating_add(1);
+            index
+        };
+        let handle = crate::spawn::spawn_child(self, req, deadline, child_index)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut guard = self.resources.lock().await;
+        let id = guard.alloc_id();
+        guard.subagents.insert(id, handle);
+        Ok(Resource::new_own(id))
     }
 }
 
@@ -232,7 +362,18 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         };
         if let Some(stream) = stream {
             let mut stream_guard = stream.lock().await;
-            stream_guard.finish().await.map_err(|e| e.to_string())
+            let completion = stream_guard.finish().await.map_err(|e| e.to_string())?;
+            crate::spawn::add_usage(
+                &mut self.usage.lock().expect("usage lock"),
+                &completion.usage,
+            );
+            for ancestor in &self.usage_ancestors {
+                crate::spawn::add_usage(
+                    &mut ancestor.lock().expect("usage lock"),
+                    &completion.usage,
+                );
+            }
+            Ok(completion)
         } else {
             Err("completion stream not found".to_string())
         }

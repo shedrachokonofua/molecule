@@ -499,3 +499,103 @@ async fn scripted_agent_runs_against_anthropic_wiremock() {
         "two model requests to the anthropic endpoint"
     );
 }
+
+#[tokio::test]
+async fn subagent_policy_from_config_reaches_the_model_tool_list() {
+    if require_component("molecule-agent").is_none() {
+        eprintln!("skipping: molecule-agent.wasm not built");
+        return;
+    }
+    let components = components_dir().expect("components directory");
+    let (server, requests) = openai_script(vec![
+        openai_text_reply("no spawn"),
+        openai_text_reply("can spawn"),
+    ])
+    .await;
+    let url = format!("{}/v1", server.uri());
+
+    let ws = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let config = home.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[model]\n[subagents]\nmax_depth = 0\nmax_concurrency = 1\n",
+    )
+    .unwrap();
+    let out = tokio::task::spawn_blocking({
+        let home = home.path().to_path_buf();
+        let ws = ws.path().to_path_buf();
+        let components = components.clone();
+        let url = url.clone();
+        move || {
+            molecule(&home)
+                .env(KEY_VAR, KEY)
+                .args(["run", "--model", &url, "--api-key-env", KEY_VAR])
+                .arg("--config")
+                .arg(&config)
+                .arg("--components")
+                .arg(&components)
+                .arg("--workspace")
+                .arg(&ws)
+                .args(["--action-space", "tools", "say hi"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+
+    let ws = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let out = tokio::task::spawn_blocking({
+        let home = home.path().to_path_buf();
+        let ws = ws.path().to_path_buf();
+        let components = components.clone();
+        let url = url.clone();
+        move || {
+            molecule(&home)
+                .env(KEY_VAR, KEY)
+                .args(["run", "--model", &url, "--api-key-env", KEY_VAR])
+                .arg("--components")
+                .arg(&components)
+                .arg("--workspace")
+                .arg(&ws)
+                .args(["--action-space", "tools", "say hi"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "run failed: {}", stderr(&out));
+
+    let bodies: Vec<Value> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).expect("request body is JSON"))
+        .collect();
+    assert_eq!(bodies.len(), 2, "one model request per run");
+    let names = |body: &Value| -> Vec<String> {
+        body["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|t| t["function"]["name"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let disabled = names(&bodies[0]);
+    assert!(
+        !disabled.iter().any(|n| n == "task"),
+        "max_depth = 0 must leave task out of the model's tools: {disabled:?}"
+    );
+    let defaulted = names(&bodies[1]);
+    assert!(
+        defaulted.iter().any(|n| n == "task"),
+        "the default max_depth = 2 must offer task: {defaulted:?}"
+    );
+}

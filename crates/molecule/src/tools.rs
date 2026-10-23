@@ -53,6 +53,17 @@ pub fn builtin_names(bash_only: bool) -> &'static [&'static str] {
     }
 }
 
+/// The names advertised for an action space, plus the `task` tool when the run
+/// may still spawn subagents (`spawn-depth-remaining > 0`). This is the single
+/// gate for subagent availability: depth 0 means the model never sees the tool.
+pub fn advertised_names(bash_only: bool, spawn_depth_remaining: u32) -> Vec<&'static str> {
+    let mut names = builtin_names(bash_only).to_vec();
+    if crate::task::task_tool_spec(spawn_depth_remaining).is_some() {
+        names.push(crate::task::TASK);
+    }
+    names
+}
+
 /// Built-in tool names the dispatcher runs under an action space. This is wider
 /// than `builtin_names` for the `bash` space, where a call to `read_file` or
 /// `grep` must run rather than be refused as an unknown tool.
@@ -322,6 +333,23 @@ mod tests {
         assert!(!is_builtin_read_only(WRITE_FILE));
         assert!(!is_builtin_read_only(EDIT_FILE));
         assert!(!is_builtin_read_only("embedder_tool"));
+    }
+
+    #[test]
+    fn test_advertised_names_add_task_only_above_zero_depth() {
+        assert_eq!(
+            advertised_names(false, 0),
+            builtin_names(false).to_vec(),
+            "depth 0 hides the task tool"
+        );
+        let with_task = advertised_names(false, 2);
+        assert_eq!(with_task.len(), builtin_names(false).len() + 1);
+        assert!(with_task.contains(&crate::task::TASK));
+        let bash_with_task = advertised_names(true, 2);
+        assert!(
+            bash_with_task.contains(&crate::task::TASK),
+            "subagents work in every action space"
+        );
     }
 
     #[test]

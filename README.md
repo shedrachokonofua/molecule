@@ -43,6 +43,10 @@ Node, a browser or native tools are a poor fit.
   `git` (libgit2), coreutils (uutils), `rg`, `jq`, `python3`, `sqlite3`.
 - **wasmCloud plugin** — run agents on wasmCloud host groups.
 
+Subagents share one compiled component and prepared linker, then execute in
+fresh stores with separate memory and workspace limits. A queued child does
+not compile or instantiate before it acquires an execution slot.
+
 ```sh
 # planned
 molecule run --model https://api.example.com/v1 --workspace ./repo \
@@ -77,6 +81,31 @@ interfaces; it knows nothing about who implements them.
 | `molecule:tools` | optional embedder-provided tools (e.g. MCP) |
 | `molecule:policy` | allow, deny or ask before each tool call |
 | `molecule:git` | git remote access with embedder-held credentials |
+
+## Subagents
+
+The stock agent exposes `task` while its remaining spawn depth is positive.
+Configure the CLI's policy in its TOML config:
+
+```toml
+[subagents]
+max_depth = 2
+max_concurrency = 4
+```
+
+These are the defaults. Each child runs in a fresh store, inherits one less
+depth, and shares its parent's remaining deadline, including while awaiting
+host providers or a concurrency slot. Completed child model turns are charged
+to every ancestor immediately, even if a child is later canceled. Sibling
+spawns beyond the concurrency limit queue; canceling a parent stops its descendants.
+
+Sequential tasks share `/work` by default; parallel tasks default to read-only.
+A task can explicitly request `shared`, `read-only`, or an empty `scratch`
+workspace, and an optional subpath can only narrow its access. Read-only
+subpaths must already exist; narrowing cannot create directories. Child events
+carry paths such as `root/child-1`. Embedders set the same limits through
+`HostConfig::spawn_policy`; cloned registries reuse compiled agent binaries,
+but every execution keeps its own store and workspace.
 
 ## What the spikes proved
 

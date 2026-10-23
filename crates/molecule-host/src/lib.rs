@@ -4,6 +4,7 @@ pub mod linker;
 pub mod process;
 pub mod registry;
 pub mod run;
+pub mod spawn;
 pub mod testing;
 pub mod workspace;
 

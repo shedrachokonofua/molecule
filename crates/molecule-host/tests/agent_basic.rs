@@ -77,6 +77,10 @@ fn text_turn(text: &str) -> ScriptedTurn {
         deltas: Vec::new(),
         tool_calls: Vec::new(),
         text: text.to_string(),
+        usage: molecule_host::hooks::Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+        },
     }
 }
 
@@ -89,6 +93,10 @@ fn call_turn(name: &str, args_json: &str) -> ScriptedTurn {
             args_json: args_json.to_string(),
         }],
         text: String::new(),
+        usage: molecule_host::hooks::Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+        },
     }
 }
 
@@ -287,6 +295,10 @@ async fn test_deltas_stream_and_are_delivered_before_the_run_finishes() -> anyho
         }],
         tool_calls: Vec::new(),
         text: "streamed".into(),
+        usage: molecule_host::hooks::Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+        },
     };
     let model = ScriptedModel::new(vec![streamed]);
     let host = host_with(model.clone())?;
@@ -299,7 +311,7 @@ async fn test_deltas_stream_and_are_delivered_before_the_run_finishes() -> anyho
     );
     let mut events = handle.events();
     let first_delta = loop {
-        match events.next().await {
+        match events.next().await.map(|tagged| tagged.event) {
             Some(Event::Delta(d)) => break d,
             Some(_) => continue,
             None => anyhow::bail!("the event stream ended before any delta arrived"),
@@ -445,7 +457,7 @@ async fn test_bash_space_with_plan_emits_plan_and_runs_shell() -> anyhow::Result
     let handle = host.run_agent(&bytes, workspace_in(dir.path()), req);
     let mut events = handle.events();
     let mut saw_plan = false;
-    while let Some(event) = events.next().await {
+    while let Some(event) = events.next().await.map(|tagged| tagged.event) {
         if matches!(&event, Event::Plan(p) if p == "1. list files") {
             saw_plan = true;
         }
