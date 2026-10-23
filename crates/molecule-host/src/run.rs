@@ -316,10 +316,16 @@ pub(crate) async fn execute_agent(
         deadline_at,
         cancel_flag,
     } = execution;
-    let _ = run_state.agent_component.set(component.clone());
-    let mut linker = Linker::<AgentStoreState>::new(engine);
-    add_wasi_to_linker(&mut linker)?;
-    add_to_linker(&mut linker, |s| s.run_state.clone())?;
+    let component = run_state
+        .registry
+        .agent_component()
+        .get_or_init(|| component.clone());
+    let linker = run_state.registry.agent_linker().get_or_init(|| {
+        let mut linker = Linker::<AgentStoreState>::new(engine);
+        add_wasi_to_linker(&mut linker).expect("wasi linker");
+        add_to_linker(&mut linker, |s| s.run_state.clone()).expect("molecule linker");
+        linker
+    });
 
     let mut builder = WasiCtxBuilder::new();
     let effective_skills = skills_dir.as_deref().or_else(|| workspace.skills_dir());
@@ -352,7 +358,11 @@ pub(crate) async fn execute_agent(
         ))
     });
 
-    let agent = bindings::Agent::instantiate_async(&mut store, component, &linker).await?;
+    let agent = bindings::Agent::instantiate_pre(
+        &mut store,
+        &linker.instantiate_pre(component)?,
+    )
+    .await?;
     let run_res = agent
         .molecule_agent_run()
         .call_run(&mut store, &request)

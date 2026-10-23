@@ -43,9 +43,9 @@ Node, a browser or native tools are a poor fit.
   `git` (libgit2), coreutils (uutils), `rg`, `jq`, `python3`, `sqlite3`.
 - **wasmCloud plugin** — run agents on wasmCloud host groups.
 
-Subagents reuse their parent's compiled component (or a named registry agent)
-but execute in fresh stores with separate memory and workspace limits. Queued
-children do not recompile the component before acquiring an execution slot.
+Subagents share one compiled component and prepared linker, then execute in
+fresh stores with separate memory and workspace limits. A queued child does
+not compile or instantiate before it acquires an execution slot.
 
 ```sh
 # planned

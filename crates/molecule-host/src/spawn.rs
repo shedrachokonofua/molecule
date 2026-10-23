@@ -156,7 +156,8 @@ pub async fn spawn_child(
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown agent `{name}`"))?,
         None => parent
-            .agent_component
+            .registry
+            .agent_component()
             .get()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("parent agent component is not initialized"))?,

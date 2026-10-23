@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use wasmtime::Engine;
-use wasmtime::component::Component;
+use wasmtime::component::{Component, Linker};
 
 use crate::limits::EpochTicker;
 
@@ -14,6 +15,8 @@ pub struct Registry {
     components: HashMap<String, Component>,
     names: Vec<String>,
     _ticker: Arc<EpochTicker>,
+    agent_component: Arc<OnceLock<Component>>,
+    agent_linker: Arc<OnceLock<Linker<crate::run::AgentStoreState>>>,
 }
 
 /// Rejects engines without epoch interruption: every store the host builds sets an epoch
@@ -41,6 +44,8 @@ impl Registry {
             components: HashMap::new(),
             names: Vec::new(),
             _ticker: ticker,
+            agent_component: Arc::new(OnceLock::new()),
+            agent_linker: Arc::new(OnceLock::new()),
         })
     }
 
@@ -72,6 +77,8 @@ impl Registry {
                 components,
                 names,
                 _ticker: ticker,
+                agent_component: Arc::new(OnceLock::new()),
+                agent_linker: Arc::new(OnceLock::new()),
             });
         }
 
@@ -137,6 +144,8 @@ impl Registry {
             components,
             names,
             _ticker: ticker,
+            agent_component: Arc::new(OnceLock::new()),
+            agent_linker: Arc::new(OnceLock::new()),
         })
     }
 
@@ -159,6 +168,14 @@ impl Registry {
 
     pub fn names(&self) -> Vec<String> {
         self.names.clone()
+    }
+
+    pub(crate) fn agent_component(&self) -> &OnceLock<Component> {
+        &self.agent_component
+    }
+
+    pub(crate) fn agent_linker(&self) -> &OnceLock<Linker<crate::run::AgentStoreState>> {
+        &self.agent_linker
     }
 }
 
