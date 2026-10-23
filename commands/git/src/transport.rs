@@ -63,11 +63,13 @@ impl Read for Stream {
                 return Ok(0);
             }
             match self.connection.read().map_err(io::Error::other)? {
-                Some(chunk) => {
+                Some(chunk) if !chunk.is_empty() => {
                     self.pending = chunk;
                     self.offset = 0;
                 }
-                None => {
+                // A legal empty chunk carries no bytes; treat it as end of
+                // stream (as the prior transport did) or read() would spin.
+                _ => {
                     self.connection.finish().map_err(io::Error::other)?;
                     self.done = true;
                 }
