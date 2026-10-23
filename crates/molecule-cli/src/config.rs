@@ -34,17 +34,9 @@ impl Default for Subagents {
 
 /// One `[[git.remotes]]` entry after the file has been read and its
 /// `token_env` resolved. The secret itself never lives in the config file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitRemotes {
     pub policies: Vec<GitRemotePolicy>,
-}
-
-impl Default for GitRemotes {
-    fn default() -> Self {
-        Self {
-            policies: Vec::new(),
-        }
-    }
 }
 
 /// The model dialect spoken at `url`.
