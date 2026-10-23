@@ -210,21 +210,13 @@ impl GitRemotes {
 }
 
 /// An allowlist prefix is a scheme, an authority and optionally a path.
-/// Anything else (`git@host:path`, a bare host, a `git://` URL) is rejected
-/// at load so a typo cannot widen what the hook will later match.
+/// Anything else (`git@host:path`, a bare host, a `git://` URL, userinfo, a
+/// query) is rejected at load so a typo cannot widen what the hook will
+/// later match. The parser is the same one the hook matches against.
 fn validate_url_prefix(prefix: &str) -> anyhow::Result<()> {
-    let rest = prefix
-        .strip_prefix("https://")
-        .or_else(|| prefix.strip_prefix("http://"))
-        .ok_or_else(|| anyhow::anyhow!("git remote url `{prefix}` must be an http(s) prefix"))?;
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.contains(' ') {
-        anyhow::bail!("git remote url `{prefix}` must be an http(s) prefix without userinfo");
-    }
-    if prefix.contains('?') || prefix.contains('#') {
-        anyhow::bail!("git remote url `{prefix}` must not contain a query or fragment");
-    }
-    Ok(())
+    crate::git::parse_http_url(prefix).map(|_| ()).map_err(|e| {
+        anyhow::anyhow!("git remote url `{prefix}` must be an http(s) prefix: {e:#}")
+    })
 }
 
 /// Parses the config file at `path`, or the user default when `path` is
