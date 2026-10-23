@@ -155,6 +155,11 @@ impl Upstream {
 
     /// Advance the seed's `master` by one commit and publish it.
     fn advance(&self, message: &str) -> anyhow::Result<String> {
+        native_ok(
+            &self.seed,
+            &["fetch", "-q", self.bare.to_str().expect("utf-8"), "master"],
+        );
+        native_ok(&self.seed, &["merge", "--ff-only", "FETCH_HEAD"]);
         append_commit(&self.seed, message)?;
         native_ok(
             &self.seed,
@@ -275,7 +280,7 @@ impl GitConnection for NativeConnection {
     async fn read(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
         // A fresh action reads the advertisement first: native
         // `git <svc> --stateless-rpc --advertise-refs`.
-        if !self.advertisement_served {
+        if !self.advertisement_served && self.request.is_empty() {
             self.advertisement_served = true;
             self.record()[self.record_index].advertised = true;
             return Ok(Some(native_ok_stdin(
@@ -330,15 +335,15 @@ fn parse_request(request: &[u8]) -> (HashSet<String>, HashSet<String>) {
             _ => break,
         };
         let payload = String::from_utf8_lossy(&rest[4..len]).into_owned();
-        if let Some(oids) = payload.strip_prefix("have ") {
-            if let Some(oid) = oids.split_whitespace().next() {
-                haves.insert(oid.to_string());
-            }
+        if let Some(oids) = payload.strip_prefix("have ")
+            && let Some(oid) = oids.split_whitespace().next()
+        {
+            haves.insert(oid.to_string());
         }
-        if let Some(oids) = payload.strip_prefix("want ") {
-            if let Some(oid) = oids.split_whitespace().next() {
-                wants.insert(oid.to_string());
-            }
+        if let Some(oids) = payload.strip_prefix("want ")
+            && let Some(oid) = oids.split_whitespace().next()
+        {
+            wants.insert(oid.to_string());
         }
         rest = &rest[len..];
     }
