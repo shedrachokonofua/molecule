@@ -215,7 +215,9 @@ mod tests {
             let mut store = wasmtime::Store::new(registry.engine(), ());
             store.set_epoch_deadline(10_000);
             let linker = wasmtime::component::Linker::new(registry.engine());
-            let instance = linker.instantiate(&mut store, &component).expect("instance");
+            let instance = linker
+                .instantiate(&mut store, &component)
+                .expect("instance");
             let function = instance
                 .get_typed_func::<(), (i32,)>(&mut store, "value")
                 .expect("value export");
