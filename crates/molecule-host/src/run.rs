@@ -324,7 +324,9 @@ pub(crate) async fn execute_agent(
         let mut linker = Linker::<AgentStoreState>::new(engine);
         add_wasi_to_linker(&mut linker).expect("wasi linker");
         add_to_linker(&mut linker, |s| s.run_state.clone()).expect("molecule linker");
-        linker.instantiate_pre(component).expect("agent pre-instantiation")
+        linker
+            .instantiate_pre(component)
+            .expect("agent pre-instantiation")
     });
 
     let mut builder = WasiCtxBuilder::new();
