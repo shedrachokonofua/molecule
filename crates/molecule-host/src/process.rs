@@ -21,7 +21,7 @@ mod git_bindings {
         world: "git-imports",
         imports: { default: async },
         with: {
-            "molecule:git/remote/connection": super::GitConnectionResource,
+            "molecule:git/remote@0.1.0/connection": super::GitConnectionResource,
         },
     });
 }
