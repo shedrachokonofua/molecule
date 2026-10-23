@@ -303,15 +303,14 @@ impl GitConnection for NativeConnection {
             return Ok(None);
         }
         // The bytes written before this read are one stateless POST. Native
-        // `git <svc> --stateless-rpc` answers it; the response waits for the
-        // next read so this one is the end of the request stream.
+        // `git <svc> --stateless-rpc` answers it on this same stream.
         let request = std::mem::take(&mut self.request);
         let (haves, wants) = parse_request(&request);
-        self.response = Some(native_ok_stdin(
+        let response = native_ok_stdin(
             &self.backend.repo,
             &[self.service, "--stateless-rpc", "."],
             &request,
-        ));
+        );
         {
             let mut records = self.record();
             let record = &mut records[self.record_index];
@@ -319,7 +318,7 @@ impl GitConnection for NativeConnection {
             record.haves.extend(haves);
             record.wants.extend(wants);
         }
-        Ok(None)
+        Ok(Some(response))
     }
 
     async fn finish(&mut self) -> anyhow::Result<()> {
