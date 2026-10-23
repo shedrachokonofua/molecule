@@ -358,11 +358,8 @@ pub(crate) async fn execute_agent(
         ))
     });
 
-    let agent = bindings::Agent::instantiate_pre(
-        &mut store,
-        &linker.instantiate_pre(component)?,
-    )
-    .await?;
+    let agent =
+        bindings::Agent::instantiate_pre(&mut store, &linker.instantiate_pre(component)?).await?;
     let run_res = agent
         .molecule_agent_run()
         .call_run(&mut store, &request)
