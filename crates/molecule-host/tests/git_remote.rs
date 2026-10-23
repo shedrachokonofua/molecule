@@ -336,7 +336,12 @@ fn parse_request(request: &[u8]) -> (HashSet<String>, HashSet<String>) {
             .ok()
             .and_then(|s| usize::from_str_radix(s, 16).ok())
         {
-            Some(0) => break,
+            // A flush ends a section; negotiation posts wants, a flush,
+            // then haves, another flush and `done` in one request.
+            Some(0) => {
+                rest = &rest[4..];
+                continue;
+            }
             Some(n) if n >= 4 && n <= rest.len() => n,
             _ => break,
         };
