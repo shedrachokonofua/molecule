@@ -311,7 +311,9 @@ mod tests {
         assert_ne!(scratch.root(), parent.root());
         assert!(scratch.root().starts_with(held.path()));
 
-        assert!(child_workspace(&parent, WitWorkspaceMode::ReadOnly, Some("missing/deep")).is_err());
+        assert!(
+            child_workspace(&parent, WitWorkspaceMode::ReadOnly, Some("missing/deep")).is_err()
+        );
         assert!(!dir.path().join("missing").exists());
         std::fs::create_dir(dir.path().join("nested")).expect("existing subdirectory");
         let (narrowed, _) =

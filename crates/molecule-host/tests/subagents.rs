@@ -741,7 +741,10 @@ async fn test_cancelling_the_parent_stops_a_child_in_flight() {
         .await
         .expect("a canceled parent must not wait out a grandchild")
         .expect("parent run");
-    assert_eq!(outcome.usage.input_tokens, 7, "retain the aborted child's billed turn");
+    assert_eq!(
+        outcome.usage.input_tokens, 7,
+        "retain the aborted child's billed turn"
+    );
     assert_eq!(outcome.usage.output_tokens, 3);
     // The held child is aborted with the parent, so releasing it now must not
     // resume it: only a still-live task could wake and reach this notify.
@@ -1083,29 +1086,48 @@ async fn test_child_deadline_drops_stalled_import_and_releases_permit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = HostConfig::new(registry.clone())
         .model_provider(Arc::new(model))
-        .spawn_policy(SpawnPolicy { max_depth: 2, max_concurrency: 1 });
+        .spawn_policy(SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 1,
+        });
     let parent = Arc::new(molecule_host::linker::RunState::from_config(
-        &config, workspace_in(dir.path()), "root",
+        &config,
+        workspace_in(dir.path()),
+        "root",
     ));
-    parent.agent_component.set(registry.component_from_bytes(&bytes).expect("component"))
+    parent
+        .agent_component
+        .set(registry.component_from_bytes(&bytes).expect("component"))
         .expect("parent component");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let child = molecule_host::spawn::spawn_child(
         &parent,
         molecule_host::bindings::molecule::agent::spawn::SpawnRequest {
             description: "stalled import".to_string(),
-            prompt: "stalled".to_string(), agent: None, workspace: None, subpath: None,
+            prompt: "stalled".to_string(),
+            agent: None,
+            workspace: None,
+            subpath: None,
         },
-        deadline, 1,
-    ).await.expect("spawn");
-    tokio::time::timeout(Duration::from_secs(4), started.notified()).await
+        deadline,
+        1,
+    )
+    .await
+    .expect("spawn");
+    tokio::time::timeout(Duration::from_secs(4), started.notified())
+        .await
         .expect("child reached host import before deadline");
     assert_eq!(parent.concurrency.available_permits(), 0);
-    let error = tokio::time::timeout(Duration::from_secs(8), child.wait()).await
+    let error = tokio::time::timeout(Duration::from_secs(8), child.wait())
+        .await
         .expect("child must stop without reaching the parent's host deadline")
         .expect_err("stalled child must expire");
     assert!(error.contains("deadline"), "{error}");
     assert_eq!(parent.concurrency.available_permits(), 1);
     release.notify_one();
-    assert!(tokio::time::timeout(Duration::from_millis(100), resumed.notified()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), resumed.notified())
+            .await
+            .is_err()
+    );
 }
