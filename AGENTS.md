@@ -21,9 +21,9 @@ persists for the session, so `target/` and `.tools/` stay warm. Push first.
 The GitLab pipeline (`.gitlab-ci.yml`) is the merge gate; it runs the same
 commands.
 
-## Known gap
+## Command cwd
 
-Until the git-remote task lands its host fix, command components resolve
-relative paths against `/` instead of `CommandSpec.cwd`. Tests that run
-command components use absolute `/work/...` paths and do not work around the
-gap elsewhere.
+Command components resolve relative paths through a `.` preopen of
+`CommandSpec.cwd` (`/work` or `/work/<rel>`), taken from the workspace's held
+directory. `getcwd` still reports `/`: wasi-libc ignores `initial-cwd`. A cwd
+outside `/work` is rejected.

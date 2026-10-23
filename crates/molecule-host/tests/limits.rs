@@ -997,6 +997,95 @@ fn test_missing_skills_dir_fails_preopen_closed() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Relative guest paths follow `CommandSpec.cwd` through the `.` preopen.
+/// Removing that preopen makes both assertions fail: wasi-libc resolves them
+/// against `/`, and `initial-cwd` does not change that.
+#[tokio::test]
+async fn test_relative_paths_follow_command_cwd() -> anyhow::Result<()> {
+    use molecule_host::process::{OutputChunk, run_command_with_options, spawn_command};
+
+    let temp_build = tempfile::tempdir()?;
+    let src_path = temp_build.path().join("main.rs");
+    let wasm_path = temp_build.path().join("cat_rel.wasm");
+    std::fs::write(
+        &src_path,
+        r#"
+fn main() {
+    let path = std::env::args().nth(1).expect("path argument");
+    match std::fs::read(&path) {
+        Ok(bytes) => std::io::Write::write_all(&mut std::io::stdout(), &bytes).expect("stdout"),
+        Err(_) => std::process::exit(1),
+    }
+}
+"#,
+    )?;
+    let status = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "--target", "wasm32-wasip2", "-o"])
+        .arg(&wasm_path)
+        .arg(&src_path)
+        .status()?;
+    assert!(status.success(), "failed to compile wasm32-wasip2 cat_rel");
+
+    let temp_reg = tempfile::tempdir()?;
+    std::fs::write(temp_reg.path().join("cat_rel.wasm"), std::fs::read(&wasm_path)?)?;
+    let registry = Registry::load(temp_reg.path())?;
+
+    let temp_work = tempfile::tempdir()?;
+    std::fs::write(temp_work.path().join("README.md"), b"root readme\n")?;
+    std::fs::create_dir_all(temp_work.path().join("sub"))?;
+    std::fs::write(temp_work.path().join("sub/README.md"), b"sub readme\n")?;
+    let ws = Workspace::new(temp_work.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let root_spec = CommandSpec {
+        cwd: "/work".to_string(),
+        ..CommandSpec::new("cat_rel", ["README.md"])
+    };
+    let sub_spec = CommandSpec {
+        cwd: "/work/sub".to_string(),
+        ..CommandSpec::new("cat_rel", ["README.md"])
+    };
+
+    let root_out =
+        run_command_with_options(&registry, &ws, &root_spec, &Limits::default(), None).await?;
+    assert_eq!(
+        root_out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&root_out.stderr)
+    );
+    assert_eq!(root_out.stdout, b"root readme\n");
+
+    let sub_out =
+        run_command_with_options(&registry, &ws, &sub_spec, &Limits::default(), None).await?;
+    assert_eq!(
+        sub_out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&sub_out.stderr)
+    );
+    assert_eq!(sub_out.stdout, b"sub readme\n");
+
+    for spec in [&root_spec, &sub_spec] {
+        let expect = if spec.cwd == "/work" {
+            b"root readme\n".as_slice()
+        } else {
+            b"sub readme\n".as_slice()
+        };
+        let mut child = spawn_command(&registry, &ws, spec, &Limits::default(), None);
+        let mut stdout = Vec::new();
+        while let Some(chunk) = child.read().await {
+            if let OutputChunk::Stdout(bytes) = chunk {
+                stdout.extend_from_slice(&bytes);
+            }
+        }
+        let code = child.wait().await;
+        assert_eq!(code, 0, "spawn cwd {} failed", spec.cwd);
+        assert_eq!(stdout, expect, "spawn cwd {}", spec.cwd);
+    }
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_cancel_from_non_runtime_thread_still_hard_kills_run() -> anyhow::Result<()> {
     let temp_reg = tempfile::tempdir()?;
