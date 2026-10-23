@@ -17,6 +17,9 @@ variables:
   STORAGE_DRIVER: "vfs"
   BUILDAH_FORMAT: "docker"
 
+# Check/test jobs run in the image build:ci just built for this commit.
+image: $CI_REGISTRY_IMAGE/ci:$CI_COMMIT_SHA
+
 # Merge request pipelines (Cicada's lander starts one per reviewed head;
 # writers push with `-o ci.skip`), the default branch and tags.
 workflow:
