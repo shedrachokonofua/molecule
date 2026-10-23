@@ -222,7 +222,6 @@ mod tests {
                 .get_typed_func::<(), (i32,)>(&mut store, "value")
                 .expect("value export");
             assert_eq!(function.call(&mut store, ()).expect("call"), (expected,));
-            function.post_return(&mut store).expect("post return");
         }
     }
 
