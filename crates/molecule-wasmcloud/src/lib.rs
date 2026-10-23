@@ -129,7 +129,7 @@ impl HostPlugin for MoleculePlugin {
     fn id(&self) -> &'static str { "molecule" }
     fn world(&self) -> WitWorld {
         WitWorld {
-            imports: ["molecule:model/chat@0.1.0", "molecule:process/spawn@0.1.0", "molecule:policy/check@0.1.0", "molecule:agent/events@0.1.0", "molecule:agent/control@0.1.0", "molecule:agent/spawn@0.1.0", "molecule:tools/call@0.1.0"].into_iter().map(WitInterface::from).collect(),
+            imports: ["molecule:model/types,chat@0.1.0", "molecule:process/spawn@0.1.0", "molecule:policy/check@0.1.0", "molecule:agent/types,events,control,spawn@0.1.0", "molecule:tools/call@0.1.0"].into_iter().map(WitInterface::from).collect(),
             exports: [WitInterface::from(RUN)].into_iter().collect(),
         }
     }
