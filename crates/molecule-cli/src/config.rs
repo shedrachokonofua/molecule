@@ -214,9 +214,9 @@ impl GitRemotes {
 /// query) is rejected at load so a typo cannot widen what the hook will
 /// later match. The parser is the same one the hook matches against.
 fn validate_url_prefix(prefix: &str) -> anyhow::Result<()> {
-    crate::git::parse_http_url(prefix).map(|_| ()).map_err(|e| {
-        anyhow::anyhow!("git remote url `{prefix}` must be an http(s) prefix: {e:#}")
-    })
+    crate::git::parse_http_url(prefix)
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("git remote url `{prefix}` must be an http(s) prefix: {e:#}"))
 }
 
 /// Parses the config file at `path`, or the user default when `path` is

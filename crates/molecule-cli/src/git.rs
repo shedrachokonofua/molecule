@@ -277,7 +277,6 @@ fn service_name(service: GitService) -> &'static str {
     }
 }
 
-
 /// Where a connection is in its one stateless exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
