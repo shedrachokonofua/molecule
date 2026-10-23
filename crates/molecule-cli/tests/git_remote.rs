@@ -111,6 +111,47 @@ async fn allowlisted_fetch_sends_the_header_credential_and_posts_once() {
 }
 
 #[tokio::test]
+async fn canonical_parent_segments_cannot_escape_the_credential_prefix() {
+    let server = MockServer::start().await;
+    let remote = hook(vec![policy(&format!("{}/org/", server.uri()), Some(TOKEN))]);
+    for parent in ["..", "%2e%2e", "%2E%2e", ".%2e", "%2e."] {
+        let url = format!("{}/org/{parent}/outside.git", server.uri());
+        match remote.connect(&url, GitService::UploadPack).await {
+            Err(_) => {}
+            Ok(mut connection) => {
+                // Exercise the HTTP path too: an accidentally accepted URL
+                // must leave observable evidence at the receiving server.
+                let _ = connection.read().await;
+                panic!("accepted path escaping /org/: {url}");
+            }
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let adv = advertisement("git-upload-pack");
+    Mock::given(method("GET"))
+        .and(path("/org/repo.git/info/refs"))
+        .and(header("authorization", BASIC))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/x-git-upload-pack-advertisement")
+                .set_body_bytes(adv.clone()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut connection = remote
+        .connect(
+            &format!("{}/org/nested/%2e%2e/repo.git", server.uri()),
+            GitService::UploadPack,
+        )
+        .await
+        .unwrap();
+    assert_eq!(connection.read().await.unwrap(), Some(adv));
+    connection.finish().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_url_outside_the_allowlist_never_reaches_the_server() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

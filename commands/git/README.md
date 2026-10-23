@@ -42,6 +42,10 @@ an HTTP hook from `[[git.remotes]]` (see the repository README): each entry
 is a URL prefix, and an optional `token_env` is sent only as an
 `Authorization` header held by the host. Without a configured hook
 the default policy denies every connection.
+The CLI checks canonical URLs using the HTTP client's URL parser, including
+percent-encoded parent-segment normalization, before selecting credentials.
+The canonical origin must match and the path must stay at or beneath the
+configured prefix; redirects are not followed.
 
 Author and committer come from `GIT_AUTHOR_*` and `GIT_COMMITTER_*`, including
 dates in unix-seconds or ISO 8601 form. Hooks never run.

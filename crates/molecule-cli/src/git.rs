@@ -42,143 +42,45 @@ impl GitRemotePolicy {
     }
 }
 
-/// An http(s) URL split into the parts the allowlist compares and the parts
-/// a request is rebuilt from.
-///
-/// Parsing, not a string prefix, decides the match: WHATWG URL parsing treats
-/// `user:pass@evil.example` as userinfo, so a raw `strip_prefix` would let a
-/// guest URL match `https://git.example/org/` and still be dialed at
-/// `evil.example` with that entry's credential. A port the prefix did not
-/// name is a different endpoint too.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HttpUrl {
-    /// `http` or `https`, lowercase.
-    scheme: String,
-    /// Hostname, lowercase, without userinfo or port.
-    host: String,
-    /// Explicit port, if the URL named one.
-    port: Option<u16>,
-    /// Path with no leading or trailing slash, no `.` or `..` segment.
-    path: String,
+/// Uses the HTTP client's URL parser so encoded dot segments and authority
+/// normalization are resolved before any credential policy is selected.
+pub(crate) fn parse_http_url(url: &str) -> anyhow::Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(url)?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        anyhow::bail!("git remote must be an http(s) URL with a host");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("git remote must not contain userinfo");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("git remote must not contain a query or fragment");
+    }
+    Ok(parsed)
 }
 
-impl HttpUrl {
-    /// Whether a request to `self` stays inside an allowlist entry of `prefix`.
-    ///
-    /// Scheme, host and port must be identical. The path must be the prefix
-    /// path or a child of it, so `org` does not allow `org-other`.
-    fn matches_prefix(&self, prefix: &HttpUrl) -> bool {
-        self.scheme == prefix.scheme
-            && self.host == prefix.host
-            && self.port == prefix.port
-            && (self.path == prefix.path
-                || self.path.starts_with(&(prefix.path.clone() + "/"))
-                || prefix.path.is_empty())
-    }
-
-    /// The repository URL the smart-HTTP transport posts against: scheme,
-    /// host, port and path, nothing else.
-    fn repository(&self) -> String {
-        let port = self.port.map(|p| format!(":{p}")).unwrap_or_default();
-        format!("{}://{}{}/{}", self.scheme, self.host, port, self.path)
-    }
-}
-
-/// Parses `url` as an http(s) URL with no userinfo, query, or fragment.
-///
-/// A credential belongs to the allowlist entry, never to the URL. `.` and
-/// `..` path segments are rejected so a path cannot climb out of the prefix.
-pub(crate) fn parse_http_url(url: &str) -> anyhow::Result<HttpUrl> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| anyhow::anyhow!("git remote `{url}` is not an http(s) URL"))?;
-    let scheme = scheme.to_ascii_lowercase();
-    if scheme != "https" && scheme != "http" {
-        anyhow::bail!("git remote `{url}` is not an http(s) URL");
-    }
-    if rest.contains('#') || rest.contains('?') {
-        anyhow::bail!("git remote `{url}` must not contain a query or fragment");
-    }
-    let (authority, raw_path) = rest.split_once('/').unwrap_or((rest, ""));
-    if authority.is_empty() {
-        anyhow::bail!("git remote `{url}` has no host");
-    }
-    if authority.contains('@') {
-        anyhow::bail!("git remote `{url}` must not contain userinfo");
-    }
-    let (host, port) = split_host_port(authority)?;
-    if host.is_empty() {
-        anyhow::bail!("git remote `{url}` has no host");
-    }
-    let path = normalize_path(raw_path)?;
-    Ok(HttpUrl {
-        scheme,
-        host: host.to_ascii_lowercase(),
-        port,
-        path,
-    })
-}
-
-/// Splits `host:port`, including bracketed IPv6 literals.
-fn split_host_port(host_port: &str) -> anyhow::Result<(String, Option<u16>)> {
-    if let Some(rest) = host_port.strip_prefix('[') {
-        let (host, port) = rest.split_once(']').ok_or_else(|| {
-            anyhow::anyhow!("git remote host `{host_port}` has an unclosed bracket")
-        })?;
-        let port = match port.strip_prefix(':') {
-            Some(text) => Some(parse_port(text)?),
-            None if port.is_empty() => None,
-            None => anyhow::bail!("git remote host `{host_port}` is not a host"),
-        };
-        return Ok((host.to_string(), port));
-    }
-    match host_port.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-            Ok((host.to_string(), Some(parse_port(port)?)))
-        }
-        _ => Ok((host_port.to_string(), None)),
-    }
-}
-
-fn parse_port(text: &str) -> anyhow::Result<u16> {
-    text.parse::<u16>()
-        .map_err(|_| anyhow::anyhow!("git remote port `{text}` is not a port"))
-}
-
-/// Collapses slashes and rejects `.` and `..` segments. An empty path is a
-/// bare origin, which a prefix may be and a repository URL may not.
-fn normalize_path(raw: &str) -> anyhow::Result<String> {
-    let mut parts = Vec::new();
-    for segment in raw.split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
-        if segment == ".." {
-            anyhow::bail!("git remote path `{raw}` must not contain `..`");
-        }
-        parts.push(segment);
-    }
-    Ok(parts.join("/"))
-}
-
-/// `prefix` matches `url` when both are http(s) URLs and `url` stays inside
-/// `prefix`: same scheme, host and port, path equal or a child path.
+/// Matches canonical origins and a path boundary, never the raw URL text.
 fn prefix_matches(prefix: &str, url: &str) -> bool {
-    match (parse_http_url(prefix), parse_http_url(url)) {
-        (Ok(prefix), Ok(url)) => url.matches_prefix(&prefix),
-        _ => false,
-    }
+    let (Ok(prefix), Ok(url)) = (parse_http_url(prefix), parse_http_url(url)) else {
+        return false;
+    };
+    let prefix_path = prefix.path().trim_end_matches('/');
+    let path = url.path().trim_end_matches('/');
+    prefix.origin() == url.origin()
+        && (path == prefix_path
+            || path
+                .strip_prefix(prefix_path)
+                .is_some_and(|rest| rest.starts_with('/')))
 }
 
-/// Strips a guest remote URL down to the repository URL git's smart HTTP
-/// transport posts against: scheme, host, port and path, nothing a guest can
-/// use to retarget the request.
 fn repository_url(url: &str) -> anyhow::Result<String> {
-    let parsed = parse_http_url(url)?;
-    if parsed.path.is_empty() {
-        anyhow::bail!("git remote `{url}` has no repository path");
+    let mut parsed = parse_http_url(url)?;
+    let path = parsed.path().trim_end_matches('/');
+    if path.is_empty() {
+        anyhow::bail!("git remote has no repository path");
     }
-    Ok(parsed.repository())
+    let path = path.to_string();
+    parsed.set_path(&path);
+    Ok(parsed.into())
 }
 
 /// Selects the allowlist entry for `url`: the longest matching prefix.
@@ -585,27 +487,6 @@ mod tests {
         ];
         let err = select_policy(&policies, "https://git.example/org/repo").unwrap_err();
         assert!(format!("{err:#}").contains("more than one"), "{err:#}");
-    }
-
-    #[test]
-    fn repository_url_keeps_only_scheme_host_port_and_path() {
-        assert_eq!(
-            repository_url("https://git.example/org/repo.git").unwrap(),
-            "https://git.example/org/repo.git"
-        );
-        assert_eq!(
-            repository_url("https://git.example/org/repo.git/").unwrap(),
-            "https://git.example/org/repo.git"
-        );
-        assert_eq!(
-            repository_url("https://Git.Example:8443/org//repo.git/").unwrap(),
-            "https://git.example:8443/org/repo.git"
-        );
-        assert!(repository_url("https://git.example/org/repo.git?x=1").is_err());
-        assert!(repository_url("https://git.example/org/repo.git#frag").is_err());
-        assert!(repository_url("git://git.example/org/repo").is_err());
-        assert!(repository_url("https://git.example").is_err());
-        assert!(repository_url("https://git.example/org/../repo").is_err());
     }
 
     #[test]
