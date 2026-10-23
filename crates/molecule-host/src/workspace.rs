@@ -172,7 +172,13 @@ impl Workspace {
             Err(e) => anyhow::bail!("skills dir open failed: {e}"),
         };
         let fallback = self.skills_dir.clone().unwrap_or_default();
-        preopen_held(builder, skills_file, &fallback, "/skills", FsPerms::ReadOnly)
+        preopen_held(
+            builder,
+            skills_file,
+            &fallback,
+            "/skills",
+            FsPerms::ReadOnly,
+        )
     }
 }
 

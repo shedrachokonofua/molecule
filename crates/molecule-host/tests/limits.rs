@@ -1011,6 +1011,9 @@ async fn test_relative_paths_follow_command_cwd() -> anyhow::Result<()> {
         &src_path,
         r#"
 fn main() {
+    if std::env::args().nth(2).as_deref() == Some("deny-write") {
+        assert!(std::fs::write("cwd-write", b"forbidden").is_err());
+    }
     let path = std::env::args().nth(1).expect("path argument");
     match std::fs::read(&path) {
         Ok(bytes) => std::io::Write::write_all(&mut std::io::stdout(), &bytes).expect("stdout"),
@@ -1027,7 +1030,10 @@ fn main() {
     assert!(status.success(), "failed to compile wasm32-wasip2 cat_rel");
 
     let temp_reg = tempfile::tempdir()?;
-    std::fs::write(temp_reg.path().join("cat_rel.wasm"), std::fs::read(&wasm_path)?)?;
+    std::fs::write(
+        temp_reg.path().join("cat_rel.wasm"),
+        std::fs::read(&wasm_path)?,
+    )?;
     let registry = Registry::load(temp_reg.path())?;
 
     let temp_work = tempfile::tempdir()?;
@@ -1081,6 +1087,47 @@ fn main() {
         let code = child.wait().await;
         assert_eq!(code, 0, "spawn cwd {} failed", spec.cwd);
         assert_eq!(stdout, expect, "spawn cwd {}", spec.cwd);
+    }
+
+    let readonly = Workspace::new(temp_work.path().to_path_buf(), WorkspaceMode::ReadOnly);
+    for cwd in ["/work", "/work/sub"] {
+        let spec = CommandSpec {
+            cwd: cwd.to_string(),
+            ..CommandSpec::new("cat_rel", ["README.md", "deny-write"])
+        };
+        let out = run_command_with_options(&registry, &readonly, &spec, &Limits::default(), None)
+            .await?;
+        assert_eq!(out.code, 0, "read-only cwd {cwd}");
+        let mut child = spawn_command(&registry, &readonly, &spec, &Limits::default(), None);
+        while child.read().await.is_some() {}
+        assert_eq!(child.wait().await, 0, "read-only spawn cwd {cwd}");
+    }
+    assert!(!temp_work.path().join("cwd-write").exists());
+    assert!(!temp_work.path().join("sub/cwd-write").exists());
+
+    let outside = tempfile::tempdir()?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), temp_work.path().join("escape"))?;
+    for cwd in ["/", "/work-other", "/work/../outside", "/work/sub/..", "/work/escape"] {
+        let spec = CommandSpec {
+            cwd: cwd.to_string(),
+            ..root_spec.clone()
+        };
+        assert!(
+            run_command_with_options(&registry, &ws, &spec, &Limits::default(), None)
+                .await
+                .is_err(),
+            "accepted outside cwd {cwd}"
+        );
+        let mut child = spawn_command(&registry, &ws, &spec, &Limits::default(), None);
+        let mut stderr = Vec::new();
+        while let Some(chunk) = child.read().await {
+            if let OutputChunk::Stderr(bytes) = chunk {
+                stderr.extend_from_slice(&bytes);
+            }
+        }
+        assert_eq!(child.wait().await, 1, "accepted outside spawn cwd {cwd}");
+        assert!(String::from_utf8_lossy(&stderr).contains("wasi preopen error"));
     }
 
     Ok(())

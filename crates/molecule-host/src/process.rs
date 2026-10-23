@@ -447,7 +447,10 @@ fn preopen_cwd(
             anyhow::anyhow!("cwd `{cwd}` is outside the workspace: it must be /work or /work/<rel>")
         })?,
     };
-    if rel.split('/').any(|part| part.is_empty() || part == "." || part == "..") && !rel.is_empty()
+    if rel
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+        && !rel.is_empty()
     {
         anyhow::bail!("cwd `{cwd}` is outside the workspace");
     }
