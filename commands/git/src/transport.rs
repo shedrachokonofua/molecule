@@ -14,6 +14,7 @@ wit_bindgen::generate!({
     "#,
     world: "git-imports",
     path: "../../wit",
+    generate_all,
 });
 
 use self::molecule::git::remote::{self, Connection, Service as RemoteService};
