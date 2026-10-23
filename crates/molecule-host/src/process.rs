@@ -14,6 +14,88 @@ use crate::limits::{Limits, MemoryLimiter};
 use crate::registry::Registry;
 use crate::workspace::Workspace;
 
+mod git_bindings {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        inline: "package molecule:command-host; world git-imports { import molecule:git/remote@0.1.0; }",
+        world: "git-imports",
+        imports: { default: async },
+        with: {
+            "molecule:git/remote/connection": super::GitConnectionResource,
+        },
+    });
+}
+
+struct GitConnectionResource(Box<dyn crate::hooks::GitConnection>);
+
+impl git_bindings::molecule::git::remote::Host for CommandStoreState {
+    async fn connect(
+        &mut self,
+        url: String,
+        service: git_bindings::molecule::git::remote::Service,
+    ) -> Result<wasmtime::component::Resource<GitConnectionResource>, String> {
+        use crate::hooks::{GitRemote, GitService};
+        use git_bindings::molecule::git::remote::Service;
+        let service = match service {
+            Service::UploadPack => GitService::UploadPack,
+            Service::ReceivePack => GitService::ReceivePack,
+        };
+        let connection = crate::hooks::DefaultGitRemote
+            .connect(&url, service)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.table
+            .push(GitConnectionResource(connection))
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl git_bindings::molecule::git::remote::HostConnection for CommandStoreState {
+    async fn write(
+        &mut self,
+        connection: wasmtime::component::Resource<GitConnectionResource>,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
+        self.table.get_mut(&connection).map_err(|e| e.to_string())?
+            .0.write(data).await.map_err(|e| e.to_string())
+    }
+
+    async fn read(
+        &mut self,
+        connection: wasmtime::component::Resource<GitConnectionResource>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.table.get_mut(&connection).map_err(|e| e.to_string())?
+            .0.read().await.map_err(|e| e.to_string())
+    }
+
+    async fn finish(
+        &mut self,
+        connection: wasmtime::component::Resource<GitConnectionResource>,
+    ) -> Result<(), String> {
+        self.table.get_mut(&connection).map_err(|e| e.to_string())?
+            .0.finish().await.map_err(|e| e.to_string())
+    }
+
+    async fn drop(
+        &mut self,
+        connection: wasmtime::component::Resource<GitConnectionResource>,
+    ) -> wasmtime::Result<()> {
+        self.table.delete(connection)?;
+        Ok(())
+    }
+}
+
+impl wasmtime::component::HasData for CommandStoreState {
+    type Data<'a> = &'a mut Self;
+}
+
+fn add_command_imports(linker: &mut Linker<CommandStoreState>) -> anyhow::Result<()> {
+    crate::linker::add_wasi_to_linker(linker)?;
+    // The git command imports its resource even when executing local porcelain.
+    git_bindings::molecule::git::remote::add_to_linker::<_, CommandStoreState>(linker, |s| s)?;
+    Ok(())
+}
+
 // Re-export WIT OutputChunk
 pub use crate::bindings::molecule::process::spawn::OutputChunk;
 
@@ -200,7 +282,7 @@ pub async fn run_command_with_output_cap(
     set_command_deadline(&mut store, limits);
 
     let mut linker = Linker::<CommandStoreState>::new(registry.engine());
-    crate::linker::add_wasi_to_linker(&mut linker)?;
+    add_command_imports(&mut linker)?;
 
     let command =
         wasmtime_wasi::p2::bindings::Command::instantiate_async(&mut store, component, &linker)
@@ -544,7 +626,7 @@ pub fn spawn_command(
         set_command_deadline(&mut store, &limits);
 
         let mut linker = Linker::<CommandStoreState>::new(&engine);
-        if let Err(e) = crate::linker::add_wasi_to_linker(&mut linker) {
+        if let Err(e) = add_command_imports(&mut linker) {
             let mut msg = format!("linker error: {e}\n").into_bytes();
             msg.truncate(16 * 1024);
             if sender.try_send(OutputChunk::Stderr(msg)).is_err() {
