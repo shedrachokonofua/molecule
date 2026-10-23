@@ -76,12 +76,26 @@ pub fn pull(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     let branch = current_branch(&repo)?;
     let branch_name = branch.name()?.ok_or("branch name is not UTF-8")?;
     let config = repo.config()?;
-    let name = positional.first().copied().map(str::to_owned).or_else(|| {
-        config.get_string(&format!("branch.{branch_name}.remote")).ok()
-    }).ok_or("no upstream remote configured; specify a remote and branch")?;
-    let target = positional.get(1).copied().map(str::to_owned).or_else(|| {
-        config.get_string(&format!("branch.{branch_name}.merge")).ok()
-    }).ok_or("no upstream branch configured; specify a branch")?;
+    let name = positional
+        .first()
+        .copied()
+        .map(str::to_owned)
+        .or_else(|| {
+            config
+                .get_string(&format!("branch.{branch_name}.remote"))
+                .ok()
+        })
+        .ok_or("no upstream remote configured; specify a remote and branch")?;
+    let target = positional
+        .get(1)
+        .copied()
+        .map(str::to_owned)
+        .or_else(|| {
+            config
+                .get_string(&format!("branch.{branch_name}.merge"))
+                .ok()
+        })
+        .ok_or("no upstream branch configured; specify a branch")?;
     let mut remote = repo.find_remote(&name)?;
     remote.fetch(&[target.as_str()], None, None)?;
     let fetched = repo.find_reference("FETCH_HEAD")?;
@@ -117,8 +131,14 @@ pub fn push(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     let branch = current_branch(&repo)?;
     let branch_name = branch.name()?.ok_or("branch name is not UTF-8")?;
     let config = repo.config()?;
-    let configured = config.get_string(&format!("branch.{branch_name}.remote")).ok();
-    let name = positional.first().copied().or(configured.as_deref()).unwrap_or("origin");
+    let configured = config
+        .get_string(&format!("branch.{branch_name}.remote"))
+        .ok();
+    let name = positional
+        .first()
+        .copied()
+        .or(configured.as_deref())
+        .unwrap_or("origin");
     let mut remote = repo.find_remote(name)?;
     let default;
     let default_refspecs;
@@ -128,7 +148,9 @@ pub fn push(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         // Like push.default=simple: refuse an upstream with a different name.
         if let Ok(upstream) = branch.upstream() {
             let upstream_name = upstream.name()?.ok_or("upstream name is not UTF-8")?;
-            if upstream_name.rsplit('/').next() != Some(branch_name.rsplit('/').next().unwrap_or(branch_name)) {
+            if upstream_name.rsplit('/').next()
+                != Some(branch_name.rsplit('/').next().unwrap_or(branch_name))
+            {
                 return Err("upstream branch name differs; specify a push refspec".into());
             }
         }
@@ -137,11 +159,11 @@ pub fn push(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         &default_refspecs
     };
     let mut callbacks = git2::RemoteCallbacks::new();
-    callbacks.push_update_reference(|reference, status| {
-        match status {
-            Some(reason) => Err(git2::Error::from_str(&format!("push rejected for {reference}: {reason}"))),
-            None => Ok(()),
-        }
+    callbacks.push_update_reference(|reference, status| match status {
+        Some(reason) => Err(git2::Error::from_str(&format!(
+            "push rejected for {reference}: {reason}"
+        ))),
+        None => Ok(()),
     });
     let mut options = git2::PushOptions::new();
     options.remote_callbacks(callbacks);

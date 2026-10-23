@@ -29,7 +29,11 @@ struct Stream {
 }
 
 impl SmartSubtransport for Subtransport {
-    fn action(&self, url: &str, action: Service) -> Result<Box<dyn SmartSubtransportStream>, Error> {
+    fn action(
+        &self,
+        url: &str,
+        action: Service,
+    ) -> Result<Box<dyn SmartSubtransportStream>, Error> {
         let service = match action {
             Service::UploadPackLs | Service::UploadPack => RemoteService::UploadPack,
             Service::ReceivePackLs | Service::ReceivePack => RemoteService::ReceivePack,
