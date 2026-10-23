@@ -113,23 +113,24 @@ cp "$TARGET/wasm32-wasip2/release/git.wasm" "$COMPONENTS/git.wasm"
 # The molecule host links no wasi:sockets. A failed WIT read must abort the build, not
 # pass as "no sockets", so the command's status is checked before the grep.
 [[ -s "$COMPONENTS/git.wasm" ]] || { echo "git.wasm missing or empty" >&2; exit 1; }
-if command -v wasm-tools >/dev/null 2>&1; then
-  WASM_TOOLS="$(command -v wasm-tools)"
-else
-  WT_DIR="$TARGET/wasm-tools"
-  WT_ARCHIVE="$DL/$(basename "$WASM_TOOLS_URL")"
-  fetch "$WASM_TOOLS_URL" "$WASM_TOOLS_SHA256" "$WT_ARCHIVE"
-  rm -rf "$WT_DIR"
-  mkdir -p "$WT_DIR"
-  tar -xzf "$WT_ARCHIVE" -C "$WT_DIR" --strip-components=1
-  WASM_TOOLS="$WT_DIR/wasm-tools"
-fi
+# Always use the pinned scanner, regardless of ambient PATH tools.
+WT_DIR="$TARGET/wasm-tools"
+WT_ARCHIVE="$DL/$(basename "$WASM_TOOLS_URL")"
+fetch "$WASM_TOOLS_URL" "$WASM_TOOLS_SHA256" "$WT_ARCHIVE"
+rm -rf "$WT_DIR"
+mkdir -p "$WT_DIR"
+tar -xzf "$WT_ARCHIVE" -C "$WT_DIR" --strip-components=1
+WASM_TOOLS="$WT_DIR/wasm-tools"
 WIT="$("$WASM_TOOLS" component wit "$COMPONENTS/git.wasm")" || {
   echo "wasm-tools could not read the WIT of git.wasm" >&2
   exit 1
 }
-if grep -q "wasi:sockets" <<<"$WIT"; then
-  echo "git.wasm imports wasi:sockets; the molecule host cannot link it" >&2
+if grep -E -q 'import wasi:(sockets|http)' <<<"$WIT"; then
+  echo "git.wasm imports forbidden wasi:sockets or wasi:http" >&2
+  exit 1
+fi
+if ! grep -q 'import molecule:git/remote@0.1.0' <<<"$WIT"; then
+  echo "git.wasm is missing molecule:git/remote" >&2
   exit 1
 fi
 

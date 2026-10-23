@@ -5,6 +5,7 @@ set -eu
 L=${1:?usage: apply.sh <libgit2-source-dir>}
 HERE=$(cd "$(dirname "$0")" && pwd)
 PROCESS_PATCH="$HERE/patches/wasi-process.c"
+SOCKET_PATCH="$HERE/patches/wasi-socket.c"
 
 # 1. No passwd database on WASI: get_passwd_home reports "unavailable", so
 #    libgit2 falls back to $HOME as it already does when the lookup fails.
@@ -26,6 +27,14 @@ if ! grep -q "molecule-wasi" "$L/src/util/unix/process.c"; then
   cp "$PROCESS_PATCH" "$L/src/util/wasi-process.c"
   { printf '#ifdef __wasi__ /* molecule-wasi */\n# include "../wasi-process.c"\n#else\n'; cat "$L/src/util/unix/process.c"; printf '#endif\n'; } > "$L/src/util/unix/process.c.molecule"
   mv "$L/src/util/unix/process.c.molecule" "$L/src/util/unix/process.c"
+fi
+
+# 4. Compile out the entire builtin socket stream on WASI, not just its
+# constructor: otherwise reachable helpers can still import wasi:sockets.
+if ! grep -q "molecule-wasi-socket" "$L/src/libgit2/streams/socket.c"; then
+  cp "$SOCKET_PATCH" "$L/src/libgit2/streams/wasi-socket.c"
+  { printf '#ifdef __wasi__ /* molecule-wasi-socket */\n# include "wasi-socket.c"\n#else\n'; cat "$L/src/libgit2/streams/socket.c"; printf '\n#endif\n'; } > "$L/src/libgit2/streams/socket.c.molecule"
+  mv "$L/src/libgit2/streams/socket.c.molecule" "$L/src/libgit2/streams/socket.c"
 fi
 
 grep -c "molecule-wasi" "$L/src/libgit2/sysdir.c" "$L/src/libgit2/streams/socket.c" "$L/src/util/unix/process.c"
