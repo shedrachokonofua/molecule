@@ -10,6 +10,7 @@
 
 stages:
   - prepare
+  - test
 
 variables:
   # Nested Buildah on the k8s runners: keep vfs until the substrate changes.
