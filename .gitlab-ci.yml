@@ -17,8 +17,11 @@ variables:
   STORAGE_DRIVER: "vfs"
   BUILDAH_FORMAT: "docker"
 
-# Check/test jobs run in the image build:ci just built for this commit.
-image: $CI_REGISTRY_IMAGE/ci:$CI_COMMIT_SHA
+# Check/test jobs run in the pinned rust image (crates/molecule-host/tests/
+# spine.rs pins this line); deploy/ci carries the same toolchain for the
+# Cicada sandbox. The components job overrides it with the trixie variant
+# (componentize-py needs glibc 2.39).
+image: rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6
 
 # Merge request pipelines (Cicada's lander starts one per reviewed head;
 # writers push with `-o ci.skip`), the default branch and tags.
@@ -73,8 +76,8 @@ test:
     - cargo test --workspace
 
 components:
-  # Runs in the same deploy/ci image: the pinned componentize-py v0.25.1
-  # binary requires GLIBC_2.39 (deploy/ci is trixie-based for this reason).
+  # The pinned componentize-py v0.25.1 binary requires GLIBC_2.39; bookworm ships 2.36.
+  image: rust:1.99.0-trixie@sha256:81015672d6939b0265f09adf96d5de125482bb1330106076956b0518e74edc90
   needs:
     - job: build:ci
       optional: true
