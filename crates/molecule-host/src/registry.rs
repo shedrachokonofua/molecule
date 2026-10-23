@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use wasmtime::Engine;
-use wasmtime::component::{Component, Linker};
+use wasmtime::component::Component;
 
 use crate::limits::EpochTicker;
 
@@ -16,7 +16,7 @@ pub struct Registry {
     names: Vec<String>,
     _ticker: Arc<EpochTicker>,
     agent_component: Arc<OnceLock<Component>>,
-    agent_linker: Arc<OnceLock<Linker<crate::run::AgentStoreState>>>,
+    agent_pre: Arc<OnceLock<wasmtime::component::InstancePre<crate::run::AgentStoreState>>>,
 }
 
 /// Rejects engines without epoch interruption: every store the host builds sets an epoch
@@ -45,7 +45,7 @@ impl Registry {
             names: Vec::new(),
             _ticker: ticker,
             agent_component: Arc::new(OnceLock::new()),
-            agent_linker: Arc::new(OnceLock::new()),
+            agent_pre: Arc::new(OnceLock::new()),
         })
     }
 
@@ -78,7 +78,7 @@ impl Registry {
                 names,
                 _ticker: ticker,
                 agent_component: Arc::new(OnceLock::new()),
-                agent_linker: Arc::new(OnceLock::new()),
+                agent_pre: Arc::new(OnceLock::new()),
             });
         }
 
@@ -145,7 +145,7 @@ impl Registry {
             names,
             _ticker: ticker,
             agent_component: Arc::new(OnceLock::new()),
-            agent_linker: Arc::new(OnceLock::new()),
+            agent_pre: Arc::new(OnceLock::new()),
         })
     }
 
@@ -174,8 +174,10 @@ impl Registry {
         &self.agent_component
     }
 
-    pub(crate) fn agent_linker(&self) -> &OnceLock<Linker<crate::run::AgentStoreState>> {
-        &self.agent_linker
+    pub(crate) fn agent_pre(
+        &self,
+    ) -> &OnceLock<wasmtime::component::InstancePre<crate::run::AgentStoreState>> {
+        &self.agent_pre
     }
 }
 

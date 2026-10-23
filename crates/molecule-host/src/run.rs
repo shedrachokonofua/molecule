@@ -272,7 +272,7 @@ impl ControlSource for RunHandle {
     }
 }
 
-struct AgentStoreState {
+pub(crate) struct AgentStoreState {
     ctx: WasiCtx,
     table: ResourceTable,
     limiter: MemoryLimiter,
@@ -320,11 +320,11 @@ pub(crate) async fn execute_agent(
         .registry
         .agent_component()
         .get_or_init(|| component.clone());
-    let linker = run_state.registry.agent_linker().get_or_init(|| {
+    let pre = run_state.registry.agent_pre().get_or_init(|| {
         let mut linker = Linker::<AgentStoreState>::new(engine);
         add_wasi_to_linker(&mut linker).expect("wasi linker");
         add_to_linker(&mut linker, |s| s.run_state.clone()).expect("molecule linker");
-        linker
+        linker.instantiate_pre(component).expect("agent pre-instantiation")
     });
 
     let mut builder = WasiCtxBuilder::new();
@@ -358,8 +358,7 @@ pub(crate) async fn execute_agent(
         ))
     });
 
-    let agent =
-        bindings::Agent::instantiate_pre(&mut store, &linker.instantiate_pre(component)?).await?;
+    let agent = bindings::Agent::new(&mut store, pre.instantiate_async(&mut store).await?)?;
     let run_res = agent
         .molecule_agent_run()
         .call_run(&mut store, &request)
