@@ -21,14 +21,14 @@ fn text(text: &str) -> ScriptedTurn {
 #[tokio::test(flavor = "multi_thread")]
 async fn wash_runtime_runs_the_agent_through_one_work_directory() -> anyhow::Result<()> {
     let Some(bytes) = require_component("molecule-agent") else { return Ok(()) };
-    let engine = wash_runtime::engine::Engine::builder().build()?;
-    let component = Component::from_binary(&engine, &bytes)?;
-    let imports = component.component_type().imports(&engine).map(|(name, _)| name.to_owned()).collect::<Vec<_>>();
+    let inspection = wasmtime::Engine::new(wasmtime::Config::new().epoch_interruption(true))?;
+    let component = Component::from_binary(&inspection, &bytes)?;
+    let imports = component.component_type().imports(&inspection).map(|(name, _)| name.to_owned()).collect::<Vec<_>>();
     assert!(imports.iter().all(|name| !name.contains("wasi:sockets") && !name.contains("wasi:http")), "{imports:?}");
     let root = tempfile::tempdir()?;
     std::fs::write(root.path().join("before.txt"), "old")?;
     let plugin = Arc::new(MoleculePlugin::new(HostConfig::new(Registry::load(&molecule_host::testing::components_dir().unwrap())?).limits(Limits { epoch_deadline: std::time::Duration::from_secs(600), memory_bytes: 512 * 1024 * 1024 }).model_provider(Arc::new(ScriptedModel::new(vec![turn("read_file", r#"{"path":"before.txt"}"#), turn("edit_file", r#"{"path":"before.txt","old":"old","new":"new"}"#), text("fixed")])))));
-    let host = wash_runtime::host::Host::builder().with_engine(engine).with_plugin(plugin.clone())?.build()?;
+    let host = wash_runtime::host::Host::builder().with_engine(wash_runtime::engine::Engine::builder().build()?).with_plugin(plugin.clone())?.build()?;
     let workload_id = "agent-1";
     host.workload_start(WorkloadStartRequest { workload_id: workload_id.into(), workload: Workload { namespace: "molecule".into(), name: "agent".into(), annotations: Default::default(), service: None, components: vec![wash_runtime::types::Component { name: "molecule-agent".into(), bytes: bytes.into(), local_resources: LocalResources { volume_mounts: vec![VolumeMount { name: "work".into(), mount_path: "/work".into(), read_only: false }], ..Default::default() }, ..Default::default() }], host_interfaces: vec![], volumes: vec![Volume { name: "work".into(), volume_type: VolumeType::HostPath(HostPathVolume { local_path: root.path().to_str().unwrap().into() }) }] } }).await?;
     let outcome = plugin.run(workload_id, Workspace::new(root.path().to_path_buf(), WorkspaceMode::ReadWrite), RunRequest { input: "fix the file".into(), config: AgentConfig { system_prompt: "edit carefully".into(), action_space: ActionSpace::Tools, limits: AgentLimits { max_turns: 12, deadline_ms: 600_000, context_window: 100_000, spawn_depth_remaining: 0, spawn_max_concurrency: 0 }, answer_schema: None, plan: false }, session: None }, Arc::new(molecule_host::hooks::EmptyControlSource)).await?;
