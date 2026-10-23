@@ -191,6 +191,39 @@ impl Registry {
 mod tests {
     use super::*;
 
+    #[test]
+    fn test_agent_cache_keeps_different_binaries_distinct() {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.epoch_interruption(true);
+        let registry = Registry::new(Engine::new(&config).expect("engine")).expect("registry");
+        let binary = |value| {
+            wat::parse_str(format!(
+                r#"(component
+                    (core module $m
+                        (func (export "value") (result i32) i32.const {value}))
+                    (core instance $i (instantiate $m))
+                    (func (export "value") (result s32)
+                        (canon lift (core func $i "value"))))"#
+            ))
+            .expect("component bytes")
+        };
+        let first = binary(17);
+        let second = binary(29);
+        for (bytes, expected) in [(&first, 17), (&second, 29), (&first, 17)] {
+            let component = registry.component_from_bytes(bytes).expect("compile");
+            let mut store = wasmtime::Store::new(registry.engine(), ());
+            store.set_epoch_deadline(10_000);
+            let linker = wasmtime::component::Linker::new(registry.engine());
+            let instance = linker.instantiate(&mut store, &component).expect("instance");
+            let function = instance
+                .get_typed_func::<(), (i32,)>(&mut store, "value")
+                .expect("value export");
+            assert_eq!(function.call(&mut store, ()).expect("call"), (expected,));
+            function.post_return(&mut store).expect("post return");
+        }
+    }
+
     fn engine_without_epochs() -> Engine {
         let mut config = wasmtime::Config::new();
         config.wasm_component_model(true);
