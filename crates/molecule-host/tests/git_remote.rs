@@ -604,7 +604,12 @@ async fn clone_fetch_commit_push_against_native_stateless_rpc() -> anyhow::Resul
         &registry,
         &workspace,
         "/work/repo",
-        &["push", "-q", "origin", "refs/heads/master:refs/heads/master"],
+        &[
+            "push",
+            "-q",
+            "origin",
+            "refs/heads/master:refs/heads/master",
+        ],
         hook.clone(),
     )
     .await;
