@@ -44,13 +44,34 @@ fn request(input: &str, spawn_depth_remaining: u32) -> RunRequest {
     }
 }
 
+/// One component registry (and wasmtime engine) for the whole test binary.
+///
+/// Components are immutable, so the tests share them. Without this each test
+/// recompiles every component, and compiling the 6.7 MB agent alone takes
+/// roughly 20 seconds on a cold build -- inside the run a test is timing.
+fn shared_registry() -> anyhow::Result<Registry> {
+    static REGISTRY: std::sync::LazyLock<anyhow::Result<Registry>> =
+        std::sync::LazyLock::new(|| {
+            let components = molecule_host::testing::components_dir()
+                .ok_or_else(|| anyhow::anyhow!("components directory missing"))?;
+            let registry = Registry::load(&components)?;
+            // Warm the agent compile here, before any test starts its timeout.
+            if let Ok(bytes) = std::fs::read(components.join(format!("{AGENT}.wasm"))) {
+                registry.component_from_bytes(&bytes)?;
+            }
+            Ok(registry)
+        });
+    REGISTRY
+        .as_ref()
+        .map(Clone::clone)
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 fn host_with<M>(model: M, policy: SpawnPolicy) -> anyhow::Result<Host>
 where
     M: molecule_host::hooks::ModelProvider + 'static,
 {
-    let components = molecule_host::testing::components_dir()
-        .ok_or_else(|| anyhow::anyhow!("components directory missing"))?;
-    let registry = Registry::load(&components)?;
+    let registry = shared_registry()?;
     let config = HostConfig::new(registry)
         .limits(Limits {
             epoch_deadline: Duration::from_secs(600),
@@ -123,11 +144,11 @@ fn host_with_alias<M>(model: M, policy: SpawnPolicy, alias: &str) -> anyhow::Res
 where
     M: molecule_host::hooks::ModelProvider + 'static,
 {
-    let components = molecule_host::testing::components_dir()
-        .ok_or_else(|| anyhow::anyhow!("components directory missing"))?;
-    let mut registry = Registry::load(&components)?;
-    let bytes = std::fs::read(components.join("molecule-agent.wasm"))?;
-    let component = wasmtime::component::Component::from_binary(registry.engine(), &bytes)?;
+    let mut registry = shared_registry()?;
+    let component = registry
+        .get(AGENT)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("molecule-agent component missing"))?;
     registry.insert(alias.to_string(), component);
     let config = HostConfig::new(registry)
         .limits(Limits {
@@ -696,19 +717,14 @@ async fn test_cancelling_the_parent_stops_a_child_in_flight() {
         release: release.clone(),
         resumed: resumed.clone(),
     };
-    let components = molecule_host::testing::components_dir().expect("components");
-    let registry = molecule_host::registry::Registry::load(&components).expect("registry");
-    let config = molecule_host::hooks::HostConfig::new(registry)
-        .limits(Limits {
-            epoch_deadline: Duration::from_secs(600),
-            memory_bytes: 512 * 1024 * 1024,
-        })
-        .model_provider(Arc::new(holding))
-        .spawn_policy(SpawnPolicy {
+    let host = host_with(
+        holding,
+        SpawnPolicy {
             max_depth: 3,
             max_concurrency: 4,
-        });
-    let host = Host::new(config);
+        },
+    )
+    .expect("host");
     let dir = tempfile::tempdir().expect("tempdir");
 
     let handle = host.run_agent(

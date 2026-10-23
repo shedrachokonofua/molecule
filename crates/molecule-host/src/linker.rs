@@ -64,6 +64,9 @@ pub struct RunState {
     pub depth_remaining: u32,
     /// Absolute deadline shared with the parent: a child never runs past it.
     pub deadline_at: std::time::Instant,
+    /// The component this run executes, set before the guest starts. Children
+    /// spawned without a named agent inherit it instead of the registry's.
+    pub agent_component: std::sync::OnceLock<wasmtime::component::Component>,
     /// Bounds how many children of this run execute at once.
     pub concurrency: Arc<tokio::sync::Semaphore>,
     /// Model usage from this run and every descendant, charged as completions finish.
@@ -103,6 +106,7 @@ impl RunState {
             max_streams: DEFAULT_MAX_STREAMS,
             depth_remaining: 0,
             deadline_at: std::time::Instant::now() + limits.epoch_deadline,
+            agent_component: std::sync::OnceLock::new(),
             concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
             usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
                 input_tokens: 0,
@@ -148,6 +152,7 @@ impl RunState {
             spawn_policy: config.spawn_policy,
             depth_remaining: config.spawn_policy.max_depth,
             deadline_at: std::time::Instant::now() + config.limits.epoch_deadline,
+            agent_component: std::sync::OnceLock::new(),
             concurrency: Arc::new(tokio::sync::Semaphore::new(max_children)),
             usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
                 input_tokens: 0,

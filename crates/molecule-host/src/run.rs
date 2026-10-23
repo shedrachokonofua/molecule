@@ -316,22 +316,12 @@ pub(crate) async fn execute_agent(
         deadline_at,
         cancel_flag,
     } = execution;
-    let component = run_state
-        .registry
-        .agent_component()
-        .get_or_init(|| component.clone());
-    let pre = run_state
-        .registry
-        .agent_pre()
-        .get_or_init(|| {
-            let mut linker = Linker::<AgentStoreState>::new(engine);
-            add_wasi_to_linker(&mut linker).expect("wasi linker");
-            add_to_linker(&mut linker, |s| s.run_state.clone()).expect("molecule linker");
-            linker
-                .instantiate_pre(component)
-                .expect("agent pre-instantiation")
-        })
-        .clone();
+    // A child spawned without a named agent executes exactly this component.
+    let _ = run_state.agent_component.set(component.clone());
+
+    let mut linker = Linker::<AgentStoreState>::new(engine);
+    add_wasi_to_linker(&mut linker)?;
+    add_to_linker(&mut linker, |s| s.run_state.clone())?;
 
     let mut builder = WasiCtxBuilder::new();
     let effective_skills = skills_dir.as_deref().or_else(|| workspace.skills_dir());
@@ -364,7 +354,7 @@ pub(crate) async fn execute_agent(
         ))
     });
 
-    let instance = pre.instantiate_async(&mut store).await?;
+    let instance = linker.instantiate_async(&mut store, component).await?;
     let agent = bindings::Agent::new(&mut store, &instance)?;
     let run_res = agent
         .molecule_agent_run()
@@ -468,7 +458,7 @@ impl Host {
         let join_handle = tokio::spawn(async move {
             let _kill_sender = kill_tx_for_task;
             let execution = async {
-                let component = Component::from_binary(&engine_for_task, &component_bytes)?;
+                let component = run_state.registry.component_from_bytes(&component_bytes)?;
                 execute_agent(
                     &engine_for_task,
                     &component,
