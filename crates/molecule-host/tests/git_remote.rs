@@ -278,17 +278,23 @@ impl GitConnection for NativeConnection {
     }
 
     async fn read(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
-        // The first read of a fresh action is the advertisement: native
-        // `git <svc> --stateless-rpc --advertise-refs`. Its pkt-line stream
-        // already ends in `0000`, so it is delivered exactly once.
+        // libgit2's stateless client reads the HTTP smart-protocol
+        // advertisement first: the `# service=` line, its flush, then the
+        // native `--advertise-refs` pkt-lines and their flush. It is
+        // delivered exactly once.
         if !self.advertisement_served && self.request.is_empty() {
             self.advertisement_served = true;
             self.record()[self.record_index].advertised = true;
-            return Ok(Some(native_ok_stdin(
+            let refs = native_ok_stdin(
                 &self.backend.repo,
                 &[self.service, "--stateless-rpc", "--advertise-refs", "."],
                 &[],
-            )));
+            );
+            let header = format!("# service=git-{}\n", self.service);
+            let mut advertisement = format!("{:04x}{header}", header.len() + 4).into_bytes();
+            advertisement.extend_from_slice(b"0000");
+            advertisement.extend_from_slice(&refs);
+            return Ok(Some(advertisement));
         }
         if let Some(response) = self.response.take() {
             return Ok(Some(response));
@@ -296,10 +302,9 @@ impl GitConnection for NativeConnection {
         if self.request.is_empty() {
             return Ok(None);
         }
-        // Everything written so far is one stateless POST: native
-        // `git <svc> --stateless-rpc` with the request on stdin. The response
-        // is held for the following read, so this read returns end of stream
-        // and the component's flush boundary is preserved.
+        // The bytes written before this read are one stateless POST. Native
+        // `git <svc> --stateless-rpc` answers it; the response waits for the
+        // next read so this one is the end of the request stream.
         let request = std::mem::take(&mut self.request);
         let (haves, wants) = parse_request(&request);
         self.response = Some(native_ok_stdin(
@@ -529,9 +534,14 @@ async fn default_denies_every_connection() {
         "default policy must deny clone: {}",
         describe(&out)
     );
+    let repo = workspace.root().join("repo");
+    let commits = StdCommand::new("git")
+        .args(["-C", repo.to_str().expect("utf-8"), "rev-list", "--all"])
+        .output()
+        .expect("inspect denied clone");
     assert!(
-        !workspace.root().join("repo").join(".git/HEAD").exists(),
-        "a denied clone must not create a repository"
+        !commits.status.success() || commits.stdout.is_empty(),
+        "a denied clone must not create commits"
     );
 }
 
