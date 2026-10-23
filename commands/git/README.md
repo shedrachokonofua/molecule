@@ -1,8 +1,8 @@
 # git
 
 A `git` command component for molecule, built for `wasm32-wasip2`. It is a
-porcelain subset over libgit2 whose stdout is byte-identical to native git for
-the supported operations.
+porcelain subset over libgit2. Local command stdout matches native git for the
+supported operations; remote progress output is intentionally minimal.
 
 ## Supported commands
 
@@ -15,6 +15,24 @@ the supported operations.
 - `branch` (list) and `branch <name>`
 - `checkout <branch>` and `checkout -b <branch>`
 - `show <rev>`
+- `clone [-q] <url> [<directory>]`
+- `fetch [-q] [<remote> [<refspec>...]]` (defaults to `origin`)
+- `pull [-q] [--ff-only] [<remote> [<branch>]]`
+- `push [-q] [<remote> [<refspec>...]]`
+
+Pull uses the current branch's configured upstream unless overridden. Only
+fast-forwards are allowed. A safe checkout happens before advancing the branch:
+overlapping local edits or untracked collisions abort; unrelated changes remain.
+Detached HEAD is refused for pull and push. Push defaults to the current branch
+on its configured remote (or `origin`), and server ref rejections fail the command.
+Unsupported remote options are errors rather than silently ignored.
+
+HTTP, HTTPS and git URLs use a stateless libgit2 smart subtransport over the
+import-only `molecule:git/remote@0.1.0` bindings. Each action gets a fresh host
+connection: first read requests the advertisement; first write begins a single
+stateless service POST. Credentials, URL policy and HTTP are host responsibilities.
+The component has no socket or HTTP imports; it cannot run credential helpers.
+Relative paths still resolve through the host's `.` preopen for command cwd.
 
 Author and committer come from `GIT_AUTHOR_*` and `GIT_COMMITTER_*`, including
 dates in unix-seconds or ISO 8601 form. Hooks never run.
@@ -28,11 +46,13 @@ dates in unix-seconds or ISO 8601 form. Hooks never run.
 2. applies `patches/git2-wasi.patch` to git2 and `apply.sh` to libgit2;
 3. builds libgit2 with wasi-sdk 27 (via `tools/fetch-tool.sh`) into a prefix;
 4. builds the component with rustc's default `wasm32-wasip2` linker, then fails if
-   the artifact imports `wasi:sockets`.
+   the artifact imports `wasi:sockets` or `wasi:http`, or lacks `molecule:git/remote`.
 
 wasi-sdk only compiles libgit2 and supplies the `libwasi-emulated-*.a`
 archives. Its clang is not the final linker: it links `wasi:sockets` imports
 into every program that uses stdio, which the molecule host does not provide.
+The scanner always uses the checksum-pinned wasm-tools in `pins.env`. `apply.sh`
+is idempotent; its fourth patch replaces socket streams only under `__wasi__`.
 
 ```sh
 bash commands/git/build.sh

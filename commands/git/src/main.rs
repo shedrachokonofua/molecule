@@ -13,6 +13,9 @@ use std::env;
 use std::io::{self, Write};
 use std::path::Path;
 
+mod remote;
+mod transport;
+
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
 /// A command native git refuses with exit 1 rather than a fatal (exit 128). The message is
@@ -63,6 +66,10 @@ fn checkout_conflict(paths: &[String]) -> Refusal {
 fn main() {
     if let Some(cwd) = wasi::cli::environment::initial_cwd() {
         let _ = env::set_current_dir(cwd);
+    }
+    if let Err(error) = transport::register() {
+        eprintln!("fatal: {error}");
+        wasi::cli::exit::exit_with_code(128);
     }
     let args: Vec<String> = env::args().skip(1).collect();
     let mut out = Vec::new();
@@ -151,6 +158,10 @@ fn run(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         "branch" => cmd_branch(rest, out),
         "checkout" => cmd_checkout(rest),
         "show" => cmd_show(rest, out),
+        "clone" => remote::clone(rest, out),
+        "fetch" => remote::fetch(rest, out),
+        "pull" => remote::pull(rest, out),
+        "push" => remote::push(rest, out),
         other => Err(format!("unsupported subcommand '{other}'").into()),
     }
 }

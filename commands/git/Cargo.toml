@@ -17,6 +17,7 @@ path = "src/main.rs"
 git2 = { version = "=0.20.2", default-features = false }
 # Stock Rust ignores wasi:cli/environment.initial-cwd; the crate exposes it.
 wasi = "0.14"
+wit-bindgen = "=0.57.1"
 
 [patch.crates-io]
 git2 = { path = "target/vendor/git2" }
