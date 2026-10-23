@@ -6,9 +6,13 @@ throwaway reference work: reuse its findings, never build or edit it.
 ## Building and testing
 
 Your own container has no Rust toolchain. Run builds and tests with Cicada's
-`ci_exec` tool: it runs your last pushed commit in this repository's CI image
-(rust 1.99.0 on trixie, wasm32-wasip1/wasip2 installed), and the sandbox
-persists for the session, so `target/` and `.tools/` stay warm. Push first.
+`ci_exec` tool: it runs your last pushed commit in the image this
+repository's own pipeline built for that commit (`deploy/ci`, published as
+`registry.gitlab.home.shdr.ch/so/molecule/ci:<commit sha>`; rust 1.99.0 on
+trixie, wasm32-wasip1/wasip2 installed), and the sandbox persists for the
+session, so `target/` and `.tools/` stay warm. Push first. The image runs
+as uid 10001 with only `/workspace` writable; the `[ci] env` in
+`.cicada/workflow.toml` redirects HOME/CARGO_HOME under `/workspace/home`.
 
 - Fast checks: `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
