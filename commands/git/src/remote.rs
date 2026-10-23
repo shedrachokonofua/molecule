@@ -146,11 +146,8 @@ pub fn push(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         &positional[1..]
     } else {
         // Like push.default=simple: refuse an upstream with a different name.
-        if let Ok(upstream) = branch.upstream() {
-            let upstream_name = upstream.name()?.ok_or("upstream name is not UTF-8")?;
-            if upstream_name.rsplit('/').next()
-                != Some(branch_name.rsplit('/').next().unwrap_or(branch_name))
-            {
+        if let Ok(upstream) = config.get_string(&format!("branch.{branch_name}.merge")) {
+            if upstream != format!("refs/heads/{branch_name}") {
                 return Err("upstream branch name differs; specify a push refspec".into());
             }
         }
