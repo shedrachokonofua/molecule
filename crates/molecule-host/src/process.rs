@@ -178,12 +178,15 @@ pub async fn run_command_with_output_cap(
     builder.stdout(stdout_pipe.clone());
     builder.stderr(stderr_pipe.clone());
 
-    // Configure workspace preopens
+    // Configure workspace preopens. `/work` is the workspace root; `.` is
+    // spec.cwd so relative guest paths resolve there. wasi-libc ignores
+    // initial-cwd, so the preopen is what makes the cwd real.
     let effective_skills = skills_dir.or_else(|| workspace.skills_dir());
     let effective_ws = workspace
         .clone()
         .with_skills_dir(effective_skills.map(Path::to_path_buf));
     effective_ws.apply_to_wasi(&mut builder)?;
+    preopen_cwd(&effective_ws, &spec.cwd, &mut builder)?;
 
     let wasi_ctx = builder.build();
     let state = CommandStoreState {
@@ -427,6 +430,38 @@ impl Drop for ChildProcess {
     }
 }
 
+/// Preopen `cwd` as `.` so relative guest paths resolve against it.
+///
+/// `/work` maps to the workspace root and `/work/<rel>` to that subdirectory,
+/// both taken from the workspace's held directory. A cwd outside `/work` is
+/// rejected. The guest name is `.`: a `/`-named preopen, a second `/work/...`
+/// preopen, and `PWD` injection were all tried and do not change resolution.
+fn preopen_cwd(
+    workspace: &Workspace,
+    cwd: &str,
+    builder: &mut WasiCtxBuilder,
+) -> anyhow::Result<()> {
+    let rel = match cwd.trim_end_matches('/') {
+        "/work" => "",
+        other => other.strip_prefix("/work/").ok_or_else(|| {
+            anyhow::anyhow!("cwd `{cwd}` is outside the workspace: it must be /work or /work/<rel>")
+        })?,
+    };
+    if rel
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+        && !rel.is_empty()
+    {
+        anyhow::bail!("cwd `{cwd}` is outside the workspace");
+    }
+    let cwd_ws = if rel.is_empty() {
+        workspace.clone()
+    } else {
+        workspace.subdir(rel)?
+    };
+    cwd_ws.preopen_dot(builder)
+}
+
 /// Spawn a command streaming stdout and stderr chunks into a ChildProcess.
 pub fn spawn_command(
     registry: &Registry,
@@ -485,7 +520,10 @@ pub fn spawn_command(
 
         let effective_skills = skills_dir.or_else(|| workspace.skills_dir().map(Path::to_path_buf));
         let effective_ws = workspace.with_skills_dir(effective_skills);
-        if let Err(e) = effective_ws.apply_to_wasi(&mut builder) {
+        if let Err(e) = effective_ws
+            .apply_to_wasi(&mut builder)
+            .and_then(|_| preopen_cwd(&effective_ws, &spec.cwd, &mut builder))
+        {
             let mut msg = format!("wasi preopen error: {e}\n").into_bytes();
             msg.truncate(16 * 1024);
             if sender.try_send(OutputChunk::Stderr(msg)).is_err() {

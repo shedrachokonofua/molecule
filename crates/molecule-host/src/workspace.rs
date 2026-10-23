@@ -139,59 +139,76 @@ impl Workspace {
     /// On other platforms, fallback to ambient pathname preopening is used,
     /// where rename-race resistance cannot be guaranteed.
     pub fn apply_to_wasi(&self, builder: &mut WasiCtxBuilder) -> anyhow::Result<()> {
+        self.preopen_as(builder, "/work")?;
+        self.preopen_skills(builder)
+    }
+
+    /// Preopen this workspace under `guest`, using the held directory
+    /// (`/proc/self/fd/N` or `/dev/fd/N`) so the host never reopens an ambient path.
+    fn preopen_as(&self, builder: &mut WasiCtxBuilder, guest: &str) -> anyhow::Result<()> {
         let perms = match self.mode {
             WorkspaceMode::ReadWrite => FsPerms::ReadWrite,
             WorkspaceMode::ReadOnly => FsPerms::ReadOnly,
         };
-
         let dir = self.directory()?;
-
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            let fd = dir.as_raw_fd();
-            let proc_fd_path = format!("/proc/self/fd/{}", fd);
-            builder.preopened_dir(&proc_fd_path, "/work", perms)?;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::fd::AsRawFd;
-            let fd = dir.as_raw_fd();
-            let proc_fd_path = format!("/dev/fd/{}", fd);
-            builder.preopened_dir(&proc_fd_path, "/work", perms)?;
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            builder.preopened_dir(&self.root, "/work", perms)?;
-        }
-
-        if let Some(skills_file_arc) = &self.skills_file {
-            let skills_file = match skills_file_arc.as_ref() {
-                Ok(file) => file,
-                Err(e) => anyhow::bail!("skills dir open failed: {e}"),
-            };
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::fd::AsRawFd;
-                let fd = skills_file.as_raw_fd();
-                let proc_fd_path = format!("/proc/self/fd/{}", fd);
-                builder.preopened_dir(&proc_fd_path, "/skills", FsPerms::ReadOnly)?;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                use std::os::fd::AsRawFd;
-                let fd = skills_file.as_raw_fd();
-                let proc_fd_path = format!("/dev/fd/{}", fd);
-                builder.preopened_dir(&proc_fd_path, "/skills", FsPerms::ReadOnly)?;
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            {
-                if let Some(skills) = &self.skills_dir {
-                    builder.preopened_dir(skills, "/skills", FsPerms::ReadOnly)?;
-                }
-            }
-        }
-
-        Ok(())
+        preopen_held(builder, dir, &self.root, guest, perms)
     }
+
+    /// Preopen this directory as `.`, the guest's relative-path root.
+    ///
+    /// wasi-libc does not honor `wasi:cli/environment.initial-cwd`, so a `.`
+    /// preopen is what makes `CommandSpec.cwd` affect relative opens. ReadOnly
+    /// workspaces stay read-only.
+    pub(crate) fn preopen_dot(&self, builder: &mut WasiCtxBuilder) -> anyhow::Result<()> {
+        self.preopen_as(builder, ".")
+    }
+
+    fn preopen_skills(&self, builder: &mut WasiCtxBuilder) -> anyhow::Result<()> {
+        let Some(skills_file_arc) = &self.skills_file else {
+            return Ok(());
+        };
+        let skills_file = match skills_file_arc.as_ref() {
+            Ok(file) => file,
+            Err(e) => anyhow::bail!("skills dir open failed: {e}"),
+        };
+        let fallback = self.skills_dir.clone().unwrap_or_default();
+        preopen_held(
+            builder,
+            skills_file,
+            &fallback,
+            "/skills",
+            FsPerms::ReadOnly,
+        )
+    }
+}
+
+/// Map a held directory into the guest. Linux and macOS go through the open
+/// file descriptor; other platforms fall back to the ambient pathname.
+fn preopen_held(
+    builder: &mut WasiCtxBuilder,
+    dir: &fs::File,
+    fallback: &Path,
+    guest: &str,
+    perms: FsPerms,
+) -> anyhow::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _ = fallback;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let proc_fd_path = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        builder.preopened_dir(&proc_fd_path, guest, perms)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let proc_fd_path = format!("/dev/fd/{}", dir.as_raw_fd());
+        builder.preopened_dir(&proc_fd_path, guest, perms)?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = dir;
+        builder.preopened_dir(fallback, guest, perms)?;
+    }
+    Ok(())
 }
