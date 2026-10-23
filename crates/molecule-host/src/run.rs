@@ -320,14 +320,18 @@ pub(crate) async fn execute_agent(
         .registry
         .agent_component()
         .get_or_init(|| component.clone());
-    let pre = run_state.registry.agent_pre().get_or_init(|| {
-        let mut linker = Linker::<AgentStoreState>::new(engine);
-        add_wasi_to_linker(&mut linker).expect("wasi linker");
-        add_to_linker(&mut linker, |s| s.run_state.clone()).expect("molecule linker");
-        linker
-            .instantiate_pre(component)
-            .expect("agent pre-instantiation")
-    });
+    let pre = run_state
+        .registry
+        .agent_pre()
+        .get_or_init(|| {
+            let mut linker = Linker::<AgentStoreState>::new(engine);
+            add_wasi_to_linker(&mut linker).expect("wasi linker");
+            add_to_linker(&mut linker, |s| s.run_state.clone()).expect("molecule linker");
+            linker
+                .instantiate_pre(component)
+                .expect("agent pre-instantiation")
+        })
+        .clone();
 
     let mut builder = WasiCtxBuilder::new();
     let effective_skills = skills_dir.as_deref().or_else(|| workspace.skills_dir());
