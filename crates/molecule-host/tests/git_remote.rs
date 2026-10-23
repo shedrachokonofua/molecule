@@ -87,7 +87,9 @@ fn native_command(dir: &Path, args: &[&str]) -> StdCommand {
 
 /// Run native git and return its stdout, failing on a non-zero exit.
 fn native_ok(dir: &Path, args: &[&str]) -> String {
-    let out = native_command(dir, args).output().expect("spawn native git");
+    let out = native_command(dir, args)
+        .output()
+        .expect("spawn native git");
     assert!(
         out.status.success(),
         "native git {args:?} failed: {}",
@@ -441,7 +443,14 @@ async fn clone_repo(
     workspace: &Workspace,
     remote: Arc<dyn GitRemote>,
 ) -> PathBuf {
-    git_ok(registry, workspace, "/work", &["clone", "-q", REMOTE_URL, "repo"], remote).await;
+    git_ok(
+        registry,
+        workspace,
+        "/work",
+        &["clone", "-q", REMOTE_URL, "repo"],
+        remote,
+    )
+    .await;
     workspace.root().join("repo")
 }
 
@@ -458,7 +467,14 @@ async fn commit_file(
     std::fs::write(repo.join(name), format!("{name}\n")).expect("write file");
     let cwd = format!("/work/{repo_rel}");
     git_ok(registry, workspace, &cwd, &["add", name], remote.clone()).await;
-    git_ok(registry, workspace, &cwd, &["commit", "-qm", message], remote).await;
+    git_ok(
+        registry,
+        workspace,
+        &cwd,
+        &["commit", "-qm", message],
+        remote,
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -500,7 +516,12 @@ async fn default_denies_every_connection() {
     )
     .await
     .expect("run git component");
-    assert_ne!(out.code, 0, "default policy must deny clone: {}", describe(&out));
+    assert_ne!(
+        out.code,
+        0,
+        "default policy must deny clone: {}",
+        describe(&out)
+    );
     assert!(
         !workspace.root().join("repo").join(".git").exists(),
         "a denied clone must not create a repository"
@@ -537,7 +558,10 @@ async fn clone_fetch_commit_push_against_native_stateless_rpc() -> anyhow::Resul
         .find(|r| r.advertised)
         .expect("clone reads an advertisement");
     assert_eq!(advert.service, GitService::UploadPack);
-    assert_eq!(advert.posts, 0, "the advertisement connection sends no POST");
+    assert_eq!(
+        advert.posts, 0,
+        "the advertisement connection sends no POST"
+    );
     let upload = cloned
         .iter()
         .find(|r| r.service == GitService::UploadPack && r.posts > 0)
@@ -551,7 +575,15 @@ async fn clone_fetch_commit_push_against_native_stateless_rpc() -> anyhow::Resul
     );
 
     // Commit inside the component and push it to the native upstream.
-    commit_file(&registry, &workspace, "repo", "new.txt", "component commit", hook.clone()).await;
+    commit_file(
+        &registry,
+        &workspace,
+        "repo",
+        "new.txt",
+        "component commit",
+        hook.clone(),
+    )
+    .await;
     git_ok(
         &registry,
         &workspace,
@@ -577,7 +609,14 @@ async fn clone_fetch_commit_push_against_native_stateless_rpc() -> anyhow::Resul
     // upstream gained a commit, so negotiation must send several haves.
     upstream.advance("upstream four")?;
     let before = remote.records().len();
-    git_ok(&registry, &workspace, "/work/repo", &["fetch", "-q", "origin"], hook.clone()).await;
+    git_ok(
+        &registry,
+        &workspace,
+        "/work/repo",
+        &["fetch", "-q", "origin"],
+        hook.clone(),
+    )
+    .await;
     let fetched = &remote.records()[before..];
     let post = fetched
         .iter()
@@ -590,12 +629,25 @@ async fn clone_fetch_commit_push_against_native_stateless_rpc() -> anyhow::Resul
     );
     assert!(!post.wants.is_empty(), "fetch wants the new commits");
     let tracking = native_ok(&repo, &["log", "--format=%s", "origin/master"]);
-    assert!(tracking.contains("upstream four"), "fetch must advance origin/master: {tracking}");
+    assert!(
+        tracking.contains("upstream four"),
+        "fetch must advance origin/master: {tracking}"
+    );
 
     upstream.advance("upstream five")?;
-    git_ok(&registry, &workspace, "/work/repo", &["fetch", "-q", "origin"], hook.clone()).await;
+    git_ok(
+        &registry,
+        &workspace,
+        "/work/repo",
+        &["fetch", "-q", "origin"],
+        hook.clone(),
+    )
+    .await;
     let tracking = native_ok(&repo, &["log", "--format=%s", "origin/master"]);
-    assert!(tracking.contains("upstream five"), "second fetch: {tracking}");
+    assert!(
+        tracking.contains("upstream five"),
+        "second fetch: {tracking}"
+    );
     native_fsck(&repo);
     Ok(())
 }
@@ -619,7 +671,15 @@ async fn rejected_push_fails_and_leaves_upstream_unchanged() -> anyhow::Result<(
     let (_dir, workspace) = temp_workspace();
     clone_repo(&registry, &workspace, hook.clone()).await;
 
-    commit_file(&registry, &workspace, "repo", "x.txt", "rejected", hook.clone()).await;
+    commit_file(
+        &registry,
+        &workspace,
+        "repo",
+        "x.txt",
+        "rejected",
+        hook.clone(),
+    )
+    .await;
     let before = native_ok(&upstream.bare, &["rev-parse", "master"]);
     let out = run_git(
         &registry,
@@ -670,7 +730,15 @@ async fn pull_is_ff_only_and_preserves_dirty_worktree() -> anyhow::Result<()> {
     );
 
     // Divergent history: a local commit and a different upstream commit.
-    commit_file(&registry, &workspace, "repo", "local.txt", "local divergent", hook.clone()).await;
+    commit_file(
+        &registry,
+        &workspace,
+        "repo",
+        "local.txt",
+        "local divergent",
+        hook.clone(),
+    )
+    .await;
     let local_tip = native_ok(&repo, &["rev-parse", "HEAD"]);
     upstream.advance("upstream divergent")?;
     let out = run_git(
@@ -681,7 +749,12 @@ async fn pull_is_ff_only_and_preserves_dirty_worktree() -> anyhow::Result<()> {
         hook,
     )
     .await;
-    assert_ne!(out.code, 0, "a divergent pull must fail: {}", describe(&out));
+    assert_ne!(
+        out.code,
+        0,
+        "a divergent pull must fail: {}",
+        describe(&out)
+    );
     assert_eq!(
         native_ok(&repo, &["rev-parse", "HEAD"]),
         local_tip,
