@@ -5,10 +5,17 @@
 default_branch = "main"
 max_writers = 1
 
-# ci_exec runs commands in sandbox-molecule (so/cicada
-# deploy/sandboxes/molecule): rust 1.99.0-trixie with the wasm targets.
+# ci_exec runs commands in the image this repository's own pipeline built
+# for the commit under test: deploy/ci published as
+# registry.gitlab.home.shdr.ch/so/molecule/ci:<commit sha> (its digest is
+# resolved through the registry). `sandbox_class` names the daimyo
+# SandboxClass (resources + allowed repository); `env` replaces the ENV
+# lines Cicada's old wrapper image set — the sandbox runs as uid 10001
+# with /workspace as the only writable path.
 [ci]
 sandbox_class = "molecule"
+sandbox_image = "registry.gitlab.home.shdr.ch/so/molecule/ci"
+env = { HOME = "/workspace/home", CARGO_HOME = "/workspace/home/.cargo", CARGO_NET_RETRY = "10" }
 
 [roles.writer]
 harness = "omp"
