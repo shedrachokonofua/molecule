@@ -105,7 +105,7 @@ impl RunState {
             max_streams: DEFAULT_MAX_STREAMS,
             depth_remaining: 0,
             deadline_at: std::time::Instant::now() + limits.epoch_deadline,
-            agent_bytes: Arc::new(Vec::new()),
+            agent_component: std::sync::OnceLock::new(),
             concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
             usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
                 input_tokens: 0,
