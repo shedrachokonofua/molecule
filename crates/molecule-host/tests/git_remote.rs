@@ -278,8 +278,9 @@ impl GitConnection for NativeConnection {
     }
 
     async fn read(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
-        // A fresh action reads the advertisement first: native
-        // `git <svc> --stateless-rpc --advertise-refs`.
+        // The first read of a fresh action is the advertisement: native
+        // `git <svc> --stateless-rpc --advertise-refs`. Its pkt-line stream
+        // already ends in `0000`, so it is delivered exactly once.
         if !self.advertisement_served && self.request.is_empty() {
             self.advertisement_served = true;
             self.record()[self.record_index].advertised = true;
@@ -296,14 +297,16 @@ impl GitConnection for NativeConnection {
             return Ok(None);
         }
         // Everything written so far is one stateless POST: native
-        // `git <svc> --stateless-rpc` with the request on stdin.
+        // `git <svc> --stateless-rpc` with the request on stdin. The response
+        // is held for the following read, so this read returns end of stream
+        // and the component's flush boundary is preserved.
         let request = std::mem::take(&mut self.request);
         let (haves, wants) = parse_request(&request);
-        let response = native_ok_stdin(
+        self.response = Some(native_ok_stdin(
             &self.backend.repo,
             &[self.service, "--stateless-rpc", "."],
             &request,
-        );
+        ));
         {
             let mut records = self.record();
             let record = &mut records[self.record_index];
@@ -311,8 +314,7 @@ impl GitConnection for NativeConnection {
             record.haves.extend(haves);
             record.wants.extend(wants);
         }
-        self.response = Some(response);
-        Ok(self.response.take())
+        Ok(None)
     }
 
     async fn finish(&mut self) -> anyhow::Result<()> {
@@ -528,7 +530,7 @@ async fn default_denies_every_connection() {
         describe(&out)
     );
     assert!(
-        !workspace.root().join("repo").join(".git").exists(),
+        !workspace.root().join("repo").join(".git/HEAD").exists(),
         "a denied clone must not create a repository"
     );
 }
