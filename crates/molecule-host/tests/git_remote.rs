@@ -604,7 +604,7 @@ async fn clone_fetch_commit_push_against_native_stateless_rpc() -> anyhow::Resul
         &registry,
         &workspace,
         "/work/repo",
-        &["push", "-q", "origin", "master"],
+        &["push", "-q", "origin", "refs/heads/master:refs/heads/master"],
         hook.clone(),
     )
     .await;
@@ -701,7 +701,7 @@ async fn rejected_push_fails_and_leaves_upstream_unchanged() -> anyhow::Result<(
         &registry,
         &workspace,
         "/work/repo",
-        &["push", "origin", "master"],
+        &["push", "origin", "refs/heads/master:refs/heads/master"],
         hook,
     )
     .await;
