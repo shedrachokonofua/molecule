@@ -37,7 +37,10 @@ The host links the remote connection resource for both captured and streaming
 commands, including local porcelain. Every connection goes through the
 configured `GitRemote` hook: `HostConfig::git_remote` for agent-spawned
 commands (including subagents), `run_command_with_git_remote` and
-`spawn_command_with_git_remote` for direct runs. Without a configured hook
+`spawn_command_with_git_remote` for direct runs. The `molecule` CLI installs
+an HTTP hook from `[[git.remotes]]` (see the repository README): each entry
+is a URL prefix, and an optional `token_env` is sent only as an
+`Authorization` header held by the host. Without a configured hook
 the default policy denies every connection.
 
 Author and committer come from `GIT_AUTHOR_*` and `GIT_COMMITTER_*`, including

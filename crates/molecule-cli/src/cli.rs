@@ -20,7 +20,8 @@ use molecule_host::registry::Registry;
 use molecule_host::run::Host;
 use molecule_host::workspace::{Workspace, WorkspaceMode};
 
-use crate::config::{ModelConfig, Subagents};
+use crate::config::{GitRemotes, ModelConfig, Subagents};
+use crate::git::HttpGitRemote;
 
 /// Components directory used when `--components` is not given, relative to the
 /// process's working directory: the checkout's build output. It is never read
@@ -147,6 +148,7 @@ pub fn run() -> anyhow::Result<()> {
 async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
     let mut model = ModelConfig::load(args.config.as_deref())?;
     let subagents = Subagents::load(args.config.as_deref())?;
+    let git_remotes = GitRemotes::load(args.config.as_deref())?;
     model.override_with(
         args.model.clone(),
         args.model_name.clone(),
@@ -202,7 +204,11 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
         .spawn_policy(SpawnPolicy {
             max_depth: subagents.max_depth,
             max_concurrency: subagents.max_concurrency,
-        });
+        })
+        .git_remote(Arc::new(HttpGitRemote::new(
+            crate::git::client()?,
+            git_remotes.policies,
+        )));
     let host = Host::new(config);
 
     let workspace = match &args.skills {
