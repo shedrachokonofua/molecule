@@ -1095,8 +1095,8 @@ fn main() {
             cwd: cwd.to_string(),
             ..CommandSpec::new("cat_rel", ["README.md", "deny-write"])
         };
-        let out = run_command_with_options(&registry, &readonly, &spec, &Limits::default(), None)
-            .await?;
+        let out =
+            run_command_with_options(&registry, &readonly, &spec, &Limits::default(), None).await?;
         assert_eq!(out.code, 0, "read-only cwd {cwd}");
         let mut child = spawn_command(&registry, &readonly, &spec, &Limits::default(), None);
         while child.read().await.is_some() {}
@@ -1108,7 +1108,13 @@ fn main() {
     let outside = tempfile::tempdir()?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(outside.path(), temp_work.path().join("escape"))?;
-    for cwd in ["/", "/work-other", "/work/../outside", "/work/sub/..", "/work/escape"] {
+    for cwd in [
+        "/",
+        "/work-other",
+        "/work/../outside",
+        "/work/sub/..",
+        "/work/escape",
+    ] {
         let spec = CommandSpec {
             cwd: cwd.to_string(),
             ..root_spec.clone()
