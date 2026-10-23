@@ -104,13 +104,8 @@ async fn allowlisted_fetch_sends_the_header_credential_and_posts_once() {
     assert_eq!(got, pack);
     post.finish().await.expect("finish post");
 
-    let posts: Vec<&Request> = server
-        .received_requests()
-        .await
-        .expect("requests")
-        .iter()
-        .filter(|r| r.method == "POST")
-        .collect();
+    let requests = server.received_requests().await.expect("requests");
+    let posts: Vec<&Request> = requests.iter().filter(|r| r.method == "POST").collect();
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0].body, request);
 }
@@ -125,13 +120,16 @@ async fn a_url_outside_the_allowlist_never_reaches_the_server() {
         .await;
     let remote = hook(vec![policy(&format!("{}/org/", server.uri()), Some(TOKEN))]);
     let remote: Arc<dyn GitRemote> = Arc::new(remote);
-    let err = remote
+    let err = match remote
         .connect(
             &format!("{}/other/repo.git", server.uri()),
             GitService::UploadPack,
         )
         .await
-        .expect_err("denied");
+    {
+        Ok(_) => panic!("denied URL opened a connection"),
+        Err(err) => err,
+    };
     assert!(
         format!("{err:#}").contains("not in the allowlist"),
         "{err:#}"
@@ -149,13 +147,16 @@ async fn a_url_outside_the_allowlist_never_reaches_the_server() {
 async fn an_empty_allowlist_denies_every_connection() {
     let server = MockServer::start().await;
     let remote: Arc<dyn GitRemote> = Arc::new(hook(vec![]));
-    let err = remote
+    let err = match remote
         .connect(
             &format!("{}/org/repo.git", server.uri()),
             GitService::UploadPack,
         )
         .await
-        .expect_err("denied");
+    {
+        Ok(_) => panic!("empty allowlist opened a connection"),
+        Err(err) => err,
+    };
     assert!(
         format!("{err:#}").contains("not in the allowlist"),
         "{err:#}"
@@ -170,10 +171,10 @@ async fn a_prefix_does_not_match_a_longer_authority_or_sibling_path() {
         Some(TOKEN),
     )]));
     let sibling = format!("{}/org-other/repo.git", server.uri());
-    let err = remote
-        .connect(&sibling, GitService::ReceivePack)
-        .await
-        .expect_err("sibling denied");
+    let err = match remote.connect(&sibling, GitService::ReceivePack).await {
+        Ok(_) => panic!("sibling path opened a connection"),
+        Err(err) => err,
+    };
     assert!(
         format!("{err:#}").contains("not in the allowlist"),
         "{err:#}"
