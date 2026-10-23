@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::git::GitRemotePolicy;
+
 /// Model settings shared by the config file and the flags.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelConfig {
@@ -28,6 +30,13 @@ impl Default for Subagents {
             max_concurrency: 4,
         }
     }
+}
+
+/// One `[[git.remotes]]` entry after the file has been read and its
+/// `token_env` resolved. The secret itself never lives in the config file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitRemotes {
+    pub policies: Vec<GitRemotePolicy>,
 }
 
 /// The model dialect spoken at `url`.
@@ -80,6 +89,23 @@ struct SubagentsFile {
     max_concurrency: Option<u32>,
 }
 
+/// One `[[git.remotes]]` entry as written in the file. `token_env` names a
+/// host environment variable; the file never contains the secret.
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+struct GitRemoteFile {
+    url: String,
+    #[serde(default)]
+    token_env: Option<String>,
+}
+
+/// The `[git]` table: an explicit allowlist of remotes. Absent means no
+/// remote is reachable.
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+struct GitFile {
+    #[serde(default)]
+    remotes: Vec<GitRemoteFile>,
+}
+
 /// The whole config file.
 #[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
 struct ConfigFile {
@@ -87,6 +113,8 @@ struct ConfigFile {
     model: ModelFile,
     #[serde(default)]
     subagents: SubagentsFile,
+    #[serde(default)]
+    git: GitFile,
 }
 
 impl ModelConfig {
@@ -152,6 +180,43 @@ impl Subagents {
         }
         Ok(subagents)
     }
+}
+
+impl GitRemotes {
+    /// A missing file or a file without `[git]` yields an empty allowlist,
+    /// which denies every connection. A `token_env` that is unset is an
+    /// error: a configured credential that cannot be read must not silently
+    /// fall back to an anonymous request.
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        let Some(file) = read_file(path)? else {
+            return Ok(Self::default());
+        };
+        let mut policies = Vec::with_capacity(file.git.remotes.len());
+        for remote in file.git.remotes {
+            validate_url_prefix(&remote.url)?;
+            let token = match remote.token_env {
+                Some(var) => Some(std::env::var(&var).map_err(|e| {
+                    anyhow::anyhow!("git remote `{}` token_env {var}: {e}", remote.url)
+                })?),
+                None => None,
+            };
+            policies.push(GitRemotePolicy {
+                url_prefix: remote.url,
+                token,
+            });
+        }
+        Ok(Self { policies })
+    }
+}
+
+/// An allowlist prefix is a scheme, an authority and optionally a path.
+/// Anything else (`git@host:path`, a bare host, a `git://` URL, userinfo, a
+/// query) is rejected at load so a typo cannot widen what the hook will
+/// later match. The parser is the same one the hook matches against.
+fn validate_url_prefix(prefix: &str) -> anyhow::Result<()> {
+    crate::git::parse_http_url(prefix)
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("git remote url `{prefix}` must be an http(s) prefix: {e:#}"))
 }
 
 /// Parses the config file at `path`, or the user default when `path` is
@@ -288,5 +353,65 @@ mod tests {
             Subagents::load(None).expect("default subagents"),
             Subagents::default()
         );
+    }
+
+    #[test]
+    fn test_git_remotes_resolve_token_env_and_keep_the_prefix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(
+            dir.path(),
+            "[[git.remotes]]\nurl = \"https://git.example/org/\"\ntoken_env = \"MOLECULE_TEST_GIT_TOKEN\"\n",
+        );
+        // SAFETY: this test binary is single-threaded; no other test reads
+        // the variable. The value is removed before returning.
+        unsafe { std::env::set_var("MOLECULE_TEST_GIT_TOKEN", "s3cret") };
+        let loaded = GitRemotes::load(Some(&path)).expect("load git remotes");
+        unsafe { std::env::remove_var("MOLECULE_TEST_GIT_TOKEN") };
+        assert_eq!(loaded.policies.len(), 1);
+        assert_eq!(loaded.policies[0].url_prefix, "https://git.example/org/");
+        assert_eq!(loaded.policies[0].token.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn test_a_missing_git_table_denies_every_remote() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(dir.path(), "[model]\nurl = \"http://localhost:1/v1\"\n");
+        let loaded = GitRemotes::load(Some(&path)).expect("load");
+        assert!(loaded.policies.is_empty());
+        assert!(GitRemotes::load(None).expect("default").policies.is_empty());
+    }
+
+    #[test]
+    fn test_an_unset_token_env_is_an_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(
+            dir.path(),
+            "[[git.remotes]]\nurl = \"https://git.example/org/\"\ntoken_env = \"MOLECULE_TEST_GIT_TOKEN_UNSET\"\n",
+        );
+        unsafe { std::env::remove_var("MOLECULE_TEST_GIT_TOKEN_UNSET") };
+        let err = GitRemotes::load(Some(&path)).expect_err("unset token_env");
+        assert!(format!("{err:#}").contains("token_env"), "{err:#}");
+    }
+
+    #[test]
+    fn test_a_non_http_prefix_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(
+            dir.path(),
+            "[[git.remotes]]\nurl = \"git@git.example:org/repo.git\"\n",
+        );
+        let err = GitRemotes::load(Some(&path)).expect_err("scp url");
+        assert!(format!("{err:#}").contains("http(s)"), "{err:#}");
+    }
+
+    #[test]
+    fn test_userinfo_in_a_prefix_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(
+            dir.path(),
+            "[[git.remotes]]\nurl = \"https://user:secret@git.example/org/\"\n",
+        );
+        let err = GitRemotes::load(Some(&path)).expect_err("userinfo");
+        assert!(format!("{err:#}").contains("userinfo"), "{err:#}");
     }
 }

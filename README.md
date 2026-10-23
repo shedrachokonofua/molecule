@@ -107,6 +107,29 @@ carry paths such as `root/child-1`. Embedders set the same limits through
 `HostConfig::spawn_policy`; cloned registries reuse compiled agent binaries,
 but every execution keeps its own store and workspace.
 
+## Git remotes
+
+The git command has no sockets. `clone`, `fetch`, `pull` and `push` reach a
+remote only through the CLI's HTTP hook, and only when the remote's URL is
+covered by an entry in the config file:
+
+```toml
+[[git.remotes]]
+url = "https://git.example/org/"
+token_env = "GIT_TOKEN"
+```
+
+`url` is a prefix: `https://git.example/org/` allows that host and path, and
+does not allow `https://git.example/org-other/` or any other host. The
+longest matching prefix wins. `token_env` names a host environment variable
+whose value is sent as an `Authorization` header (`Basic`, username
+`x-access-token`); omit it for an anonymous remote. The variable's value is
+read by the CLI and never handed to the agent or the git component. A URL
+that matches nothing is refused before any request is made, and redirects are
+not followed, so a credential cannot be sent to a host outside the list.
+With no `[[git.remotes]]` entries every remote is denied.
+
+
 ## What the spikes proved
 
 All measured on wasmtime and wasmCloud 2.10.3; details in
