@@ -26,7 +26,7 @@ mod git_bindings {
     });
 }
 
-struct GitConnectionResource(Box<dyn crate::hooks::GitConnection>);
+pub struct GitConnectionResource(Box<dyn crate::hooks::GitConnection>);
 
 impl git_bindings::molecule::git::remote::Host for CommandStoreState {
     async fn connect(
