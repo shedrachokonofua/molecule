@@ -479,10 +479,6 @@ async fn scripted_agent_runs_against_anthropic_wiremock() {
     })
     .await
     .unwrap();
-    eprintln!("STATUS {}", out.status);
-    eprintln!("STDOUT {}", stdout(&out));
-    eprintln!("STDERR {}", stderr(&out));
-
     assert!(out.status.success(), "run failed: {}", stderr(&out));
     assert!(
         stdout(&out).contains("Wrote greeting via Anthropic dialect"),
