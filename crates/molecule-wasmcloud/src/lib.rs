@@ -20,7 +20,6 @@ const RUN: &str = "molecule:agent/run@0.1.0";
 type Key = (String, String);
 
 struct Binding {
-    workload: ResolvedWorkload,
     component_id: String,
     component: wasmtime::component::Component,
     target: DispatchTarget,
@@ -142,7 +141,7 @@ impl HostPlugin for MoleculePlugin {
         let component = workload.instantiate_pre(component_id).await?.component().clone();
         let mut bindings = self.bindings.lock();
         ensure!(!bindings.contains_key(workload.id()), "only one molecule agent per workload is supported");
-        bindings.insert(workload.id().to_owned(), Arc::new(Binding { workload: workload.clone(), component_id: component_id.to_owned(), component, target, active: tokio::sync::Mutex::new(()) }));
+        bindings.insert(workload.id().to_owned(), Arc::new(Binding { component_id: component_id.to_owned(), component, target, active: tokio::sync::Mutex::new(()) }));
         Ok(())
     }
     async fn on_workload_unbind(&self, workload_id: &str, _: WitInterfaces<'_>) -> anyhow::Result<()> {
