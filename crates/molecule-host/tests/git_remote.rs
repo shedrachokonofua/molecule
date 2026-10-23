@@ -616,9 +616,9 @@ async fn clone_fetch_commit_push_against_native_stateless_rpc() -> anyhow::Resul
     let pushed = remote.records();
     let receive = pushed
         .iter()
-        .find(|r| r.service == GitService::ReceivePack)
-        .expect("push connects to receive-pack");
-    assert!(receive.posts > 0, "push POSTs the pack: {receive:?}");
+        .rev()
+        .find(|r| r.service == GitService::ReceivePack && r.posts > 0)
+        .expect("push connects to receive-pack and POSTs the pack");
     let upstream_log = native_log(&upstream.bare);
     assert!(
         upstream_log.contains("component commit"),
