@@ -3,29 +3,26 @@
 **Rust WebAssembly agents.** Build AI agents as wasm components that get a
 bash shell, a workspace, git and other tools — and start in milliseconds.
 
-> **Status: design and feasibility spikes.** The design is settled
-> ([docs/specs/2026-10-13-molecule-design.md](docs/specs/2026-10-13-molecule-design.md))
-> and each risky piece has been proven in [spikes/](spikes/README.md). The SDK,
-> host and CLI described below are not built yet; sections marked *planned*
-> describe the target, not something you can install today.
-
 ## Why
 
 Agents that write code or run shell commands usually get a container or a
 microVM per task: seconds to start, hundreds of megabytes each. molecule runs
 each agent run as a wasm instance instead:
 
-| | microVM per task | molecule (measured in spikes) |
+| | microVM per task | molecule |
 |---|---|---|
-| Start | ~4.5 s | 6–60 ms per request |
-| Memory | 256 MiB+ | a few MiB per instance |
+| Start | ~4.5 s | a few milliseconds per request |
+| Memory | 256 MiB+ | 178.49 MiB idle host with the built component registry |
 | Isolation | VM | wasm instance per run and per command |
+
+The numbers behind the molecule column are in
+[docs/perf/results.md](docs/perf/results.md).
 
 The trade-off: agents get a POSIX-ish toolset compiled to wasm (bash, git,
 coreutils, ripgrep, Python), not arbitrary Linux binaries. Agents that need
 Node, a browser or native tools are a poor fit.
 
-## What's in the box *(planned)*
+## What's in the box
 
 - **SDK** — the `molecule` crate: a ReAct agent loop, bash-first or file-tool
   action spaces, staged context management (compaction), plan tracking, stuck
@@ -41,14 +38,14 @@ Node, a browser or native tools are a poor fit.
 - **CLI** — `molecule run`, the reference embedder.
 - **Commands** — tools as wasm components that agents spawn from their shell:
   `git` (libgit2), coreutils (uutils), `rg`, `jq`, `python3`, `sqlite3`.
-- **wasmCloud plugin** — run agents on wasmCloud host groups.
+- **wasmCloud plugin** — `molecule-wasmcloud` runs agents on wasmCloud host
+  groups.
 
 Subagents share one compiled component and prepared linker, then execute in
 fresh stores with separate memory and workspace limits. A queued child does
 not compile or instantiate before it acquires an execution slot.
 
 ```sh
-# planned
 molecule run --model https://api.example.com/v1 --workspace ./repo \
   "find why the parser test fails and fix it"
 ```
@@ -142,29 +139,96 @@ that matches nothing is refused before any request is made, and redirects are
 not followed, so a credential cannot be sent to a host outside the list.
 With no `[[git.remotes]]` entries every remote is denied.
 
+## Install
 
-## What the spikes proved
+You need a Rust toolchain with the `wasm32-wasip1` and `wasm32-wasip2`
+targets, plus `wasi-sdk` and `cmake` for the C components. This repository
+fetches the pinned toolchains into `.tools/`:
 
-All measured on wasmtime and wasmCloud 2.10.3; details in
-[spikes/README.md](spikes/README.md).
+```sh
+bash tools/fetch-tool.sh wasi-sdk
+bash tools/fetch-tool.sh cmake
+scripts/build-components.sh
+cargo install --path crates/molecule-cli
+```
 
-- **Bash in wasm**: brush runs functions, loops, arrays, pipelines and
-  redirects over a preopened workspace; 6–30 ms per request end to end.
-- **git in wasm**: libgit2 built for WASI with three small patches — 1.77 MB,
-  8–21 ms and ~5 MB per command, output identical to native git. Dulwich
-  (Python) also works, at ~37 MB per command.
-- **wasmCloud**: long-running streaming requests (10 min), host-enforced egress
-  allowlists, and per-group host sizing.
+`scripts/build-components.sh` builds every command component and the stock
+agent into `target/components/`. `molecule` looks there by default, relative
+to the directory you run it from; pass `--components <dir>` to point it
+elsewhere.
+
+## Run
+
+```sh
+molecule run --model https://api.example.com/v1 --workspace ./repo \
+  "find why the parser test fails and fix it"
+```
+
+`--model` is the endpoint base URL and `--workspace` is the directory the
+agent works in, mounted at `/work`. Further flags:
+
+| Flag | Purpose |
+|---|---|
+| `--model-name` | model name sent to the endpoint |
+| `--api openai\|anthropic` | the dialect the endpoint speaks |
+| `--api-key-env VAR` | environment variable holding the API key |
+| `--action-space tools\|bash` | file tools plus bash, or bash only (default `bash`) |
+| `--skills DIR` | skills directory, mounted read-only at `/skills` |
+| `--components DIR` | command components directory (default `target/components`) |
+| `--config FILE` | config file |
+| `--session FILE` | session file to resume and update |
+
+**Config.** Settings that stay the same across runs live in a TOML file,
+`--config` or `~/.config/molecule/config.toml` when it exists. A flag that is
+present wins over the file.
+
+```toml
+[model]
+url = "https://api.example.com/v1"
+name = "example-model"
+api = "openai"
+api_key_env = "MODEL_API_KEY"
+
+[subagents]
+max_depth = 2
+max_concurrency = 4
+
+[[git.remotes]]
+url = "https://git.example/org/"
+token_env = "GIT_TOKEN"
+```
+
+**Sessions.** A run starts fresh and stores nothing unless you pass
+`--session FILE`. With it, the run resumes from the file and the state the
+agent returns is written back atomically, so a killed run cannot leave a
+half-written session behind. The session holds conversation state only; it
+never holds credentials.
+
+**Git allowlist.** Remote git works only for URLs covered by a
+`[[git.remotes]]` entry, as described above. With no entries every remote is
+denied.
+
+**Subagents.** The `[subagents]` table sets how deep children may nest and how
+many run at once. The stock agent exposes its `task` tool only while spawn
+depth remains.
+
+## Performance
+
+[docs/perf/results.md](docs/perf/results.md) reports the spec §7 paths — run
+start, command spawn, `git status`/`diff`/`log`, idle host memory, subagent
+start and `python3` spawn — measured on the CI machine, each against its
+target.
 
 ## Repository layout
 
 ```
 docs/specs/   design
+docs/perf/    measured performance against the spec §7 targets
 spikes/       feasibility experiments (throwaway; each has its own build script)
-wit/          WIT packages                      (planned)
-crates/       molecule, molecule-host, molecule-cli, molecule-wasmcloud (planned)
-agents/       molecule-agent                    (planned)
-commands/     build recipes for command components (planned)
+wit/          WIT packages
+crates/       molecule, molecule-host, molecule-cli, molecule-wasmcloud
+agents/       molecule-agent
+commands/     build recipes for the command components
 ```
 
 ## Building the spikes
@@ -177,14 +241,6 @@ cd spikes/lg2-wasi && ./build.sh          # libgit2 + lg2 as a WASI component
 cd spikes/gogit-wasi && ./build.sh        # go-git CLI for wasip1
 cd spikes/dulwich-wasi && ./fetch.sh      # Dulwich on CPython-for-WASI
 ```
-
-## Roadmap
-
-1. WIT packages and `molecule-host`: workspace scoping, command registry,
-   `process/spawn`; `git` and coreutils as commands.
-2. SDK and `molecule-agent`; `molecule run` end to end against a real model.
-3. More commands (`rg`, `jq`, `python3`, `sqlite3`) and git remotes.
-4. wasmCloud host plugin.
 
 ## License
 
