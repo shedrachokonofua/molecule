@@ -51,7 +51,6 @@ struct TimingReport {
     met: Option<bool>,
 }
 
-
 /// The components directory and the agent bytes, shared by every benchmark.
 ///
 /// One registry means one wasmtime engine and one compile per component. The
