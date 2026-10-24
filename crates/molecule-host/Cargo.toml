@@ -30,6 +30,3 @@ criterion = "0.5"
 name = "perf"
 harness = false
 
-[[example]]
-name = "idle-memory"
-path = "benches/idle-memory.rs"
