@@ -33,13 +33,12 @@ const RUN_START_TARGET: Duration = Duration::from_millis(100);
 const COMMAND_SPAWN_TARGET: Duration = Duration::from_millis(10);
 const GIT_TARGET: Duration = Duration::from_millis(50);
 
-/// Samples behind the compiled report, one per path. Each batch discards its
-/// first iteration as a warmup, so the report holds one fewer than this.
-const RUN_START_SAMPLES: u64 = 101;
-const COMMAND_SPAWN_SAMPLES: u64 = 101;
-const GIT_SAMPLES: u64 = 101;
-const SUBAGENT_SAMPLES: u64 = 51;
-const PYTHON3_SAMPLES: u64 = 21;
+/// Measured samples, after one additional warmup iteration per batch.
+const RUN_START_SAMPLES: u64 = 100;
+const COMMAND_SPAWN_SAMPLES: u64 = 100;
+const GIT_SAMPLES: u64 = 100;
+const SUBAGENT_SAMPLES: u64 = 50;
+const PYTHON3_SAMPLES: u64 = 20;
 
 #[derive(serde::Serialize)]
 struct TimingReport {
@@ -320,7 +319,7 @@ async fn command_batch(
 ) -> (Vec<f64>, Duration) {
     let mut samples = Vec::with_capacity(iterations as usize);
     let mut total = Duration::ZERO;
-    for index in 0..iterations {
+    for index in 0..=iterations {
         let start = Instant::now();
         let output = run_command(registry, workspace, spec)
             .await
@@ -350,12 +349,12 @@ fn run_start_batch(
     runtime: &Runtime,
     iterations: u64,
 ) -> (Vec<f64>, Duration) {
-    let model = ScriptedModel::new((0..iterations).map(|_| text_turn("done")).collect());
+    let model = ScriptedModel::new((0..=iterations).map(|_| text_turn("done")).collect());
     let host = host_with(shared.registry.clone(), model, SpawnPolicy::default());
     runtime.block_on(async {
         let mut samples = Vec::with_capacity(iterations as usize);
         let mut total = Duration::ZERO;
-        for index in 0..iterations {
+        for index in 0..=iterations {
             let fixture = Fixture::new();
             let start = Instant::now();
             let handle = host.run_agent(bytes, fixture.workspace(), agent_request("say done", 0));
@@ -383,13 +382,13 @@ fn subagent_batch(
     iterations: u64,
 ) -> (Vec<f64>, Duration) {
     let mut turns = Vec::with_capacity(iterations as usize * 2);
-    for _ in 0..iterations {
+    for _ in 0..=iterations {
         turns.push(task_turn("child work"));
         turns.push(text_turn("parent done"));
     }
     let model = ScriptedModel::new(turns).routing(vec![(
         "child work".to_string(),
-        (0..iterations).map(|_| text_turn("child done")).collect(),
+        (0..=iterations).map(|_| text_turn("child done")).collect(),
     )]);
     let host = host_with(
         shared.registry.clone(),
@@ -402,7 +401,7 @@ fn subagent_batch(
     runtime.block_on(async {
         let mut samples = Vec::with_capacity(iterations as usize);
         let mut total = Duration::ZERO;
-        for index in 0..iterations {
+        for index in 0..=iterations {
             let fixture = Fixture::new();
             let start = Instant::now();
             let handle = host.run_agent(bytes, fixture.workspace(), agent_request("delegate", 2));
@@ -426,11 +425,6 @@ fn subagent_batch(
         (samples, total)
     })
 }
-
-// Idle host memory is measured by the `idle-memory` example, not here: this
-// bench binary links criterion and its plotting backend, whose own RSS would
-// dominate a measurement of `Registry::load` plus `Host::new`.
-fn host_memory(_c: &mut Criterion) {}
 
 fn run_start(c: &mut Criterion) {
     let Some(shared) = shared() else {
@@ -623,9 +617,6 @@ fn python3_spawn(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    // Idle memory first: later benchmarks leave their own allocations in the
-    // process RSS this measurement reports.
-    host_memory,
     run_start,
     command_spawn,
     git,

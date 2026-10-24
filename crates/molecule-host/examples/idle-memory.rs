@@ -1,8 +1,7 @@
 //! RSS of a process that does nothing but `Registry::load` and `Host::new`.
 //!
-//! The criterion bench binary links criterion and its plotting backend, which
-//! dominate its RSS, so the idle-host figure for `docs/perf/results.md` is
-//! measured here instead. Prints the JSON report to stdout.
+//! A separate process avoids counting the criterion harness or allocations
+//! retained by earlier benchmarks. Prints the JSON report to stdout.
 
 use molecule_host::hooks::HostConfig;
 use molecule_host::registry::Registry;
