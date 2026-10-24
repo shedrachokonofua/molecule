@@ -25,3 +25,7 @@ tokio = { workspace = true, features = ["full"] }
 wat = "1"
 wasmtime = { workspace = true, features = ["component-model"] }
 criterion = "0.5"
+
+[[bench]]
+name = "perf"
+harness = false
