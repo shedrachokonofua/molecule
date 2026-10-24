@@ -12,7 +12,7 @@ each agent run as a wasm instance instead:
 | | microVM per task | molecule |
 |---|---|---|
 | Start | ~4.5 s | a few milliseconds per request |
-| Memory | 256 MiB+ | tens of MiB for the idle host |
+| Memory | 256 MiB+ | 178.49 MiB idle host with the built component registry |
 | Isolation | VM | wasm instance per run and per command |
 
 The numbers behind the molecule column are in
