@@ -32,14 +32,14 @@ const AGENT: &str = "molecule-agent";
 const RUN_START_TARGET: Duration = Duration::from_millis(100);
 const COMMAND_SPAWN_TARGET: Duration = Duration::from_millis(10);
 const GIT_TARGET: Duration = Duration::from_millis(50);
-const HOST_MEMORY_TARGET_MIB: f64 = 100.0;
 
-/// Samples behind the compiled report, one per path.
-const RUN_START_SAMPLES: u64 = 100;
-const COMMAND_SPAWN_SAMPLES: u64 = 100;
-const GIT_SAMPLES: u64 = 100;
-const SUBAGENT_SAMPLES: u64 = 50;
-const PYTHON3_SAMPLES: u64 = 10;
+/// Samples behind the compiled report, one per path. Each batch discards its
+/// first iteration as a warmup, so the report holds one fewer than this.
+const RUN_START_SAMPLES: u64 = 101;
+const COMMAND_SPAWN_SAMPLES: u64 = 101;
+const GIT_SAMPLES: u64 = 101;
+const SUBAGENT_SAMPLES: u64 = 51;
+const PYTHON3_SAMPLES: u64 = 21;
 
 #[derive(serde::Serialize)]
 struct TimingReport {
@@ -51,20 +51,13 @@ struct TimingReport {
     met: Option<bool>,
 }
 
-#[derive(serde::Serialize)]
-struct MemoryReport {
-    path: &'static str,
-    unit: &'static str,
-    target_mib: f64,
-    rss_mib: f64,
-    met: bool,
-}
 
 /// The components directory and the agent bytes, shared by every benchmark.
 ///
 /// One registry means one wasmtime engine and one compile per component. The
-/// agent binary is compiled by [`warm_agent`], so the idle-memory measurement
-/// stays what spec §7 describes: `Registry::load` plus `Host::new`.
+/// agent binary is compiled by [`warm_agent`] before the agent benchmarks, so
+/// it is not part of the idle-memory measurement, which is taken by the
+/// `idle-memory` example.
 struct Shared {
     registry: Registry,
     agent: Option<Vec<u8>>,
@@ -328,7 +321,7 @@ async fn command_batch(
 ) -> (Vec<f64>, Duration) {
     let mut samples = Vec::with_capacity(iterations as usize);
     let mut total = Duration::ZERO;
-    for _ in 0..iterations {
+    for index in 0..iterations {
         let start = Instant::now();
         let output = run_command(registry, workspace, spec)
             .await
@@ -341,6 +334,11 @@ async fn command_batch(
             spec.name,
             String::from_utf8_lossy(&output.stderr)
         );
+        // The compiled report discards the first iteration: it pays for
+        // the component's first instantiation and page faults.
+        if index == 0 {
+            continue;
+        }
         total += elapsed;
         samples.push(ms(elapsed));
     }
@@ -358,7 +356,7 @@ fn run_start_batch(
     runtime.block_on(async {
         let mut samples = Vec::with_capacity(iterations as usize);
         let mut total = Duration::ZERO;
-        for _ in 0..iterations {
+        for index in 0..iterations {
             let fixture = Fixture::new();
             let start = Instant::now();
             let handle = host.run_agent(bytes, fixture.workspace(), agent_request("say done", 0));
@@ -369,6 +367,9 @@ fn run_start_batch(
             drop(events);
             let outcome = handle.join().await.expect("run completes");
             assert_eq!(outcome.status, Status::Completed);
+            if index == 0 {
+                continue;
+            }
             total += elapsed;
             samples.push(ms(elapsed));
         }
@@ -402,7 +403,7 @@ fn subagent_batch(
     runtime.block_on(async {
         let mut samples = Vec::with_capacity(iterations as usize);
         let mut total = Duration::ZERO;
-        for _ in 0..iterations {
+        for index in 0..iterations {
             let fixture = Fixture::new();
             let start = Instant::now();
             let handle = host.run_agent(bytes, fixture.workspace(), agent_request("delegate", 2));
@@ -417,6 +418,9 @@ fn subagent_batch(
             drop(events);
             let outcome = handle.join().await.expect("parent run completes");
             assert_eq!(outcome.status, Status::Completed);
+            if index == 0 {
+                continue;
+            }
             total += elapsed;
             samples.push(ms(elapsed));
         }
@@ -424,50 +428,10 @@ fn subagent_batch(
     })
 }
 
-fn host_memory(_c: &mut Criterion) {
-    let Some(shared) = shared() else {
-        eprintln!("skipping host memory: components are not built");
-        return;
-    };
-    // The agent is deliberately not compiled here: this is `Registry::load`
-    // over the command components plus `Host::new`, as spec §7 states.
-    let host = Host::new(HostConfig::new(shared.registry.clone()));
-    let rss_mib = rss_mib();
-    drop(host);
-    let met = rss_mib < HOST_MEMORY_TARGET_MIB;
-    println!(
-        "Host memory, idle: {rss_mib:.1} MiB RSS < {HOST_MEMORY_TARGET_MIB:.0} MiB target ({})",
-        if met { "met" } else { "missed" }
-    );
-    if report_enabled() {
-        record(
-            "host_memory_idle",
-            &MemoryReport {
-                path: "Host memory, idle",
-                unit: "MiB",
-                target_mib: HOST_MEMORY_TARGET_MIB,
-                rss_mib,
-                met,
-            },
-        );
-    }
-}
-
-fn rss_mib() -> f64 {
-    let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
-    let line = status
-        .lines()
-        .find(|line| line.starts_with("VmRSS:"))
-        .expect("VmRSS in /proc/self/status");
-    let kib: f64 = line
-        .trim_start_matches("VmRSS:")
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .expect("parse VmRSS");
-    kib / 1024.0
-}
+// Idle host memory is measured by the `idle-memory` example, not here: this
+// bench binary links criterion and its plotting backend, whose own RSS would
+// dominate a measurement of `Registry::load` plus `Host::new`.
+fn host_memory(_c: &mut Criterion) {}
 
 fn run_start(c: &mut Criterion) {
     let Some(shared) = shared() else {
@@ -642,7 +606,6 @@ fn python3_spawn(c: &mut Criterion) {
         record("python3_spawn", &report);
     }
     let mut group = c.benchmark_group("python3_spawn");
-    group.sample_size(10);
     group.throughput(Throughput::Elements(1));
     group.bench_function("spawn", |b| {
         b.iter_custom(|iterations| {
