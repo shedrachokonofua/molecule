@@ -107,6 +107,19 @@ carry paths such as `root/child-1`. Embedders set the same limits through
 `HostConfig::spawn_policy`; cloned registries reuse compiled agent binaries,
 but every execution keeps its own store and workspace.
 
+## wasmCloud embedding
+
+`molecule-wasmcloud::MoleculePlugin::new(HostConfig)` registers Molecule's
+interfaces with an in-process wash-runtime host via `HostBuilder::with_plugin`.
+Deploy one agent component per workload with a read-write host-path volume
+mounted at `/work`, then call `MoleculePlugin::run` with the workload ID,
+the same directory as a `Workspace`, a `RunRequest`, and a `ControlSource`.
+The plugin checks the actual preopened directory identity before invoking the
+agent; a different workspace or a missing/read-only `/work` mount is rejected.
+The agent's file tools and spawned commands therefore share one workspace.
+Calls on the same workload are serialized; different workloads keep separate
+run state. The plugin uses the pinned wash-runtime revision in `tools/pins.env`.
+
 ## Git remotes
 
 The git command has no sockets. `clone`, `fetch`, `pull` and `push` reach a
