@@ -102,10 +102,8 @@ fn report_enabled() -> bool {
 }
 
 fn record(name: &str, report: &impl serde::Serialize) {
-    let dir = std::env::var_os("BENCH_REPORT_DIR").map_or_else(
-        || PathBuf::from("target").join("bench"),
-        PathBuf::from,
-    );
+    let dir = std::env::var_os("BENCH_REPORT_DIR")
+        .map_or_else(|| PathBuf::from("target").join("bench"), PathBuf::from);
     std::fs::create_dir_all(&dir).expect("create bench report directory");
     let path = dir.join(format!("{name}.json"));
     let bytes = serde_json::to_vec_pretty(report).expect("serialize bench report");
@@ -302,7 +300,13 @@ fn git_fixture(shared: &Shared, runtime: &Runtime) -> Option<Fixture> {
     runtime.block_on(async {
         setup_git(&shared.registry, &workspace, &["init"], &identity).await;
         fixture.write("README.md", b"fixture\n");
-        setup_git(&shared.registry, &workspace, &["add", "README.md"], &identity).await;
+        setup_git(
+            &shared.registry,
+            &workspace,
+            &["add", "README.md"],
+            &identity,
+        )
+        .await;
         setup_git(
             &shared.registry,
             &workspace,
@@ -357,11 +361,7 @@ fn run_start_batch(
         for _ in 0..iterations {
             let fixture = Fixture::new();
             let start = Instant::now();
-            let handle = host.run_agent(
-                bytes,
-                fixture.workspace(),
-                agent_request("say done", 0),
-            );
+            let handle = host.run_agent(bytes, fixture.workspace(), agent_request("say done", 0));
             let mut events = handle.events();
             let first = events.next().await.expect("first run event");
             let elapsed = start.elapsed();
@@ -405,11 +405,7 @@ fn subagent_batch(
         for _ in 0..iterations {
             let fixture = Fixture::new();
             let start = Instant::now();
-            let handle = host.run_agent(
-                bytes,
-                fixture.workspace(),
-                agent_request("delegate", 2),
-            );
+            let handle = host.run_agent(bytes, fixture.workspace(), agent_request("delegate", 2));
             let mut events = handle.events();
             loop {
                 let tagged = events.next().await.expect("run event");
