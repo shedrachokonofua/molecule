@@ -55,9 +55,24 @@ pub fn provider(
         ),
         None => None,
     };
+    Ok(provider_with_key(client, url, api, model_name, api_key))
+}
+
+/// Builds a provider from a key the embedder already holds.
+///
+/// Embedders that serve many runs at once hold a credential per run (a
+/// per-task virtual key, say), which a process-wide environment variable
+/// cannot carry. The key is sent as a bearer token and never reaches the guest.
+pub fn provider_with_key(
+    client: reqwest::Client,
+    url: &str,
+    api: crate::config::Api,
+    model_name: Option<String>,
+    api_key: Option<String>,
+) -> Arc<dyn ModelProvider> {
     let model_name = model_name.unwrap_or_else(|| DEFAULT_MODEL_NAME.to_string());
     let base = url.trim_end_matches('/');
-    Ok(match api {
+    match api {
         crate::config::Api::Openai => Arc::new(OpenAi {
             endpoint: format!("{base}/chat/completions"),
             model_name,
@@ -77,7 +92,7 @@ pub fn provider(
                 client,
             })
         }
-    })
+    }
 }
 
 /// The OpenAI-compatible dialect: `POST {url}/chat/completions`.
