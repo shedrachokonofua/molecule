@@ -583,5 +583,31 @@ mod component {
         fn plan(&mut self, plan: &str) {
             events::emit(&Event::Plan(plan.to_string()));
         }
+
+        fn text(&mut self, msg: &str, block: u32, text: &str) {
+            events::emit(&Event::Text(self::molecule::agent::types::TextEvent {
+                msg: msg.to_string(),
+                block,
+                text: text.to_string(),
+            }));
+        }
+
+        fn tool_call(&mut self, call: &ToolCall) {
+            events::emit(&Event::ToolCall(model_types::ToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                args_json: call.args_json.clone(),
+            }));
+        }
+
+        fn tool_result(&mut self, id: &str, output: &str, is_error: bool) {
+            events::emit(&Event::ToolResult(
+                self::molecule::agent::types::ToolResult {
+                    id: id.to_string(),
+                    output: output.to_string(),
+                    is_error,
+                },
+            ));
+        }
     }
 }

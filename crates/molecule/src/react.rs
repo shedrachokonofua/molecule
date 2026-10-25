@@ -170,9 +170,30 @@ pub enum Verdict {
 }
 
 /// Receives events and deltas as the run progresses.
+///
+/// Deltas are lossy live hints; the final events (`text`, `tool_call`,
+/// `tool_result`) are what an embedder records (design §2.1). The final
+/// methods default to no-ops so a sink that only streams need not name them.
 pub trait EventSink {
     fn delta(&mut self, delta: Delta);
     fn plan(&mut self, plan: &str);
+
+    /// A model message's complete text, under the same `msg` and `block` as
+    /// its deltas, so it replaces them.
+    fn text(&mut self, msg: &str, block: u32, text: &str) {
+        let _ = (msg, block, text);
+    }
+
+    /// A tool call the model made, before its policy check and execution.
+    fn tool_call(&mut self, call: &ToolCall) {
+        let _ = call;
+    }
+
+    /// The observation a tool call produced: its output, a refusal, or the
+    /// note that it never ran.
+    fn tool_result(&mut self, id: &str, output: &str, is_error: bool) {
+        let _ = (id, output, is_error);
+    }
 }
 
 /// Tracks identical consecutive calls and identical consecutive failures.
@@ -345,7 +366,10 @@ pub fn run_resumed(
     let mut inbox: Vec<Control> = Vec::new();
     let mut steers: Vec<String> = Vec::new();
 
-    for _turn in 0..config.bounds.max_turns {
+    for step in 0..config.bounds.max_turns {
+        // Each model message gets its own id, unique within the run, so a
+        // message's deltas and its final text pair up (design §2.1).
+        let msg = format!("{MODEL_MSG}-{}", step + 1);
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
             return finish(Status::Deadline, String::new(), history, plan, &compaction);
         }
@@ -388,14 +412,17 @@ pub fn run_resumed(
         }
 
         let mut coalescer = DeltaCoalescer::default();
+        let mut text_block: Option<u32> = None;
         let turn = {
             let mut on_piece = |piece: StreamPiece| {
                 let now = Instant::now();
+                if piece.kind == DeltaKind::Text {
+                    text_block.get_or_insert(piece.block);
+                }
                 for delta in coalescer.check_timeouts(now) {
                     sink.delta(delta);
                 }
-                for delta in coalescer.push_at(MODEL_MSG, piece.block, piece.kind, &piece.text, now)
-                {
+                for delta in coalescer.push_at(&msg, piece.block, piece.kind, &piece.text, now) {
                     sink.delta(delta);
                 }
             };
@@ -422,6 +449,9 @@ pub fn run_resumed(
                 );
             }
         };
+        if !turn.text.is_empty() {
+            sink.text(&msg, text_block.unwrap_or(0), &turn.text);
+        }
 
         if turn.tool_calls.is_empty() {
             match check_answer(&turn.text, config.answer_schema) {
@@ -444,6 +474,9 @@ pub fn run_resumed(
             tool_calls: turn.tool_calls.clone(),
         });
 
+        for call in &turn.tool_calls {
+            sink.tool_call(call);
+        }
         let observations = run_calls(
             &turn.tool_calls,
             config.plan_enabled,
@@ -465,6 +498,7 @@ pub fn run_resumed(
         for (call, observation) in turn.tool_calls.iter().zip(observations) {
             let Some((output, is_error)) = observation else {
                 pending.push(call.id.clone());
+                sink.tool_result(&call.id, NOT_RUN, true);
                 history.push(Message::Observation {
                     call_id: call.id.clone(),
                     output: NOT_RUN.to_string(),
@@ -472,6 +506,7 @@ pub fn run_resumed(
                 });
                 continue;
             };
+            sink.tool_result(&call.id, &output, is_error);
             history.push(Message::Observation {
                 call_id: call.id.clone(),
                 output,
@@ -1156,6 +1191,9 @@ mod loop_tests {
     struct Recorder {
         deltas: Vec<Delta>,
         plans: Vec<String>,
+        texts: Vec<(String, u32, String)>,
+        calls: Vec<String>,
+        results: Vec<(String, String, bool)>,
     }
 
     impl EventSink for Recorder {
@@ -1164,6 +1202,16 @@ mod loop_tests {
         }
         fn plan(&mut self, plan: &str) {
             self.plans.push(plan.to_string());
+        }
+        fn text(&mut self, msg: &str, block: u32, text: &str) {
+            self.texts.push((msg.to_string(), block, text.to_string()));
+        }
+        fn tool_call(&mut self, call: &ToolCall) {
+            self.calls.push(call.id.clone());
+        }
+        fn tool_result(&mut self, id: &str, output: &str, is_error: bool) {
+            self.results
+                .push((id.to_string(), output.to_string(), is_error));
         }
     }
 
@@ -1326,6 +1374,21 @@ mod loop_tests {
 
         let denied = out.history.iter().any(|m| matches!(m, Message::Observation { output, is_error: true, .. } if output == "destructive command"));
         assert!(denied, "a deny verdict must be the observation text");
+        // The embedder sees the call and its refusal as final events, and the
+        // answer's text under the second model message's id.
+        assert_eq!(sink.calls, vec!["id-bash".to_string()]);
+        assert_eq!(
+            sink.results,
+            vec![(
+                "id-bash".to_string(),
+                "destructive command".to_string(),
+                true
+            )]
+        );
+        assert_eq!(
+            sink.texts,
+            vec![("model-2".to_string(), 0, "ok".to_string())]
+        );
     }
 
     #[test]
@@ -1449,7 +1512,12 @@ mod loop_tests {
         assert!(
             sink.deltas
                 .iter()
-                .all(|d| d.msg == MODEL_MSG && d.kind == DeltaKind::Text)
+                .all(|d| d.msg == "model-1" && d.kind == DeltaKind::Text)
+        );
+        assert_eq!(
+            sink.texts,
+            vec![("model-1".to_string(), 0, "hello world".to_string())],
+            "the final text replaces the deltas under the same msg and block"
         );
         assert_eq!(sink.deltas[0].offset, 0);
         let assistant_texts: Vec<&str> = out
