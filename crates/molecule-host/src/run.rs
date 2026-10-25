@@ -329,6 +329,7 @@ pub(crate) async fn execute_agent(
         .clone()
         .with_skills_dir(effective_skills.map(std::path::Path::to_path_buf));
     effective_ws.apply_to_wasi(&mut builder)?;
+    builder.envs(&run_state.agent_env);
     let wasi_ctx = builder.build();
 
     let state = AgentStoreState {

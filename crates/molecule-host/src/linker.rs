@@ -80,6 +80,9 @@ pub struct RunState {
     pub cancel_flag: Arc<std::sync::atomic::AtomicBool>,
     /// `deadline_ms` given to each child this run spawned, in spawn order.
     pub child_deadlines: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// Environment the agent instance starts with (`HostConfig::agent_env`);
+    /// its shell exports it to every command it spawns. Children inherit it.
+    pub agent_env: Arc<[(String, String)]>,
     resources: tokio::sync::Mutex<RunResources>,
 }
 
@@ -118,6 +121,7 @@ impl RunState {
             cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             child_deadlines: Arc::new(std::sync::Mutex::new(Vec::new())),
+            agent_env: Arc::from(Vec::new()),
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
@@ -165,6 +169,7 @@ impl RunState {
             cancel_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             child_deadlines: Arc::new(std::sync::Mutex::new(Vec::new())),
+            agent_env: Arc::from(config.agent_env.clone()),
             max_children,
             max_streams: DEFAULT_MAX_STREAMS,
             resources: tokio::sync::Mutex::new(RunResources::default()),
@@ -208,6 +213,7 @@ impl RunState {
         child.cancel_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         child.cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         child.child_deadlines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        child.agent_env = self.agent_env.clone();
         child
     }
 
@@ -691,5 +697,29 @@ mod tests {
             .await
             .expect("shutdown must terminate children promptly");
         assert_progress_stops(&progress).await;
+    }
+
+    #[tokio::test]
+    async fn test_agent_env_reaches_root_and_child_runs() {
+        let (_reg_temp, registry) = progress_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let env = vec![("GIT_AUTHOR_NAME".to_string(), "daimyo-o-a".to_string())];
+        let config = HostConfig::new(registry).agent_env(env.clone());
+        let root = RunState::from_config(
+            &config,
+            Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadWrite),
+            "root",
+        );
+        assert_eq!(&*root.agent_env, env.as_slice());
+        let child = root.child_state(
+            Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadOnly),
+            0,
+            "root/child-1",
+        );
+        assert_eq!(
+            &*child.agent_env,
+            env.as_slice(),
+            "a subagent keeps the attribution"
+        );
     }
 }

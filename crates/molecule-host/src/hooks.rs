@@ -186,6 +186,11 @@ pub struct HostConfig {
     pub git_remote: Arc<dyn GitRemote>,
     pub spawn_policy: SpawnPolicy,
     pub session_store: Arc<dyn SessionStore>,
+    /// Environment every agent instance starts with. The SDK's shell exports
+    /// it to the commands it spawns, so an embedder can set, say, git commit
+    /// attribution (`GIT_AUTHOR_NAME`, …) without the guest choosing it.
+    /// Never put a credential here: the guest can read it.
+    pub agent_env: Vec<(String, String)>,
 }
 
 impl HostConfig {
@@ -202,7 +207,15 @@ impl HostConfig {
             git_remote: Arc::new(DefaultGitRemote),
             spawn_policy: SpawnPolicy::default(),
             session_store: Arc::new(MemorySessionStore::default()),
+            agent_env: Vec::new(),
         }
+    }
+
+    /// Sets the environment every agent instance starts with (see
+    /// [`HostConfig::agent_env`]).
+    pub fn agent_env(mut self, env: Vec<(String, String)>) -> Self {
+        self.agent_env = env;
+        self
     }
 
     pub fn limits(mut self, limits: Limits) -> Self {
