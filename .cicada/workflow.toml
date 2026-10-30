@@ -23,11 +23,9 @@ model = "moira/strong"
 effort = "high"
 budget_usd = 20
 
-# Each lens is the daimyo agent `lens-<name>` in daimyo project `molecule`
-# (org cicada).
-[[lenses]]
-name = "molecule-review"
-model = "moira/strong"
+# Review: Cicada's default lenses (spec, diff, security, performance,
+# integration; Cicada decision 66). Add [[lenses]] here only to override one
+# by name or to add a repository-specific lens.
 
 # Long builds run through ci_exec, whose declared timeout counts as busy, so
 # silence means a stuck writer. A writer pushes (WIP with ci.skip) at least
