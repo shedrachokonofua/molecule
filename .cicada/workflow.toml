@@ -19,7 +19,7 @@ env = { HOME = "/workspace/home", CARGO_HOME = "/workspace/home/.cargo", CARGO_N
 
 [roles.writer]
 harness = "omp"
-model = "moira/strong"
+model = "moira/balanced"
 effort = "high"
 budget_usd = 20
 
