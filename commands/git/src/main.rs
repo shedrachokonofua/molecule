@@ -142,13 +142,95 @@ fn expand_short_bundles(args: &[String]) -> Vec<String> {
     out
 }
 
+/// The version line `git --version` and `git version` print: native git 2.39's
+/// output format, naming this component as what implements it.
+const VERSION_LINE: &str = "git version 2.39.0 (molecule libgit2 subset)";
+
+/// `init.defaultBranch` from `-c`, else native git 2.39's default.
+static DEFAULT_BRANCH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// `-c` keys whose native effect this component already has: it never signs,
+/// colours, pages or prints advice.
+fn config_is_inert(key: &str) -> bool {
+    matches!(
+        key,
+        "commit.gpgsign" | "tag.gpgsign" | "core.pager" | "safe.directory"
+    ) || ["color.", "pager.", "advice."]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+/// Applies one `-c name=value`. An identity key fills the matching
+/// `GIT_AUTHOR_*`/`GIT_COMMITTER_*` variable only when it is unset, because
+/// native git lets those variables win over configuration.
+fn apply_config(pair: &str) -> Result<()> {
+    let (key, value) = pair.split_once('=').unwrap_or((pair, "true"));
+    let key = key.to_ascii_lowercase();
+    match key.as_str() {
+        "user.name" | "user.email" => {
+            let suffix = if key == "user.name" { "NAME" } else { "EMAIL" };
+            for role in ["GIT_AUTHOR", "GIT_COMMITTER"] {
+                let var = format!("{role}_{suffix}");
+                if env::var_os(&var).is_none() {
+                    env::set_var(var, value);
+                }
+            }
+        }
+        "init.defaultbranch" => {
+            let _ = DEFAULT_BRANCH.set(value.to_string());
+        }
+        _ if config_is_inert(&key) => {}
+        _ => return Err(OptionError(format!("unsupported configuration '{key}' for -c")).into()),
+    }
+    Ok(())
+}
+
+/// Consumes git's global options (`-C <path>`, `-c <name>=<value>`,
+/// `--no-pager`, `--version`) and returns the subcommand and its arguments.
+/// `None` means the options answered the call themselves.
+fn global_options<'a>(args: &'a [String], out: &mut Vec<u8>) -> Result<Option<&'a [String]>> {
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        match arg.as_str() {
+            "-C" | "-c" => {
+                let value = args.get(index + 1).ok_or_else(|| {
+                    OptionError(format!("switch `{}' requires a value", &arg[1..]))
+                })?;
+                if arg == "-C" {
+                    if !value.is_empty() {
+                        env::set_current_dir(value)
+                            .map_err(|e| format!("cannot change to '{value}': {e}"))?;
+                    }
+                } else {
+                    apply_config(value)?;
+                }
+                index += 2;
+            }
+            "--no-pager" | "--no-replace-objects" => index += 1,
+            "--version" => {
+                writeln!(out, "{VERSION_LINE}")?;
+                return Ok(None);
+            }
+            _ => return Ok(Some(&args[index..])),
+        }
+    }
+    Ok(Some(&args[index..]))
+}
+
 fn run(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     let args = expand_short_bundles(args);
+    let Some(args) = global_options(&args, out)? else {
+        return Ok(());
+    };
     let (cmd, rest) = match args.split_first() {
         Some((c, r)) => (c.as_str(), r),
         None => return Err("no subcommand given".into()),
     };
     match cmd {
+        "version" => {
+            writeln!(out, "{VERSION_LINE}")?;
+            Ok(())
+        }
         "init" => cmd_init(rest, out),
         "add" => cmd_add(rest),
         "status" => cmd_status(rest, out),
@@ -179,7 +261,7 @@ fn cmd_init(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let existed = Repository::open(dir).is_ok_and(|r| !r.is_bare() && r.workdir().is_some());
     let mut opts = RepositoryInitOptions::new();
-    opts.initial_head("master");
+    opts.initial_head(DEFAULT_BRANCH.get().map_or("master", String::as_str));
     let repo = Repository::init_opts(dir, &opts)?;
     if quiet {
         return Ok(());

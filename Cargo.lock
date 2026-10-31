@@ -431,7 +431,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 [[package]]
 name = "brush-builtins"
 version = "0.1.0"
-source = "git+https://github.com/sd2k/brush?rev=94f4a936badaa16223cf736418f7b87c153ea960#94f4a936badaa16223cf736418f7b87c153ea960"
+source = "git+https://gitlab.home.shdr.ch/so/brush?rev=6135e0f18eb21e1c284cf38e75b51d4352ef6c52#6135e0f18eb21e1c284cf38e75b51d4352ef6c52"
 dependencies = [
  "brush-core",
  "brush-parser",
@@ -455,7 +455,7 @@ dependencies = [
 [[package]]
 name = "brush-core"
 version = "0.4.0"
-source = "git+https://github.com/sd2k/brush?rev=94f4a936badaa16223cf736418f7b87c153ea960#94f4a936badaa16223cf736418f7b87c153ea960"
+source = "git+https://gitlab.home.shdr.ch/so/brush?rev=6135e0f18eb21e1c284cf38e75b51d4352ef6c52#6135e0f18eb21e1c284cf38e75b51d4352ef6c52"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -491,7 +491,7 @@ dependencies = [
 [[package]]
 name = "brush-parser"
 version = "0.3.0"
-source = "git+https://github.com/sd2k/brush?rev=94f4a936badaa16223cf736418f7b87c153ea960#94f4a936badaa16223cf736418f7b87c153ea960"
+source = "git+https://gitlab.home.shdr.ch/so/brush?rev=6135e0f18eb21e1c284cf38e75b51d4352ef6c52#6135e0f18eb21e1c284cf38e75b51d4352ef6c52"
 dependencies = [
  "bon",
  "cached",

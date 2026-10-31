@@ -566,3 +566,51 @@ async fn test_repo_fix_edits_the_source_and_the_test_passes() -> anyhow::Result<
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_bash_redirects_to_device_files_work_in_the_guest() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn(
+            "bash",
+            r#"{"command":"ls /missing 2>/dev/null; echo hidden > /dev/null; cat < /dev/null; echo done"}"#,
+        ),
+        call_turn("bash", r#"{"command":"echo to-stderr > /dev/stderr"}"#),
+        text_turn("saw it"),
+    ]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("run it", ActionSpace::Tools),
+        )
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    let requests = model.requests();
+    let observation = |turn: usize| {
+        requests[turn]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.tool_call_id.as_deref() == Some("id-bash"))
+            .expect("an observation for the bash call")
+            .content
+            .clone()
+    };
+    let null = observation(1);
+    assert!(null.contains("done"), "got: {null}");
+    assert!(!null.contains("hidden"), "got: {null}");
+    assert!(!null.contains("failed to redirect"), "got: {null}");
+    assert!(!null.contains("No such file"), "got: {null}");
+    let stderr = observation(2);
+    assert!(stderr.contains("to-stderr"), "got: {stderr}");
+    assert!(!stderr.contains("failed to redirect"), "got: {stderr}");
+    Ok(())
+}

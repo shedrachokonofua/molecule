@@ -541,3 +541,69 @@ async fn git_component_log_count_spellings_match_pinned_git_2_47() -> anyhow::Re
     }
     Ok(())
 }
+
+/// Global options before the subcommand behave like native git's: `-c` sets the
+/// initial branch, `-C` picks the repository, and keys whose effect the component
+/// already has (no signing, colour or pager) are accepted.
+#[tokio::test]
+async fn git_component_global_options_match_native_git() -> anyhow::Result<()> {
+    if StdCommand::new("git").arg("--version").output().is_err() {
+        eprintln!("skipping: native git is not installed");
+        return Ok(());
+    }
+    if require_component("git").is_none() {
+        eprintln!("skipping: git component is not built");
+        return Ok(());
+    }
+    let registry = Registry::load(&components_dir().expect("components dir"))?;
+    let native_home = tempfile::tempdir()?;
+    let (_comp_root, comp_ws) = temp_workspace();
+    let (_native_root, native_ws) = temp_workspace();
+    let native_dir = native_ws.root().to_path_buf();
+    let dates = (AUTHOR_DATE, COMMITTER_DATE);
+
+    for args in [
+        &["-c", "init.defaultBranch=main", "init", "-q", "proj"][..],
+        &["-C", "proj", "status"],
+        &[
+            "--no-pager",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-C",
+            "proj",
+            "status",
+        ],
+    ] {
+        let comp = run_component(&registry, &comp_ws, "/work", args, dates).await;
+        let native = run_native(&native_dir, native_home.path(), args, dates);
+        assert_eq!(
+            String::from_utf8_lossy(&comp.stdout),
+            String::from_utf8_lossy(&native.stdout),
+            "stdout diverged for {args:?}"
+        );
+        assert_eq!(comp.code, native.code, "exit code diverged for {args:?}");
+    }
+
+    for args in [&["--version"][..], &["version"]] {
+        let comp = run_component(&registry, &comp_ws, "/work", args, dates).await;
+        assert_eq!(comp.code, 0);
+        assert!(String::from_utf8_lossy(&comp.stdout).starts_with("git version 2.39"));
+    }
+
+    // A key the component cannot honour is refused, not silently ignored.
+    let comp = run_component(
+        &registry,
+        &comp_ws,
+        "/work",
+        &["-c", "core.autocrlf=true", "-C", "proj", "status"],
+        dates,
+    )
+    .await;
+    assert_eq!(comp.code, 128);
+    assert!(
+        String::from_utf8_lossy(&comp.stderr).contains("unsupported configuration 'core.autocrlf'")
+    );
+    Ok(())
+}
