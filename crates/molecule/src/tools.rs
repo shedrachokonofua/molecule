@@ -251,10 +251,17 @@ impl Workspace {
         Ok(content)
     }
 
-    /// Creates or overwrites a file. Overwriting requires the file to have been
-    /// read in this run and to be unchanged since.
+    /// Creates or overwrites a file, creating missing parent directories.
+    /// Overwriting requires the file to have been read in this run and to be
+    /// unchanged since.
     pub fn write_file(&mut self, path: &str, content: &str) -> Result<String, String> {
         let full = self.resolve(path)?;
+        if let Some(parent) = full.parent() {
+            // `resolve` refused any link on the way, so the directories it
+            // creates are all inside the workspace.
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("write_file {}: {e}", full.display()))?;
+        }
         if full.exists() {
             let current = std::fs::read_to_string(&full)
                 .map_err(|e| format!("write_file {}: {e}", full.display()))?;
@@ -489,6 +496,16 @@ mod tests {
         std::os::unix::fs::symlink(&secret, dir.path().join("link.txt")).unwrap();
         let err = ws.read_file("link.txt").unwrap_err();
         assert!(err.contains("symbolic link"), "got: {err}");
+    }
+
+    #[test]
+    fn test_write_creates_missing_parent_directories() {
+        let (dir, mut ws) = workspace_with(&[]);
+        ws.write_file("pkg/sub/new.txt", "fresh").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("pkg/sub/new.txt")).unwrap(),
+            "fresh"
+        );
     }
 
     #[cfg(unix)]
