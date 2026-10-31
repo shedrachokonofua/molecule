@@ -657,3 +657,44 @@ async fn test_bash_process_id_expands_instead_of_aborting_the_agent() -> anyhow:
     assert_eq!(pid, again, "$$ is fixed for the shell");
     Ok(())
 }
+
+#[tokio::test]
+async fn test_bash_keeps_the_output_of_every_command_in_a_script() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn(
+            "bash",
+            r#"{"command":"echo first; echo second-line; echo oops >&2; echo third"}"#,
+        ),
+        text_turn("saw it"),
+    ]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("run it", ActionSpace::Tools),
+        )
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    let requests = model.requests();
+    let observation = &requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.tool_call_id.as_deref() == Some("id-bash"))
+        .expect("an observation for the bash call")
+        .content;
+    assert!(
+        observation.contains("first\nsecond-line\nthird\n"),
+        "got: {observation}"
+    );
+    assert!(observation.contains("oops"), "got: {observation}");
+    Ok(())
+}

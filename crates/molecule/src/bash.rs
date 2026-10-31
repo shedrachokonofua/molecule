@@ -182,21 +182,15 @@ impl BashSession {
     /// Run `script` (bash semantics) and capture its stdout and stderr.
     pub async fn run(&mut self, script: &str) -> Result<ScriptOutput, String> {
         let dir = self.shell.working_dir().to_path_buf();
-        let stdout = CaptureFile::new(&dir);
-        let stderr = CaptureFile::new(&dir);
+        let stdout = Capture::new(&dir);
+        let stderr = Capture::new(&dir);
         let mut params = ExecutionParameters::default();
         params.set_fd(
             brush_core::openfiles::OpenFiles::STDIN_FD,
             empty_stdin(&dir)?,
         );
-        params.set_fd(
-            brush_core::openfiles::OpenFiles::STDOUT_FD,
-            stdout.open()?.into(),
-        );
-        params.set_fd(
-            brush_core::openfiles::OpenFiles::STDERR_FD,
-            stderr.open()?.into(),
-        );
+        params.set_fd(brush_core::openfiles::OpenFiles::STDOUT_FD, stdout.open()?);
+        params.set_fd(brush_core::openfiles::OpenFiles::STDERR_FD, stderr.open()?);
 
         ACTIVE_HOST.with(|h| *h.borrow_mut() = Some(self.host.clone()));
         let _guard = ActiveHostGuard;
@@ -300,23 +294,89 @@ fn read_all(mut reader: impl std::io::Read) -> Vec<u8> {
     buf
 }
 
-/// A brush-writable capture target backed by a temp file. WASI has no pipes we
-/// can drain concurrently, so output is read back after the script finishes.
+/// Where a script's stdout or stderr goes until the script finishes.
+///
+/// Every command a script runs writes through its own clone of the target.
+/// brush's WASI file clones each keep their own seek position, so with a
+/// capture file each command overwrote the output of the ones before it. The
+/// guest keeps the bytes in memory instead. Native commands need a real file
+/// descriptor, so native keeps the temp file.
+#[cfg(target_family = "wasm")]
+#[derive(Clone, Default)]
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(target_family = "wasm")]
+impl Capture {
+    fn new(_dir: &Path) -> Self {
+        Self::default()
+    }
+
+    fn open(&self) -> Result<brush_core::openfiles::OpenFile, String> {
+        Ok(brush_core::openfiles::OpenFile::Stream(Box::new(
+            self.clone(),
+        )))
+    }
+
+    fn read(&self) -> Result<String, String> {
+        let bytes = self
+            .0
+            .lock()
+            .map_err(|_| "capture: a writer panicked".to_string())?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl std::io::Read for Capture {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("capture: a writer panicked"))?
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl brush_core::openfiles::Stream for Capture {
+    fn clone_box(&self) -> Box<dyn brush_core::openfiles::Stream> {
+        Box::new(self.clone())
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+type Capture = CaptureFile;
+
+/// A brush-writable capture target backed by a temp file, read back after the
+/// script finishes.
+#[cfg(not(target_family = "wasm"))]
 struct CaptureFile {
     path: PathBuf,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl CaptureFile {
-    /// Lives under `dir` (the shell's working dir). `std::env::temp_dir()` and
-    /// `std::process::id()` both panic on wasm32-wasip2, so names come from
-    /// the guest-local counter only.
+    /// Lives under `dir` (the shell's working dir).
     fn new(dir: &Path) -> Self {
         let path = dir.join(format!(".molecule-capture-{}", next_capture_id()));
         Self { path }
     }
 
-    fn open(&self) -> Result<std::fs::File, String> {
-        std::fs::File::create(&self.path).map_err(|e| format!("capture file: {e}"))
+    fn open(&self) -> Result<brush_core::openfiles::OpenFile, String> {
+        std::fs::File::create(&self.path)
+            .map(Into::into)
+            .map_err(|e| format!("capture file: {e}"))
     }
 
     fn read(&self) -> Result<String, String> {
