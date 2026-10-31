@@ -309,7 +309,13 @@ mod tests {
         let held = held.expect("scratch keeps its temp dir alive");
         assert_eq!(scratch.mode(), WorkspaceMode::ReadWrite);
         assert_ne!(scratch.root(), parent.root());
-        assert!(scratch.root().starts_with(held.path()));
+        // Workspace roots are canonical; on macOS the temp dir is under the
+        // /var -> /private/var link.
+        assert!(
+            scratch
+                .root()
+                .starts_with(held.path().canonicalize().unwrap())
+        );
 
         assert!(
             child_workspace(&parent, WitWorkspaceMode::ReadOnly, Some("missing/deep")).is_err()

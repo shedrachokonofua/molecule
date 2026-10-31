@@ -2554,6 +2554,7 @@ dependencies = [
  "async-trait",
  "cap-primitives",
  "criterion",
+ "libc",
  "serde",
  "serde_json",
  "serde_yaml",

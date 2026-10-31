@@ -134,17 +134,18 @@ impl Workspace {
     /// Only the root is preopened, as /work; ReadOnly gets read-only perms.
     /// An optional skills dir is preopened read-only as /skills.
     ///
-    /// On Linux and macOS, /work is preopened via the held file descriptor
-    /// (`/proc/self/fd/N` or `/dev/fd/N`), providing rename-race resistance.
-    /// On other platforms, fallback to ambient pathname preopening is used,
-    /// where rename-race resistance cannot be guaranteed.
+    /// On Linux, /work is preopened via the held file descriptor
+    /// (`/proc/self/fd/N`), providing rename-race resistance. macOS preopens
+    /// the held directory's current path after checking it still names that
+    /// directory, which narrows the race but cannot close it. Other platforms
+    /// fall back to ambient pathname preopening.
     pub fn apply_to_wasi(&self, builder: &mut WasiCtxBuilder) -> anyhow::Result<()> {
         self.preopen_as(builder, "/work")?;
         self.preopen_skills(builder)
     }
 
-    /// Preopen this workspace under `guest`, using the held directory
-    /// (`/proc/self/fd/N` or `/dev/fd/N`) so the host never reopens an ambient path.
+    /// Preopen this workspace under `guest` from the held directory (see
+    /// [`Workspace::apply_to_wasi`] for what each platform guarantees).
     fn preopen_as(&self, builder: &mut WasiCtxBuilder, guest: &str) -> anyhow::Result<()> {
         let perms = match self.mode {
             WorkspaceMode::ReadWrite => FsPerms::ReadWrite,
@@ -182,8 +183,9 @@ impl Workspace {
     }
 }
 
-/// Map a held directory into the guest. Linux and macOS go through the open
-/// file descriptor; other platforms fall back to the ambient pathname.
+/// Map a held directory into the guest. Linux goes through the open file
+/// descriptor, macOS through its checked current path; other platforms fall
+/// back to the ambient pathname.
 fn preopen_held(
     builder: &mut WasiCtxBuilder,
     dir: &fs::File,
@@ -201,9 +203,13 @@ fn preopen_held(
     }
     #[cfg(target_os = "macos")]
     {
-        use std::os::fd::AsRawFd;
-        let proc_fd_path = format!("/dev/fd/{}", dir.as_raw_fd());
-        builder.preopened_dir(&proc_fd_path, guest, perms)?;
+        // macOS refuses O_DIRECTORY on /dev/fd/N (ENOTDIR), and wasmtime opens
+        // preopens with it, so the held directory is preopened by the path it
+        // has now, once that path is checked to name the same directory. A
+        // rename between the check and wasmtime's open can still win; Linux
+        // has no such window.
+        let path = held_dir_path(dir)?;
+        builder.preopened_dir(&path, guest, perms)?;
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -211,4 +217,33 @@ fn preopen_held(
         builder.preopened_dir(fallback, guest, perms)?;
     }
     Ok(())
+}
+
+/// The current path of the held directory `dir` (`F_GETPATH`), checked to
+/// still name the same directory.
+#[cfg(target_os = "macos")]
+fn held_dir_path(dir: &fs::File) -> anyhow::Result<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut buf = [0u8; libc::MAXPATHLEN as usize];
+    // SAFETY: F_GETPATH writes a NUL-terminated path of at most MAXPATHLEN
+    // bytes into `buf`, which is that long, and `dir` keeps the fd open.
+    let rc = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let path = PathBuf::from(OsStr::from_bytes(
+        CStr::from_bytes_until_nul(&buf)?.to_bytes(),
+    ));
+    let held = dir.metadata()?;
+    let named = fs::metadata(&path)?;
+    anyhow::ensure!(
+        held.dev() == named.dev() && held.ino() == named.ino(),
+        "workspace directory {} moved while it was being mapped",
+        path.display()
+    );
+    Ok(path)
 }
