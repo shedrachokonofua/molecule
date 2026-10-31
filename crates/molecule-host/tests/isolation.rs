@@ -6,8 +6,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 /// The registry holding the coreutils component under every utility name, or `None`
-/// when the component is not built. Loaded once: each load precompiles into
-/// `coreutils.cwasm`, and concurrent tests writing that file would race.
+/// when the component is not built. Loaded once, so the tests share one compile.
 static COREUTILS: LazyLock<Option<Registry>> = LazyLock::new(load_coreutils);
 
 fn load_coreutils() -> Option<Registry> {
