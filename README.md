@@ -46,8 +46,8 @@ fresh stores with separate memory and workspace limits. A queued child does
 not compile or instantiate before it acquires an execution slot.
 
 ```sh
-molecule run --model https://api.example.com/v1 --workspace ./repo \
-  "find why the parser test fails and fix it"
+cd repo && molecule run "find why the parser test fails and fix it"
+molecule run -c "now add a regression test"
 ```
 
 ## How it works
@@ -141,9 +141,22 @@ With no `[[git.remotes]]` entries every remote is denied.
 
 ## Install
 
-You need a Rust toolchain with the `wasm32-wasip1` and `wasm32-wasip2`
-targets, plus `wasi-sdk` and `cmake` for the C components. This repository
-fetches the pinned toolchains into `.tools/`:
+```sh
+cargo install --git https://gitlab.home.shdr.ch/so/molecule.git molecule-cli
+molecule components update
+```
+
+`molecule components update` downloads the agent and command components that
+CI built on `main` (the `components` job's artifacts), checks each against the
+published `SHA256SUMS`, and only then replaces the installed set in
+`$XDG_DATA_HOME/molecule/components` (default
+`~/.local/share/molecule/components`). `--from URL` downloads from elsewhere
+(`{file}` in the URL stands for each file name) and `--dir DIR` installs
+elsewhere.
+
+To build the components yourself you need a Rust toolchain with the
+`wasm32-wasip1` and `wasm32-wasip2` targets, plus `wasi-sdk` and `cmake` for
+the C components, which this repository fetches into `.tools/` (Linux x86_64):
 
 ```sh
 bash tools/fetch-tool.sh wasi-sdk
@@ -153,41 +166,50 @@ cargo install --path crates/molecule-cli
 ```
 
 `scripts/build-components.sh` builds every command component and the stock
-agent into `target/components/`. `molecule` looks there by default, relative
-to the directory you run it from; pass `--components <dir>` to point it
-elsewhere.
+agent into `target/components/`; point runs at it with `--components`,
+`MOLECULE_COMPONENTS` or the config file's `components`.
 
 ## Run
 
 ```sh
-molecule run --model https://api.example.com/v1 --workspace ./repo \
-  "find why the parser test fails and fix it"
+molecule run "find why the parser test fails and fix it"
 ```
 
-`--model` is the endpoint base URL and `--workspace` is the directory the
-agent works in, mounted at `/work`. Further flags:
+The agent works in the current directory, mounted at `/work`; `-C DIR`
+(`--workspace`) picks another. The model comes from the config file or the
+flags. Further flags:
 
 | Flag | Purpose |
 |---|---|
+| `-c`, `--continue` | continue the latest session of this workspace |
+| `-r`, `--resume ID` | resume a saved session of this workspace |
+| `--ephemeral` | save no session for this run |
+| `--session FILE` | resume from and write back to this file instead |
+| `--model URL` | model endpoint base URL |
 | `--model-name` | model name sent to the endpoint |
 | `--api openai\|anthropic` | the dialect the endpoint speaks |
 | `--api-key-env VAR` | environment variable holding the API key |
 | `--action-space tools\|bash` | file tools plus bash, or bash only (default `bash`) |
 | `--skills DIR` | skills directory, mounted read-only at `/skills` |
-| `--components DIR` | command components directory (default `target/components`) |
+| `--components DIR` | components directory |
 | `--config FILE` | config file |
-| `--session FILE` | session file to resume and update |
 
 **Config.** Settings that stay the same across runs live in a TOML file,
-`--config` or `~/.config/molecule/config.toml` when it exists. A flag that is
-present wins over the file.
+`--config` or `$XDG_CONFIG_HOME/molecule/config.toml` (default
+`~/.config/molecule/config.toml`) when it exists. A flag that is present wins
+over the file.
 
 ```toml
+components = "~/.local/share/molecule/components"
+action_space = "tools"
+
 [model]
 url = "https://api.example.com/v1"
 name = "example-model"
 api = "openai"
+# The key: an environment variable, or a command that prints it.
 api_key_env = "MODEL_API_KEY"
+# api_key_command = "cat ~/.config/molecule/api-key"
 
 [subagents]
 max_depth = 2
@@ -198,11 +220,28 @@ url = "https://git.example/org/"
 token_env = "GIT_TOKEN"
 ```
 
-**Sessions.** A run starts fresh and stores nothing unless you pass
-`--session FILE`. With it, the run resumes from the file and the state the
-agent returns is written back atomically, so a killed run cannot leave a
-half-written session behind. The session holds conversation state only; it
-never holds credentials.
+**API key.** `api_key_env` names the variable holding the key. Without it,
+`api_key_command` runs through `sh -c` and its trimmed output is the key, as
+Claude Code's `apiKeyHelper` does; `security find-generic-password -w -s NAME`
+reads it from the macOS Keychain. An unset variable, a failing command or an
+empty key stops the run.
+
+**Components.** A run loads `--components`, else `$MOLECULE_COMPONENTS`, else
+the config file's `components`, else the directory `components update`
+installs into. A components directory inside the workspace is refused, since
+the agent could change what later runs execute. Compiled components are cached
+in `$XDG_CACHE_HOME/molecule/compiled` (default `~/.cache/molecule`), keyed by
+each `.wasm`'s SHA-256, so a replaced component is recompiled; deleting the
+cache is always safe.
+
+**Sessions.** Every run is saved as a session of its workspace in
+`$XDG_STATE_HOME/molecule/sessions` (default `~/.local/state/molecule`), one
+directory per workspace keyed by a hash of its path, and the run prints the
+session id on stderr. `-c` continues the latest session of the workspace,
+`-r ID` a chosen one, and `molecule sessions` lists them. `--ephemeral` saves
+nothing; `--session FILE` reads and writes that file instead. A session holds
+conversation state only, never credentials, and nothing is written into the
+workspace.
 
 **Git allowlist.** Remote git works only for URLs covered by a
 `[[git.remotes]]` entry, as described above. With no entries every remote is

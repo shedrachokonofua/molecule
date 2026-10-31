@@ -150,6 +150,7 @@ fn test_spine() {
                 "bash tools/fetch-tool.sh wasi-sdk",
                 "bash tools/fetch-tool.sh cmake",
                 "scripts/build-components.sh",
+                "(cd target/components && sha256sum *.wasm *.names > SHA256SUMS)",
                 "MOLECULE_REQUIRE_COMPONENTS=1 cargo test --workspace",
             ],
         ),

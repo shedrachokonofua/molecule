@@ -1,9 +1,12 @@
-//! `molecule run`: the reference embedder.
+//! `molecule`: the reference embedder.
 //!
-//! Wires the flags and config file into a [`molecule_host::Host`], prints the
-//! agent's deltas inline to stderr, feeds stdin lines to the run as steers,
-//! and prints the answer to stdout. Sessions persist only through `--session`:
-//! without it a run starts fresh and no session file is read or written.
+//! `molecule run` wires the flags and config file into a
+//! [`molecule_host::Host`], prints the agent's deltas inline to stderr, feeds
+//! stdin lines to the run as steers, and prints the answer to stdout. Every
+//! run is saved as a session of its workspace unless `--ephemeral` or
+//! `--session FILE` is given; `-c` continues the latest one, `-r ID` a chosen
+//! one. `molecule sessions` lists them and `molecule components update`
+//! installs the components a run loads.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -20,16 +23,10 @@ use molecule_host::registry::Registry;
 use molecule_host::run::Host;
 use molecule_host::workspace::{Workspace, WorkspaceMode};
 
-use crate::config::{GitRemotes, ModelConfig, Subagents};
+use crate::components::AGENT;
+use crate::config::{GitRemotes, ModelConfig, RunSettings, Subagents};
 use crate::git::HttpGitRemote;
-
-/// Components directory used when `--components` is not given, relative to the
-/// process's working directory: the checkout's build output. It is never read
-/// from `--workspace`, which the agent can write to.
-const DEFAULT_COMPONENTS: &str = "target/components";
-
-/// The agent component `--components` must provide.
-const AGENT: &str = "molecule-agent.wasm";
+use crate::sessions::Sessions;
 
 /// The default prompt when the embedder configures none: the reference
 /// embedder is a general agent over the workspace.
@@ -47,6 +44,11 @@ pub struct Cli {
 pub enum Command {
     /// Run an agent on a task in a workspace.
     Run(Args),
+    /// List the saved sessions of a workspace, the latest first.
+    Sessions(SessionsArgs),
+    /// Manage the components `molecule run` loads.
+    #[command(subcommand)]
+    Components(ComponentsCommand),
 }
 
 /// `molecule run`.
@@ -71,20 +73,34 @@ pub struct Args {
     #[arg(long, value_name = "VAR")]
     pub api_key_env: Option<String>,
 
-    /// Directory the agent works in.
-    #[arg(long, required = true, value_name = "DIR")]
-    pub workspace: PathBuf,
+    /// Directory the agent works in, mounted at `/work` (default: the current
+    /// directory).
+    #[arg(short = 'C', long, value_name = "DIR")]
+    pub workspace: Option<PathBuf>,
 
-    /// Session file: the run resumes from it and writes the returned state
-    /// back. Without it the run starts fresh and nothing is stored.
+    /// Continue the latest session of this workspace.
+    #[arg(short = 'c', long = "continue", conflicts_with_all = ["resume", "session"])]
+    pub continue_latest: bool,
+
+    /// Resume a saved session of this workspace (`molecule sessions` lists them).
+    #[arg(short = 'r', long, value_name = "ID", conflicts_with = "session")]
+    pub resume: Option<String>,
+
+    /// Save no session for this run.
+    #[arg(long, conflicts_with = "session")]
+    pub ephemeral: bool,
+
+    /// Session file to resume and write back, instead of the saved sessions.
     #[arg(long, value_name = "FILE")]
     pub session: Option<PathBuf>,
 
-    /// Config file (default `~/.config/molecule/config.toml` if present).
+    /// Config file (default `$XDG_CONFIG_HOME/molecule/config.toml`, i.e.
+    /// `~/.config/molecule/config.toml`, if present).
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
 
-    /// Command components directory.
+    /// Components directory (default: `$MOLECULE_COMPONENTS`, the config
+    /// file's `components`, else `~/.local/share/molecule/components`).
     #[arg(long, value_name = "DIR")]
     pub components: Option<PathBuf>,
 
@@ -92,9 +108,41 @@ pub struct Args {
     #[arg(long, value_name = "DIR")]
     pub skills: Option<PathBuf>,
 
-    /// Action space the agent uses: `tools` or `bash`.
-    #[arg(long, value_name = "SPACE", default_value = "bash")]
-    pub action_space: ActionSpaceArg,
+    /// Action space the agent uses: `tools` or `bash` (default: the config
+    /// file's `action_space`, else `bash`).
+    #[arg(long, value_name = "SPACE")]
+    pub action_space: Option<ActionSpaceArg>,
+}
+
+/// `molecule sessions`.
+#[derive(Debug, clap::Args)]
+pub struct SessionsArgs {
+    /// Workspace whose sessions to list (default: the current directory).
+    #[arg(short = 'C', long, value_name = "DIR")]
+    pub workspace: Option<PathBuf>,
+}
+
+/// `molecule components`.
+#[derive(Debug, clap::Subcommand)]
+pub enum ComponentsCommand {
+    /// Install the components molecule's CI built on `main`.
+    Update(UpdateArgs),
+}
+
+/// `molecule components update`.
+#[derive(Debug, clap::Args)]
+pub struct UpdateArgs {
+    /// Where to download from: a URL holding `SHA256SUMS` and the files it lists.
+    #[arg(long, value_name = "URL", default_value = crate::components::DEFAULT_SOURCE)]
+    pub from: String,
+
+    /// Directory to install into (default: where `molecule run` looks).
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+
+    /// Config file whose `components` setting names the directory.
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
 }
 
 /// `--action-space`, mirroring the WIT enum.
@@ -128,17 +176,24 @@ impl std::fmt::Display for ActionSpaceArg {
     }
 }
 
-/// Entry point: parse `argv`, run, exit nonzero when the run did not complete.
+/// Entry point: parse `argv`, run the command, exit nonzero when a run did
+/// not complete.
 pub fn run() -> anyhow::Result<()> {
-    let Cli {
-        command: Command::Run(args),
-    } = Cli::parse();
+    let cli = Cli::parse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let status = runtime.block_on(run_args(&args))?;
-    if !matches!(status, Some(Status::Completed)) {
-        std::process::exit(1);
+    match cli.command {
+        Command::Run(args) => {
+            let status = runtime.block_on(run_args(&args))?;
+            if !matches!(status, Some(Status::Completed)) {
+                std::process::exit(1);
+            }
+        }
+        Command::Sessions(args) => list_sessions(&args)?,
+        Command::Components(ComponentsCommand::Update(args)) => {
+            runtime.block_on(update_components(&args))?;
+        }
     }
     Ok(())
 }
@@ -146,9 +201,14 @@ pub fn run() -> anyhow::Result<()> {
 /// Runs the parsed command and returns the agent status. `None` means the run
 /// failed before the agent started; `Some` is how the agent's run ended.
 async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
+    let workspace_dir = match &args.workspace {
+        Some(dir) => dir.clone(),
+        None => std::env::current_dir()?,
+    };
     let mut model = ModelConfig::load(args.config.as_deref())?;
     let subagents = Subagents::load(args.config.as_deref())?;
     let git_remotes = GitRemotes::load(args.config.as_deref())?;
+    let settings = RunSettings::load(args.config.as_deref())?;
     model.override_with(
         args.model.clone(),
         args.model_name.clone(),
@@ -156,31 +216,35 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
         args.api_key_env.clone(),
     );
     let url = model.require_url()?.to_string();
-    let provider = crate::model::provider(
+    let provider = crate::model::provider_with_key(
         crate::model::client()?,
         &url,
         model.api.unwrap_or_default(),
         model.name.clone(),
-        model.api_key_env.as_deref(),
-    )?;
-
-    let components = args
-        .components
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_COMPONENTS));
-    let agent_path = components.join(AGENT);
-    if !agent_path.is_file() {
-        anyhow::bail!(
-            "agent component {} not found; build it with agents/molecule-agent/build.sh",
-            agent_path.display()
-        );
-    }
-    let registry = Registry::load(&components)?;
-    let agent_bytes = std::fs::read(&agent_path)?;
-
-    let store = FileSessionStore {
-        path: args.session.clone(),
+        model.api_key()?,
+    );
+    let action_space = match args.action_space {
+        Some(space) => space,
+        None => settings
+            .action_space
+            .as_deref()
+            .map(str::parse::<ActionSpaceArg>)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("config action_space: {e}"))?
+            .unwrap_or_default(),
     };
+
+    // Before the components: a bad -c/-r fails without the registry compile.
+    let session = SessionPlan::new(args, &workspace_dir)?;
+
+    let components = crate::components::resolve(
+        args.components.as_deref(),
+        settings.components.as_deref(),
+        &workspace_dir,
+    )?;
+    let registry =
+        Registry::load_cached(&components, crate::paths::compiled_cache_dir().as_deref())?;
+    let agent_bytes = std::fs::read(components.join(AGENT))?;
 
     let steer = Arc::new(StdinSteer::default());
     steer.spawn_reader();
@@ -212,16 +276,16 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
     let host = Host::new(config);
 
     let workspace = match &args.skills {
-        Some(dir) => Workspace::new(args.workspace.clone(), WorkspaceMode::ReadWrite)
+        Some(dir) => Workspace::new(workspace_dir.clone(), WorkspaceMode::ReadWrite)
             .with_skills_dir(Some(dir.clone())),
-        None => Workspace::new(args.workspace.clone(), WorkspaceMode::ReadWrite),
+        None => Workspace::new(workspace_dir.clone(), WorkspaceMode::ReadWrite),
     };
 
     let request = RunRequest {
         input: args.task.clone(),
         config: AgentConfig {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
-            action_space: match args.action_space {
+            action_space: match action_space {
                 ActionSpaceArg::Tools => ActionSpace::Tools,
                 ActionSpaceArg::Bash => ActionSpace::Bash,
             },
@@ -235,10 +299,7 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
             answer_schema: None,
             plan: false,
         },
-        // The one session rule: only `--session` reads or writes a file. The
-        // stored blob is resumed when present; `None` starts fresh, and the
-        // run's returned state is saved back through the same store.
-        session: store.load_latest(),
+        session: session.load()?,
     };
 
     let handle = host.run_agent(&agent_bytes, workspace, request);
@@ -248,11 +309,138 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
         writeln!(stdout, "{}", outcome.answer)?;
         stdout.flush()?;
     }
-    store.save_latest(&outcome.session)?;
+    session.save(&args.task, &outcome.session)?;
     if !matches!(outcome.status, Status::Completed) {
         eprintln!("run ended: {}", status_text(&outcome.status));
     }
     Ok(Some(outcome.status))
+}
+
+/// Where a run's session comes from and goes to.
+enum SessionPlan {
+    /// `--session FILE`.
+    File(FileSessionStore),
+    /// A saved session of the workspace: a new one, or the one `-c`/`-r`
+    /// picked. `--ephemeral` reads it but writes nothing back.
+    Saved {
+        sessions: Sessions,
+        id: String,
+        resumed: bool,
+        persist: bool,
+    },
+    /// `--ephemeral` with nothing to resume.
+    Fresh,
+}
+
+impl SessionPlan {
+    fn new(args: &Args, workspace: &Path) -> anyhow::Result<Self> {
+        if let Some(file) = &args.session {
+            return Ok(Self::File(FileSessionStore::new(Some(file.clone()))));
+        }
+        if args.ephemeral && !args.continue_latest && args.resume.is_none() {
+            return Ok(Self::Fresh);
+        }
+        let sessions = Sessions::for_workspace(workspace)?;
+        let (id, resumed) = if args.continue_latest {
+            let id = sessions.latest()?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no saved session for {}; run without -c to start one",
+                    sessions.workspace().display()
+                )
+            })?;
+            (id, true)
+        } else if let Some(id) = &args.resume {
+            anyhow::ensure!(
+                sessions.exists(id),
+                "no session {id} for {}; `molecule sessions` lists them",
+                sessions.workspace().display()
+            );
+            (id.clone(), true)
+        } else {
+            (Sessions::new_id(), false)
+        };
+        Ok(Self::Saved {
+            sessions,
+            id,
+            resumed,
+            persist: !args.ephemeral,
+        })
+    }
+
+    fn load(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        match self {
+            Self::File(store) => Ok(store.load_latest()),
+            Self::Saved {
+                sessions,
+                id,
+                resumed: true,
+                ..
+            } => sessions.load(id).map(Some),
+            Self::Saved { .. } | Self::Fresh => Ok(None),
+        }
+    }
+
+    fn save(&self, task: &str, state: &[u8]) -> anyhow::Result<()> {
+        match self {
+            Self::File(store) => store.save_latest(state),
+            Self::Saved {
+                sessions,
+                id,
+                persist: true,
+                ..
+            } => {
+                sessions.save(id, task, state)?;
+                if !state.is_empty() {
+                    eprintln!("session {id}");
+                }
+                Ok(())
+            }
+            Self::Saved { .. } | Self::Fresh => Ok(()),
+        }
+    }
+}
+
+/// `molecule sessions`: one line per session, `ID  UPDATED  TASK`.
+fn list_sessions(args: &SessionsArgs) -> anyhow::Result<()> {
+    let workspace = match &args.workspace {
+        Some(dir) => dir.clone(),
+        None => std::env::current_dir()?,
+    };
+    let sessions = Sessions::for_workspace(&workspace)?;
+    let listed = sessions.list()?;
+    if listed.is_empty() {
+        eprintln!("no saved sessions for {}", sessions.workspace().display());
+        return Ok(());
+    }
+    let mut stdout = std::io::stdout().lock();
+    for info in listed {
+        let task = info.task.lines().next().unwrap_or_default();
+        let task: String = task.chars().take(80).collect();
+        writeln!(
+            stdout,
+            "{}  updated {}  {task}",
+            info.id,
+            crate::sessions::utc_stamp(info.updated)
+        )?;
+    }
+    Ok(())
+}
+
+/// `molecule components update`.
+async fn update_components(args: &UpdateArgs) -> anyhow::Result<()> {
+    let settings = RunSettings::load(args.config.as_deref())?;
+    let dir = crate::components::dir(args.dir.as_deref(), settings.components.as_deref())?;
+    let installed = crate::components::update(&crate::model::client()?, &args.from, &dir).await?;
+    println!(
+        "installed {} files into {} ({} changed)",
+        installed.files.len(),
+        installed.dir.display(),
+        installed.changed.len()
+    );
+    for name in &installed.changed {
+        println!("  updated {name}");
+    }
+    Ok(())
 }
 
 fn status_text(status: &Status) -> &'static str {
@@ -266,7 +454,7 @@ fn status_text(status: &Status) -> &'static str {
 
 /// Writes `bytes` to `path` via a sibling temp file, so a killed run cannot
 /// leave a half-written session blob behind.
-fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)?;

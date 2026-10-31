@@ -88,4 +88,15 @@ components:
     - bash tools/fetch-tool.sh wasi-sdk
     - bash tools/fetch-tool.sh cmake
     - scripts/build-components.sh
+    # Checksums first: the tests below write compile caches next to the
+    # components, and only .wasm/.names files are published.
+    - (cd target/components && sha256sum *.wasm *.names > SHA256SUMS)
     - MOLECULE_REQUIRE_COMPONENTS=1 cargo test --workspace
+  # `molecule components update` installs these from the latest main pipeline
+  # (jobs/artifacts/main/raw/target/components/...).
+  artifacts:
+    paths:
+      - target/components/*.wasm
+      - target/components/*.names
+      - target/components/SHA256SUMS
+    expire_in: 30 days

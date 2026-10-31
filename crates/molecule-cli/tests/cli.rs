@@ -28,11 +28,25 @@ fn copy_fixture(into: &Path) {
     }
 }
 
-/// `molecule` with `HOME` pointed at `home`, so a developer's own
-/// `~/.config/molecule/config.toml` cannot leak into the run.
+/// `molecule` with `HOME` pointed at `home` and the XDG and components
+/// variables cleared, so a developer's own config, components and sessions
+/// cannot leak into the run. The compile cache is shared by the tests, so the
+/// components are compiled once, not once per test.
 fn molecule(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_molecule"));
     cmd.env("HOME", home);
+    for var in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "MOLECULE_COMPONENTS",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env(
+        "XDG_CACHE_HOME",
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("molecule-test-cache"),
+    );
     cmd
 }
 
@@ -54,6 +68,7 @@ where
     full.extend(argv.into_iter().skip(1).map(Into::into));
     match Cli::try_parse_from(full)?.command {
         Subcommand::Run(args) => Ok(args),
+        other => panic!("parsed as another command: {other:?}"),
     }
 }
 
@@ -204,20 +219,32 @@ fn args_parse_every_flag() {
     assert_eq!(args.model_name.as_deref(), Some("m"));
     assert_eq!(args.api, Some(molecule_cli::config::Api::Anthropic));
     assert_eq!(args.api_key_env.as_deref(), Some("KEY"));
-    assert_eq!(args.workspace, PathBuf::from("/tmp/ws"));
+    assert_eq!(args.workspace, Some(PathBuf::from("/tmp/ws")));
     assert_eq!(args.session, Some(PathBuf::from("/tmp/s.bin")));
 }
 
 #[test]
-fn args_require_a_workspace_and_a_task() {
-    assert!(parse_run(["molecule", "--workspace", "/w"]).is_err());
-    assert!(parse_run(["molecule", "task"]).is_err());
+fn args_need_only_a_task() {
+    assert!(parse_run(["molecule"]).is_err());
+    let args = parse_run(["molecule", "task"]).expect("the workspace defaults");
+    assert_eq!(args.workspace, None);
 }
 
 #[test]
-fn action_space_defaults_to_bash() {
-    let args = parse_run(["molecule", "--workspace", "/w", "t"]).unwrap();
-    assert_eq!(args.action_space.to_string(), "bash");
+fn session_flags_parse_and_exclude_each_other() {
+    let args = parse_run(["molecule", "-C", "/w", "-c", "t"]).unwrap();
+    assert!(args.continue_latest);
+    assert_eq!(args.workspace, Some(PathBuf::from("/w")));
+    let args = parse_run(["molecule", "-r", "20260101-000000-abcd", "--ephemeral", "t"]).unwrap();
+    assert_eq!(args.resume.as_deref(), Some("20260101-000000-abcd"));
+    assert!(args.ephemeral);
+    for clash in [
+        &["molecule", "-c", "-r", "x", "t"][..],
+        &["molecule", "-c", "--session", "/s", "t"],
+        &["molecule", "--ephemeral", "--session", "/s", "t"],
+    ] {
+        assert!(parse_run(clash.iter().copied()).is_err(), "{clash:?}");
+    }
 }
 
 #[test]
@@ -235,21 +262,43 @@ fn run_without_a_model_url_fails_before_any_request() {
 }
 
 #[test]
-fn run_without_components_never_loads_from_the_workspace() {
+fn components_are_never_loaded_from_the_default_workspace() {
+    // The workspace defaults to the current directory, so a cwd-relative
+    // components default would load what the agent can write.
     let home = TempDir::new().unwrap();
     let ws = TempDir::new().unwrap();
-    let planted = ws.path().join("components");
+    let planted = ws.path().join("target/components");
     std::fs::create_dir_all(&planted).unwrap();
     std::fs::write(planted.join("molecule-agent.wasm"), b"planted by the agent").unwrap();
     let out = molecule(home.path())
-        .args(["run", "--model", "http://127.0.0.1:9/v1", "--workspace"])
+        .current_dir(ws.path())
+        .args(["run", "--model", "http://127.0.0.1:9/v1", "task"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let expected = home
+        .path()
+        .join(".local/share/molecule/components/molecule-agent.wasm");
+    assert!(
+        stderr(&out).contains(&format!("agent component {} not found", expected.display())),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn continue_without_a_saved_session_fails_before_loading_components() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let out = molecule(home.path())
+        .args(["run", "--model", "http://127.0.0.1:9/v1", "-c", "-C"])
         .arg(ws.path())
         .arg("task")
         .output()
         .unwrap();
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("agent component target/components/molecule-agent.wasm not found"),
+        stderr(&out).contains("no saved session"),
         "{}",
         stderr(&out)
     );
@@ -275,38 +324,119 @@ fn flags_override_the_config_file() {
     assert_eq!(loaded.name.as_deref(), Some("file-model"));
 }
 
-/// A `--config` file supplies the model settings end to end: a run with only
-/// `--config` reaches the endpoint the file names. Anchored at the checkout
-/// root so the default components directory resolves as documented.
+/// The everyday path with nothing on the command line but the task: the
+/// config file supplies the endpoint and an `api_key_command`, the
+/// components come from `$MOLECULE_COMPONENTS`, the workspace is the current
+/// directory, and the run is saved as a session that `molecule sessions`
+/// lists and `-c` continues with the earlier turn in the model's context.
 #[tokio::test]
-async fn config_file_supplies_the_model_settings() {
+async fn a_bare_run_uses_the_defaults_and_continue_resumes_it() {
     if require_component("molecule-agent").is_none() {
         eprintln!("skipping: molecule-agent.wasm not built");
         return;
     }
+    let components = components_dir().expect("components dir");
     let home = TempDir::new().unwrap();
-    let config = home.path().join("molecule.toml");
-    let workspace = home.path().join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let (server, requests) = openai_script(vec![openai_text_reply("answered from config")]).await;
-    let url = format!("{}/v1", server.uri());
+    let workspace = TempDir::new().unwrap();
+    let config_dir = home.path().join(".config/molecule");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let (server, requests) = openai_script(vec![
+        openai_text_reply("first answer"),
+        openai_text_reply("second answer"),
+    ])
+    .await;
     std::fs::write(
-        &config,
-        format!("[model]\nurl = \"{url}\"\napi_key_env = \"{KEY_VAR}\"\n"),
+        config_dir.join("config.toml"),
+        format!(
+            "[model]\nurl = \"{}/v1\"\napi_key_command = \"printf {KEY}\"\n",
+            server.uri()
+        ),
     )
     .unwrap();
 
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let run = |argv: Vec<&'static str>| {
+        let home = home.path().to_path_buf();
+        let workspace = workspace.path().to_path_buf();
+        let components = components.clone();
+        tokio::task::spawn_blocking(move || {
+            molecule(&home)
+                .current_dir(&workspace)
+                .env("MOLECULE_COMPONENTS", &components)
+                .args(argv)
+                .output()
+                .unwrap()
+        })
+    };
+
+    let first = run(vec!["run", "remember the word heron"]).await.unwrap();
+    assert!(first.status.success(), "run failed: {}", stderr(&first));
+    assert!(
+        stdout(&first).contains("first answer"),
+        "{}",
+        stdout(&first)
+    );
+    let id = stderr(&first)
+        .lines()
+        .find_map(|line| line.strip_prefix("session "))
+        .expect("the saved session id is reported")
+        .to_string();
+
+    let listed = run(vec!["sessions"]).await.unwrap();
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    assert!(
+        stdout(&listed).starts_with(&id) && stdout(&listed).contains("remember the word heron"),
+        "{}",
+        stdout(&listed)
+    );
+
+    let second = run(vec!["run", "-c", "which word?"]).await.unwrap();
+    assert!(second.status.success(), "run failed: {}", stderr(&second));
+    assert!(
+        stderr(&second).contains(&format!("session {id}")),
+        "{}",
+        stderr(&second)
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let resumed = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        resumed.contains("remember the word heron") && resumed.contains("first answer"),
+        "the continued run sends the earlier turn: {resumed}"
+    );
+    assert!(
+        !workspace.path().join(".molecule").exists(),
+        "nothing is written into the workspace"
+    );
+}
+
+#[tokio::test]
+async fn an_ephemeral_run_saves_no_session() {
+    if require_component("molecule-agent").is_none() {
+        eprintln!("skipping: molecule-agent.wasm not built");
+        return;
+    }
+    let components = components_dir().expect("components dir");
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let (server, _requests) = openai_script(vec![openai_text_reply("done")]).await;
+    let url = format!("{}/v1", server.uri());
     let out = tokio::task::spawn_blocking({
-        let config = config.clone();
-        let workspace = workspace.clone();
+        let home = home.path().to_path_buf();
+        let workspace = workspace.path().to_path_buf();
         move || {
-            molecule(home.path())
-                .current_dir(root)
+            molecule(&home)
                 .env(KEY_VAR, KEY)
-                .args(["run", "--config"])
-                .arg(&config)
-                .arg("--workspace")
+                .args([
+                    "run",
+                    "--ephemeral",
+                    "--model",
+                    &url,
+                    "--api-key-env",
+                    KEY_VAR,
+                ])
+                .arg("--components")
+                .arg(&components)
+                .arg("-C")
                 .arg(&workspace)
                 .arg("say hi")
                 .output()
@@ -315,14 +445,84 @@ async fn config_file_supplies_the_model_settings() {
     })
     .await
     .unwrap();
-
     assert!(out.status.success(), "run failed: {}", stderr(&out));
-    assert!(
-        stdout(&out).contains("answered from config"),
-        "answer on stdout: {}",
-        stdout(&out)
+    assert!(!stderr(&out).contains("session "), "{}", stderr(&out));
+    assert!(!home.path().join(".local/state/molecule").exists());
+}
+
+/// Serves `files` (name, bytes) and a `SHA256SUMS` listing them; a name in
+/// `corrupt` is served with bytes that do not match its listed checksum.
+async fn component_source(files: &[(&str, &[u8])], corrupt: Option<&str>) -> MockServer {
+    use sha2::{Digest, Sha256};
+    let server = MockServer::start().await;
+    let mut sums = String::new();
+    for (name, bytes) in files {
+        let digest: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        sums.push_str(&format!("{digest}  {name}\n"));
+        let served: Vec<u8> = if corrupt == Some(*name) {
+            b"tampered".to_vec()
+        } else {
+            bytes.to_vec()
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/c/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(served))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/c/SHA256SUMS"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(sums))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn components_update_installs_where_runs_look_and_keeps_old_files_on_a_bad_checksum() {
+    let home = TempDir::new().unwrap();
+    let data = home.path().join("data");
+    let installed = data.join("molecule/components");
+    let files: [(&str, &[u8]); 2] = [("molecule-agent.wasm", b"agent v2"), ("jq.names", b"jq\n")];
+
+    let update = |server: &MockServer| {
+        let from = format!("{}/c/{{file}}", server.uri());
+        let home = home.path().to_path_buf();
+        let data = data.clone();
+        tokio::task::spawn_blocking(move || {
+            molecule(&home)
+                .env("XDG_DATA_HOME", &data)
+                .args(["components", "update", "--from", &from])
+                .output()
+                .unwrap()
+        })
+    };
+
+    let good = component_source(&files, None).await;
+    let out = update(&good).await.unwrap();
+    assert!(out.status.success(), "update failed: {}", stderr(&out));
+    assert_eq!(
+        std::fs::read(installed.join("molecule-agent.wasm")).unwrap(),
+        b"agent v2"
     );
-    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(std::fs::read(installed.join("jq.names")).unwrap(), b"jq\n");
+
+    let bad = component_source(
+        &[("molecule-agent.wasm", b"agent v3"), ("jq.names", b"jq\n")],
+        Some("molecule-agent.wasm"),
+    )
+    .await;
+    let out = update(&bad).await.unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("does not match"), "{}", stderr(&out));
+    assert_eq!(
+        std::fs::read(installed.join("molecule-agent.wasm")).unwrap(),
+        b"agent v2",
+        "a failed update leaves the installed set in place"
+    );
 }
 
 #[test]

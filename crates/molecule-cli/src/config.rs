@@ -1,6 +1,7 @@
 //! CLI configuration: a TOML file plus command-line flags, where a flag that
 //! is present wins over the file. Loaded from `--config` or
-//! `~/.config/molecule/config.toml` when that exists.
+//! `$XDG_CONFIG_HOME/molecule/config.toml` (default
+//! `~/.config/molecule/config.toml`) when that exists.
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,9 @@ pub struct ModelConfig {
     pub name: Option<String>,
     pub api: Option<Api>,
     pub api_key_env: Option<String>,
+    /// A shell command whose stdout is the key; used when no `api_key_env`
+    /// is set (Claude Code's `apiKeyHelper`, Codex's provider auth command).
+    pub api_key_command: Option<String>,
 }
 
 /// Subagent limits from the `[subagents]` table: how deep children may nest and
@@ -80,6 +84,7 @@ struct ModelFile {
     name: Option<String>,
     api: Option<Api>,
     api_key_env: Option<String>,
+    api_key_command: Option<String>,
 }
 
 /// The `[subagents]` table of the config file; every field optional.
@@ -106,7 +111,8 @@ struct GitFile {
     remotes: Vec<GitRemoteFile>,
 }
 
-/// The whole config file.
+/// The whole config file. `components` and `action_space` sit at the top
+/// level: they are about the run, not the model.
 #[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
 struct ConfigFile {
     #[serde(default)]
@@ -115,6 +121,29 @@ struct ConfigFile {
     subagents: SubagentsFile,
     #[serde(default)]
     git: GitFile,
+    components: Option<PathBuf>,
+    action_space: Option<String>,
+}
+
+/// Run settings from the top of the config file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunSettings {
+    /// Components directory, with a leading `~/` expanded.
+    pub components: Option<PathBuf>,
+    /// `tools` or `bash`, checked where the run resolves it.
+    pub action_space: Option<String>,
+}
+
+impl RunSettings {
+    /// A missing default file yields no settings.
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        Ok(read_file(path)?
+            .map(|file| Self {
+                components: file.components.as_deref().map(crate::paths::expand_home),
+                action_space: file.action_space,
+            })
+            .unwrap_or_default())
+    }
 }
 
 impl ModelConfig {
@@ -129,6 +158,7 @@ impl ModelConfig {
                 name: file.model.name,
                 api: file.model.api,
                 api_key_env: file.model.api_key_env,
+                api_key_command: file.model.api_key_command,
             })
             .unwrap_or_default())
     }
@@ -161,6 +191,39 @@ impl ModelConfig {
         self.url.as_deref().ok_or_else(|| {
             anyhow::anyhow!("no model url: pass --model or set [model] url in the config file")
         })
+    }
+
+    /// The API key: the `api_key_env` variable when one is named, else the
+    /// trimmed stdout of `api_key_command` run through `sh -c`, else none. A
+    /// named variable that is unset, or a command that fails or prints
+    /// nothing, is an error rather than a request without a key.
+    pub fn api_key(&self) -> anyhow::Result<Option<String>> {
+        if let Some(var) = &self.api_key_env {
+            return std::env::var(var)
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("api key environment variable {var}: {e}"));
+        }
+        let Some(command) = &self.api_key_command else {
+            return Ok(None);
+        };
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .map_err(|e| anyhow::anyhow!("api_key_command: {e}"))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "api_key_command exited with {}",
+            output.status
+        );
+        let key = String::from_utf8(output.stdout)
+            .map_err(|_| anyhow::anyhow!("api_key_command printed a key that is not UTF-8"))?
+            .trim()
+            .to_string();
+        anyhow::ensure!(!key.is_empty(), "api_key_command printed no key");
+        Ok(Some(key))
     }
 }
 
@@ -224,7 +287,7 @@ fn validate_url_prefix(prefix: &str) -> anyhow::Result<()> {
 fn read_file(path: Option<&Path>) -> anyhow::Result<Option<ConfigFile>> {
     let path = match path {
         Some(p) => p.to_path_buf(),
-        None => match default_path() {
+        None => match crate::paths::config_file() {
             Some(p) if p.exists() => p,
             _ => return Ok(None),
         },
@@ -234,10 +297,6 @@ fn read_file(path: Option<&Path>) -> anyhow::Result<Option<ConfigFile>> {
     let file: ConfigFile = toml::from_str(&text)
         .map_err(|e| anyhow::anyhow!("cannot parse config file {}: {e}", path.display()))?;
     Ok(Some(file))
-}
-
-fn default_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".config/molecule/config.toml"))
 }
 
 #[cfg(test)]
@@ -413,5 +472,57 @@ mod tests {
         );
         let err = GitRemotes::load(Some(&path)).expect_err("userinfo");
         assert!(format!("{err:#}").contains("userinfo"), "{err:#}");
+    }
+
+    fn with_key_command(command: &str) -> ModelConfig {
+        ModelConfig {
+            api_key_command: Some(command.to_string()),
+            ..ModelConfig::default()
+        }
+    }
+
+    #[test]
+    fn test_api_key_command_output_is_the_key_trimmed() {
+        let key = with_key_command("printf '  sk-local\\n'")
+            .api_key()
+            .unwrap();
+        assert_eq!(key.as_deref(), Some("sk-local"));
+    }
+
+    #[test]
+    fn test_a_named_env_var_wins_over_the_command() {
+        let cfg = ModelConfig {
+            api_key_env: Some("HOME".to_string()),
+            ..with_key_command("exit 1")
+        };
+        assert_eq!(cfg.api_key().unwrap(), std::env::var("HOME").ok());
+    }
+
+    #[test]
+    fn test_a_failing_or_silent_key_command_is_an_error() {
+        let failed = with_key_command("exit 3").api_key().unwrap_err();
+        assert!(format!("{failed:#}").contains("exited"), "{failed:#}");
+        let silent = with_key_command("true").api_key().unwrap_err();
+        assert!(format!("{silent:#}").contains("no key"), "{silent:#}");
+    }
+
+    #[test]
+    fn test_no_key_settings_send_no_key() {
+        assert_eq!(ModelConfig::default().api_key().unwrap(), None);
+    }
+
+    #[test]
+    fn test_run_settings_read_components_and_action_space() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(
+            dir.path(),
+            "components = \"~/comp\"\naction_space = \"tools\"\n[model]\nurl = \"http://x/v1\"\n",
+        );
+        let settings = RunSettings::load(Some(&path)).unwrap();
+        assert_eq!(
+            settings.components,
+            Some(dirs::home_dir().unwrap().join("comp"))
+        );
+        assert_eq!(settings.action_space.as_deref(), Some("tools"));
     }
 }
