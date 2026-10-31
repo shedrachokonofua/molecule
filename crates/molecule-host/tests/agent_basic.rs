@@ -614,3 +614,46 @@ async fn test_bash_redirects_to_device_files_work_in_the_guest() -> anyhow::Resu
     assert!(!stderr.contains("failed to redirect"), "got: {stderr}");
     Ok(())
 }
+
+#[tokio::test]
+async fn test_bash_process_id_expands_instead_of_aborting_the_agent() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("bash", r#"{"command":"echo \"pid=$$ again=$$\""}"#),
+        text_turn("saw it"),
+    ]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("run it", ActionSpace::Tools),
+        )
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    let requests = model.requests();
+    let observation = &requests[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.tool_call_id.as_deref() == Some("id-bash"))
+        .expect("an observation for the bash call")
+        .content;
+    let line = observation
+        .lines()
+        .find(|line| line.starts_with("pid="))
+        .unwrap_or_else(|| panic!("no pid line in: {observation}"));
+    let (pid, again) = line
+        .trim_start_matches("pid=")
+        .split_once(" again=")
+        .expect("both expansions");
+    assert!(pid.parse::<u32>().is_ok_and(|pid| pid > 0), "got: {line}");
+    assert_eq!(pid, again, "$$ is fixed for the shell");
+    Ok(())
+}
