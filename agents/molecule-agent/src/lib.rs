@@ -44,10 +44,16 @@ mod component {
                 None => None,
             };
             let system = system_prompt_with_skills(&req.config.system_prompt);
+            // One `molecule:tools/call.list` per run: it is a host round trip
+            // (for MCP, one per server), so both the model's tool specs and the
+            // embedder name set below derive from this single result.
+            let embedder_specs = tool_call::list();
+            let embedder: Vec<String> = embedder_specs.iter().map(|t| t.name.clone()).collect();
             let tools = tool_specs(
                 req.config.action_space,
                 req.config.plan,
                 req.config.limits.spawn_depth_remaining,
+                embedder_specs,
             );
             let fixed_overhead_tokens = fixed_overhead_tokens(&system, &tools);
             let config = RunConfig {
@@ -71,7 +77,7 @@ mod component {
                 } else {
                     ::molecule::tools::Builtins::new(workspace(), std::sync::Arc::new(WitHost))
                 },
-                embedder: tool_call::list().into_iter().map(|t| t.name).collect(),
+                embedder,
                 spawn_depth_remaining: req.config.limits.spawn_depth_remaining,
             };
             let mut policy = WitPolicy;
@@ -306,6 +312,7 @@ mod component {
         action_space: ActionSpace,
         plan_enabled: bool,
         spawn_depth_remaining: u32,
+        embedder_specs: Vec<model_types::ToolSpec>,
     ) -> Vec<model_types::ToolSpec> {
         let bash_only = matches!(action_space, ActionSpace::Bash);
         let mut names = ::molecule::tools::advertised_names(bash_only, spawn_depth_remaining);
@@ -329,7 +336,7 @@ mod component {
                 }
             })
             .collect();
-        specs.extend(tool_call::list());
+        specs.extend(embedder_specs);
         specs
     }
 

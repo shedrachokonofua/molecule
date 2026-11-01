@@ -235,6 +235,78 @@ async fn test_task_tool_is_advertised_only_above_zero_depth() {
     );
 }
 
+/// Counts `molecule:tools/call.list` calls across a parent and its children.
+struct CountingLister {
+    lists: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl molecule_host::hooks::ToolProvider for CountingLister {
+    async fn list(&self) -> anyhow::Result<Vec<molecule_host::hooks::ToolSpec>> {
+        self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+
+    async fn invoke(&self, _name: String, _args_json: String) -> anyhow::Result<String> {
+        Err(anyhow::anyhow!("no embedder tools"))
+    }
+}
+
+#[tokio::test]
+async fn test_each_run_lists_the_embedder_tools_once_and_a_child_is_its_own_run() {
+    let Some(bytes) = agent_bytes() else {
+        eprintln!("skipping: molecule-agent component not built");
+        return;
+    };
+    // Parent turn 1 spawns two children; each child answers once; the parent
+    // then finishes. Three runs, so exactly three listings.
+    let model = ScriptedModel::new(vec![
+        task_turn(vec![
+            task_call("t1", "child-a", None),
+            task_call("t2", "child-b", None),
+        ]),
+        text_turn("parent done", usage(0, 0)),
+    ])
+    .routing(vec![
+        (
+            "child-a".to_string(),
+            vec![text_turn("a done", usage(0, 0))],
+        ),
+        (
+            "child-b".to_string(),
+            vec![text_turn("b done", usage(0, 0))],
+        ),
+    ]);
+    let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let registry = shared_registry().expect("registry");
+    let config = HostConfig::new(registry)
+        .limits(Limits {
+            epoch_deadline: Duration::from_secs(600),
+            memory_bytes: 512 * 1024 * 1024,
+        })
+        .model_provider(Arc::new(model))
+        .tool_provider(Arc::new(CountingLister {
+            lists: lists.clone(),
+        }))
+        .spawn_policy(SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outcome = Host::new(config)
+        .run_agent(&bytes, workspace_in(dir.path()), request("parent-task", 2))
+        .join()
+        .await
+        .expect("run");
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(
+        lists.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "one molecule:tools/call.list per run: the parent and each of its two children"
+    );
+}
+
 #[tokio::test]
 async fn test_task_tool_is_absent_at_zero_depth() {
     let Some(bytes) = agent_bytes() else {

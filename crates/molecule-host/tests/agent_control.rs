@@ -389,6 +389,88 @@ impl molecule_host::hooks::ToolProvider for BlockingProbe {
     }
 }
 
+/// An embedder tool that counts `list` calls, so a test can pin how many times
+/// the agent asks the host for the tool set.
+struct CountingLister {
+    lists: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl molecule_host::hooks::ToolProvider for CountingLister {
+    async fn list(&self) -> anyhow::Result<Vec<molecule_host::hooks::ToolSpec>> {
+        self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(vec![molecule_host::hooks::ToolSpec {
+            name: "probe".to_string(),
+            description: "Reports that it ran.".to_string(),
+            parameters_json: r#"{"type":"object","properties":{}}"#.to_string(),
+        }])
+    }
+
+    async fn invoke(&self, _name: String, _args_json: String) -> anyhow::Result<String> {
+        Ok("probe done".to_string())
+    }
+}
+
+#[tokio::test]
+async fn test_a_run_lists_the_embedder_tools_once_across_turns() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("c0", "probe", "{}"),
+        call_turn("c1", "probe", "{}"),
+        text_turn("ok"),
+    ]);
+    let lists = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let host = host_with_tools(
+        model.clone(),
+        Arc::new(CountingLister {
+            lists: lists.clone(),
+        }),
+    )?;
+    let dir = tempfile::tempdir()?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("run the probe twice", 100_000, None),
+        )
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    assert_eq!(
+        lists.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the agent must call molecule:tools/call.list exactly once per run"
+    );
+    // The single listing feeds both consumers: the model is offered the tool,
+    // and the loop accepts and runs it (a name missing from the embedder set
+    // would be refused as unknown).
+    let first = model
+        .requests()
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("the run made no model call"))?;
+    assert!(
+        first.tools.iter().any(|t| t.name == "probe"),
+        "the embedder tool must be advertised to the model"
+    );
+    let results = model
+        .requests()
+        .last()
+        .map(|r| {
+            r.messages
+                .iter()
+                .filter(|m| m.content.contains("probe done"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(results, 2, "both probe calls must run and report back");
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_steering_mid_run_appends_a_user_message_before_the_next_call() -> anyhow::Result<()> {
     let Some(bytes) = agent_bytes() else {
