@@ -18,10 +18,10 @@ pub use client::{
     CallInterceptor, CodeModeContext, CommandMcpTools, ElicitationCallback, GrantedTool,
     MCP_CALL_TIMEOUT, MCP_CLIENT_IDLE, MCP_DIRECT_MAX, MCP_PREFIX, McpCredential, McpServerConfig,
     McpToolProvider, MetaToolNames, ProgressCallback, ProgressEvent, ServerSource, SharedMcpTools,
-    StaticServerSource, split_mcp_name, unwrap_call_tool,
+    StaticServerSource, search_tools, split_mcp_name, unwrap_call_tool,
 };
 pub use ext::{
-    EVENTS_EXTENSION_ID, EventChannel, EventsListResult, EventsPollResult, McpEvent, McpEventHub,
-    PendingElicitation, PendingMrtr, TASKS_EXTENSION_ID, build_elicitation_response, glob_matches,
-    materialize_mcp_skill, rmcp_result_to_tool_output,
+    EVENTS_EXTENSION_ID, EventChannel, EventsListResult, EventsPollResult, MAX_BUFFERED_EVENTS,
+    McpEvent, McpEventHub, PendingElicitation, PendingMrtr, TASKS_EXTENSION_ID,
+    build_elicitation_response, glob_matches, materialize_mcp_skill, rmcp_result_to_tool_output,
 };

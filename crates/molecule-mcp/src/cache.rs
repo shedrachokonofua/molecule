@@ -265,9 +265,14 @@ impl McpToolCache {
         self.lock().subscriptions.remove(key);
     }
 
+    /// Number of currently cached server tool lists.
+    pub fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+
     /// Whether no tool lists are currently cached.
     pub fn is_empty(&self) -> bool {
-        self.lock().entries.is_empty()
+        self.len() == 0
     }
 }
 

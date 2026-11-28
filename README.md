@@ -18,9 +18,11 @@ each agent run as a wasm instance instead:
 The numbers behind the molecule column are in
 [docs/perf/results.md](docs/perf/results.md).
 
-The trade-off: agents get a POSIX-ish toolset compiled to wasm (bash, git,
-coreutils, ripgrep, Python), not arbitrary Linux binaries. Agents that need
-Node, a browser or native tools are a poor fit.
+The trade-off: agents get a curated toolset compiled to wasm (`bash`, `git`,
+`coreutils`, `rg`, `jq`, `python3`, `sqlite3`, and `js`/`bun`/`node`/`tool`
+powered by StarlingMonkey SpiderMonkey with TypeScript stripping), not
+arbitrary Linux binaries. Agents that need native C/Rust toolchains, a real
+browser, or OS-level daemons are a poor fit.
 
 ## What's in the box
 
@@ -33,11 +35,21 @@ Node, a browser or native tools are a poor fit.
 - **Stock agent** — `molecule-agent`, a general agent built with the SDK,
   configured by system prompt, model and action space. No code needed.
 - **Host** — `molecule-host`, a wasmtime embedder that runs agent components:
-  per-run workspaces, a registry of command components, and the imports agents
-  need (models, tools, git remotes) as traits you implement.
-- **CLI** — `molecule run`, the reference embedder.
+  per-run workspaces, extra read-only/read-write host mounts, configurable HTTP
+  egress policies, session-owned background jobs, a registry of command
+  components, and the imports agents need (models, tools, git remotes) as
+  traits you implement.
+- **MCP & Code Mode** — `molecule-mcp`, a host-side Rust crate implementing an
+  MCP `2025-11-25` + `2026-07-28` Streamable HTTP client (shared tool &
+  verified skill caches, Tasks polling, MRTR + elicitation pause/resume,
+  Events, Skills, Resources, Prompts) and harness-side JS/TS Code Mode over
+  `js.wasm`. MCP runs in the host — not as a wasm component — so credentials,
+  connection pools, and policy checks never enter the sandbox.
+- **CLI** — `molecule run`, the reference embedder (including `[[mcp]]`
+  servers and Code Mode out of the box).
 - **Commands** — tools as wasm components that agents spawn from their shell:
-  `git` (libgit2), coreutils (uutils), `rg`, `jq`, `python3`, `sqlite3`.
+  `bash` (brush), `git` (libgit2), coreutils (uutils), `rg`, `jq`, `python3`,
+  `sqlite3`, and `js`/`bun`/`node`/`tool` (StarlingMonkey SpiderMonkey + TS).
 - **wasmCloud plugin** — `molecule-wasmcloud` runs agents on wasmCloud host
   groups.
 
@@ -56,12 +68,13 @@ molecule run -c "now add a regression test"
              ┌──────────────── your program / molecule CLI ────────────────┐
   request ──▶│  molecule-host (wasmtime)                                    │
              │   ┌──────────────────────┐   molecule:process/spawn          │
-             │   │ agent component      │ ───────────────▶ git, rg, python3 │
-             │   │ (SDK: loop + shell)  │                  (one instance    │
-             │   └──────────┬───────────┘                   per command)    │
+             │   │ agent component      │ ─────────────▶ git, rg, python3,  │
+             │   │ (SDK: loop + shell)  │                js/ts (one wasm    │
+             │   └──────────┬───────────┘                instance per cmd)  │
              │              │ /work (only this run's directory)             │
-             │   imports: molecule:model, molecule:tools, molecule:git ──────┼──▶ your code:
-             └──────────────────────────────────────────────────────────────┘    providers, keys,
+             │   imports: molecule:model, molecule:tools, molecule:git ─────┼──▶ molecule-mcp +
+             └──────────────────────────────────────────────────────────────┘    your host code:
+                                                                                  MCP servers, keys,
                                                                                   policy, budgets
 ```
 
@@ -149,6 +162,11 @@ covered by an entry in the config file:
 [[git.remotes]]
 url = "https://git.example/org/"
 token_env = "GIT_TOKEN"
+
+[[mcp]]
+name = "docs"
+url = "https://mcp.example.com/mcp"
+token_env = "DOCS_MCP_TOKEN"
 ```
 
 `url` is a prefix: `https://git.example/org/` allows that host and path, and
@@ -160,6 +178,45 @@ read by the CLI and never handed to the agent or the git component. A URL
 that matches nothing is refused before any request is made, and redirects are
 not followed, so a credential cannot be sent to a host outside the list.
 With no `[[git.remotes]]` entries every remote is denied.
+
+## MCP & Code Mode
+
+MCP runs in the host via `molecule-mcp` — not as a wasm component — so server
+credentials, connection pools, runner-wide tool/skill caches, and policy hooks
+stay outside the guest sandbox. Agents and Code Mode scripts reach MCP servers
+strictly across the typed `molecule:tools` WIT boundary.
+
+Configure Streamable HTTP MCP servers in `config.toml`:
+
+```toml
+[[mcp]]
+name = "docs"
+url = "https://mcp.example.com/mcp"
+token_env = "DOCS_MCP_TOKEN"
+# Optional header/prefix override (defaults to Authorization: Bearer <token>)
+# header = "X-Api-Key"
+# prefix = ""
+# Optional glob allowlist (omit to allow all tools on the server)
+tools = ["search_*", "get_doc"]
+```
+
+- **Lazy discovery** — up to 24 tools are exposed directly as
+  `mcp__<server>__<tool>`; beyond 24 tools, `molecule-mcp` collapses them behind
+  `mcp__molecule__search_tools` and `mcp__molecule__call_tool` to keep prompts
+  compact.
+- **MCP `2026-07-28` extensions** — automatically exposes capability-gated
+  meta-tools for Resources, Prompts, Events (SEP-3415), and Skills (SEP-2640),
+  polls MCP Tasks to completion, serializes mutating (`readOnlyHint == false`)
+  calls FIFO, and supports MRTR + elicitation pause/resume.
+- **Harness-side JS/TS Code Mode** — when `js.wasm` is present alongside MCP
+  servers, `molecule-mcp` exposes `mcp__molecule__code_mode` (and `js`/`tool`
+  in bash), running agent-written TypeScript/JavaScript inside a sandboxed
+  SpiderMonkey wasm instance with typed `tools` and `mcp.<server>.<tool>(args)`
+  proxies routed back through `PolicyHook` and host-side `molecule-mcp`.
+
+Embedders such as Daimyo reuse `molecule-mcp` directly via its `ServerSource`
+and `CallInterceptor` traits (e.g. for dynamic grant updates, custom meta-tool
+namespaces, or binary file brokering).
 
 ## Install
 
@@ -287,7 +344,7 @@ docs/specs/   design
 docs/perf/    measured performance against the spec §7 targets
 spikes/       feasibility experiments (throwaway; each has its own build script)
 wit/          WIT packages
-crates/       molecule, molecule-host, molecule-cli, molecule-wasmcloud
+crates/       molecule, molecule-host, molecule-mcp, molecule-cli, molecule-wasmcloud
 agents/       molecule-agent
 commands/     build recipes for the command components
 ```
@@ -319,5 +376,5 @@ conditions.
 
 Command components bundle third-party software under their own licenses:
 libgit2 (GPLv2 with linking exception), uutils and brush (MIT), ripgrep
-(MIT/Unlicense), CPython (PSF). Each command's build recipe records its
+(MIT/Unlicense), CPython (PSF), StarlingMonkey/SpiderMonkey (Apache-2.0/MPL-2.0). Each command's build recipe records its
 license.

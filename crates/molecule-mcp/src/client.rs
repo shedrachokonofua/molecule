@@ -2288,7 +2288,8 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn search_tools<'a>(granted: &'a [GrantedTool], query: &str) -> Vec<&'a GrantedTool> {
+/// Ranks granted MCP tools matching `query` by name, server, and description.
+pub fn search_tools<'a>(granted: &'a [GrantedTool], query: &str) -> Vec<&'a GrantedTool> {
     let terms: Vec<String> = query
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|term| !term.is_empty())

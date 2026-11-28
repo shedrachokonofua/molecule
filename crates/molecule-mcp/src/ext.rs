@@ -29,7 +29,7 @@ pub const EVENTS_EXTENSION_ID: &str = "io.modelcontextprotocol/events";
 pub const TASKS_EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
 
 /// Maximum buffered events retained per [`McpEventHub`].
-const MAX_BUFFERED_EVENTS: usize = 256;
+pub const MAX_BUFFERED_EVENTS: usize = 256;
 
 // ---------------------------------------------------------------------------
 // SEP-3415: io.modelcontextprotocol/events
