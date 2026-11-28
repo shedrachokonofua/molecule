@@ -10,12 +10,96 @@ pub enum WorkspaceMode {
     ReadOnly,
 }
 
+/// An additional host directory preopened into the guest outside `/work`
+/// (for example `/memory/main` or `/mnt/annas`).
+#[derive(Debug, Clone)]
+pub struct ExtraMount {
+    guest_path: String,
+    host_path: PathBuf,
+    mode: WorkspaceMode,
+    dir: Arc<std::io::Result<fs::File>>,
+}
+
+impl ExtraMount {
+    /// Open `host_path` and hold its descriptor for race-free preopening at
+    /// `guest_path` (e.g. `/memory/main`, `/mnt/annas`).
+    pub fn new(
+        guest_path: impl Into<String>,
+        host_path: PathBuf,
+        mode: WorkspaceMode,
+    ) -> anyhow::Result<Self> {
+        let guest_path = normalize_mount_guest_path(&guest_path.into())?;
+        let dir_res = if !host_path.exists() && mode == WorkspaceMode::ReadWrite {
+            match fs::create_dir_all(&host_path) {
+                Ok(()) => fs::File::open(&host_path),
+                Err(e) => Err(e),
+            }
+        } else {
+            fs::File::open(&host_path)
+        };
+        let canonical = host_path
+            .canonicalize()
+            .unwrap_or_else(|_| host_path.clone());
+        Ok(Self {
+            guest_path,
+            host_path: canonical,
+            mode,
+            dir: Arc::new(dir_res),
+        })
+    }
+
+    pub fn guest_path(&self) -> &str {
+        &self.guest_path
+    }
+
+    pub fn host_path(&self) -> &Path {
+        &self.host_path
+    }
+
+    pub fn mode(&self) -> WorkspaceMode {
+        self.mode
+    }
+
+    fn downgraded_to_read_only(&self) -> Self {
+        Self {
+            guest_path: self.guest_path.clone(),
+            host_path: self.host_path.clone(),
+            mode: WorkspaceMode::ReadOnly,
+            dir: self.dir.clone(),
+        }
+    }
+}
+
+fn normalize_mount_guest_path(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim_end_matches('/');
+    anyhow::ensure!(
+        trimmed.starts_with('/') && trimmed.len() > 1,
+        "mount guest path must be an absolute non-root path: `{raw}`"
+    );
+    let path = Path::new(trimmed);
+    for c in path.components() {
+        match c {
+            Component::ParentDir | Component::CurDir => {
+                anyhow::bail!("mount guest path cannot contain `.` or `..`: `{raw}`");
+            }
+            _ => {}
+        }
+    }
+    anyhow::ensure!(
+        !matches!(trimmed, "/work" | "/workspace" | "/skills"),
+        "mount guest path `{trimmed}` conflicts with a reserved preopen"
+    );
+    Ok(trimmed.to_string())
+}
+
 #[derive(Debug, Clone)]
 pub struct Workspace {
     root: PathBuf,
     mode: WorkspaceMode,
+    alias_workspace: bool,
     skills_dir: Option<PathBuf>,
     skills_file: Option<Arc<std::io::Result<fs::File>>>,
+    extra_mounts: Vec<ExtraMount>,
     dir: Arc<std::io::Result<fs::File>>,
 }
 
@@ -34,8 +118,10 @@ impl Workspace {
         Self {
             root: canonical_root,
             mode,
+            alias_workspace: false,
             skills_dir: None,
             skills_file: None,
+            extra_mounts: Vec::new(),
             dir: Arc::new(dir_res),
         }
     }
@@ -46,6 +132,58 @@ impl Workspace {
         self
     }
 
+    /// Also preopen the workspace root at `/workspace` alongside `/work` so
+    /// scripts and prompts written against `/workspace/...` work without edits.
+    pub fn with_workspace_alias(mut self, enabled: bool) -> Self {
+        self.alias_workspace = enabled;
+        self
+    }
+
+    /// Attach an additional preopened directory mount (e.g. `/memory/main`,
+    /// `/mnt/annas`). If this workspace is `ReadOnly`, the mount is downgraded
+    /// to `ReadOnly` as well.
+    pub fn with_mount(mut self, mount: ExtraMount) -> Self {
+        let mount = if self.mode == WorkspaceMode::ReadOnly {
+            mount.downgraded_to_read_only()
+        } else {
+            mount
+        };
+        self.extra_mounts
+            .retain(|m| m.guest_path != mount.guest_path);
+        self.extra_mounts.push(mount);
+        self
+    }
+
+    /// Attach several extra mounts in order.
+    pub fn with_mounts(mut self, mounts: impl IntoIterator<Item = ExtraMount>) -> Self {
+        for mount in mounts {
+            self = self.with_mount(mount);
+        }
+        self
+    }
+
+    /// Return a copy of this workspace with `mode` applied (downgrading any
+    /// extra mounts to `ReadOnly` when `mode` is `ReadOnly`).
+    pub fn with_mode(&self, mode: WorkspaceMode) -> Self {
+        let extra_mounts = if mode == WorkspaceMode::ReadOnly {
+            self.extra_mounts
+                .iter()
+                .map(ExtraMount::downgraded_to_read_only)
+                .collect()
+        } else {
+            self.extra_mounts.clone()
+        };
+        Self {
+            root: self.root.clone(),
+            mode,
+            alias_workspace: self.alias_workspace,
+            skills_dir: self.skills_dir.clone(),
+            skills_file: self.skills_file.clone(),
+            extra_mounts,
+            dir: self.dir.clone(),
+        }
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -54,8 +192,16 @@ impl Workspace {
         self.mode
     }
 
+    pub fn alias_workspace(&self) -> bool {
+        self.alias_workspace
+    }
+
     pub fn skills_dir(&self) -> Option<&Path> {
         self.skills_dir.as_deref()
+    }
+
+    pub fn extra_mounts(&self) -> &[ExtraMount] {
+        &self.extra_mounts
     }
 
     fn directory(&self) -> anyhow::Result<&fs::File> {
@@ -119,33 +265,43 @@ impl Workspace {
         };
 
         let candidate = self.root.join(rel_path);
-        let canonical_candidate = candidate.canonicalize().unwrap_or(candidate);
+        let canonical_candidate = candidate
+            .canonicalize()
+            .unwrap_or_else(|_| candidate.clone());
+
+        if !canonical_candidate.starts_with(&self.root) {
+            anyhow::bail!(
+                "workspace subdir escapes workspace root: {} -> {}",
+                rel,
+                canonical_candidate.display()
+            );
+        }
 
         Ok(Workspace {
             root: canonical_candidate,
             mode: self.mode,
+            alias_workspace: self.alias_workspace,
             skills_dir: self.skills_dir.clone(),
             skills_file: self.skills_file.clone(),
+            extra_mounts: self.extra_mounts.clone(),
             dir: Arc::new(Ok(child_file)),
         })
     }
 
     /// Preopen directories into WasiCtxBuilder.
-    /// Only the root is preopened, as /work; ReadOnly gets read-only perms.
-    /// An optional skills dir is preopened read-only as /skills.
-    ///
-    /// On Linux, /work is preopened via the held file descriptor
-    /// (`/proc/self/fd/N`), providing rename-race resistance. macOS preopens
-    /// the held directory's current path after checking it still names that
-    /// directory, which narrows the race but cannot close it. Other platforms
-    /// fall back to ambient pathname preopening.
+    /// The root is preopened as `/work` (and `/workspace` when enabled); ReadOnly
+    /// gets read-only perms. An optional skills dir is preopened read-only as `/skills`,
+    /// followed by any configured extra mounts.
     pub fn apply_to_wasi(&self, builder: &mut WasiCtxBuilder) -> anyhow::Result<()> {
         self.preopen_as(builder, "/work")?;
-        self.preopen_skills(builder)
+        if self.alias_workspace {
+            self.preopen_as(builder, "/workspace")?;
+        }
+        self.preopen_skills(builder)?;
+        self.preopen_extra_mounts(builder)
     }
 
-    /// Preopen this workspace under `guest` from the held directory (see
-    /// [`Workspace::apply_to_wasi`] for what each platform guarantees).
+    /// Preopen this workspace under `guest` from the held directory.
     fn preopen_as(&self, builder: &mut WasiCtxBuilder, guest: &str) -> anyhow::Result<()> {
         let perms = match self.mode {
             WorkspaceMode::ReadWrite => FsPerms::ReadWrite,
@@ -156,10 +312,6 @@ impl Workspace {
     }
 
     /// Preopen this directory as `.`, the guest's relative-path root.
-    ///
-    /// wasi-libc does not honor `wasi:cli/environment.initial-cwd`, so a `.`
-    /// preopen is what makes `CommandSpec.cwd` affect relative opens. ReadOnly
-    /// workspaces stay read-only.
     pub(crate) fn preopen_dot(&self, builder: &mut WasiCtxBuilder) -> anyhow::Result<()> {
         self.preopen_as(builder, ".")
     }
@@ -180,6 +332,26 @@ impl Workspace {
             "/skills",
             FsPerms::ReadOnly,
         )
+    }
+
+    fn preopen_extra_mounts(&self, builder: &mut WasiCtxBuilder) -> anyhow::Result<()> {
+        for mount in &self.extra_mounts {
+            let dir = match mount.dir.as_ref() {
+                Ok(file) => file,
+                Err(e) => anyhow::bail!("extra mount `{}` open failed: {e}", mount.guest_path),
+            };
+            let effective_mode = if self.mode == WorkspaceMode::ReadOnly {
+                WorkspaceMode::ReadOnly
+            } else {
+                mount.mode
+            };
+            let perms = match effective_mode {
+                WorkspaceMode::ReadWrite => FsPerms::ReadWrite,
+                WorkspaceMode::ReadOnly => FsPerms::ReadOnly,
+            };
+            preopen_held(builder, dir, &mount.host_path, &mount.guest_path, perms)?;
+        }
+        Ok(())
     }
 }
 
@@ -203,11 +375,6 @@ fn preopen_held(
     }
     #[cfg(target_os = "macos")]
     {
-        // macOS refuses O_DIRECTORY on /dev/fd/N (ENOTDIR), and wasmtime opens
-        // preopens with it, so the held directory is preopened by the path it
-        // has now, once that path is checked to name the same directory. A
-        // rename between the check and wasmtime's open can still win; Linux
-        // has no such window.
         let path = held_dir_path(dir)?;
         builder.preopened_dir(&path, guest, perms)?;
     }

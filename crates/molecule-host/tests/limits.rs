@@ -600,6 +600,7 @@ const LOOPING_AGENT_WAT: &str = r#"
                 (field "limits" $limits)
                 (field "answer-schema" (option string))
                 (field "plan" bool)
+                (field "reasoning-effort" (option string))
             ))
             (type $u8-list (list u8))
             (type $request (record
@@ -665,6 +666,7 @@ fn dummy_run_request() -> RunRequest {
             },
             answer_schema: None,
             plan: false,
+            reasoning_effort: None,
         },
         session: None,
     }
@@ -913,6 +915,7 @@ async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> 
                 message: molecule_host::hooks::Message {
                     role: molecule_host::hooks::Role::Assistant,
                     content: "done".to_string(),
+                    blocks: Vec::new(),
                     reasoning: None,
                     tool_calls: vec![],
                     tool_call_id: None,
@@ -948,6 +951,7 @@ async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> 
         tools: vec![],
         max_tokens: None,
         tool_choice: molecule_host::hooks::ToolChoice::Auto,
+        reasoning_effort: None,
     };
 
     let stream1 = ChatHost::complete(&mut state_with_streams, dummy_chat_req.clone())

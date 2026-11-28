@@ -41,6 +41,7 @@ fn request(input: &str, context_window: u32, session: Option<Vec<u8>>) -> RunReq
             },
             answer_schema: None,
             plan: false,
+            reasoning_effort: None,
         },
         session,
     }
@@ -297,7 +298,7 @@ async fn test_compaction_stubs_the_middle_at_sixty_percent() -> anyhow::Result<(
         .clone();
     assert!(
         last.iter()
-            .any(|m| m.content == "[output elided to save context]"),
+            .any(|m| m.content.starts_with("[output elided to save context")),
         "past sixty percent, the middle reads reach the model as stubs"
     );
     assert!(
@@ -377,8 +378,11 @@ impl molecule_host::hooks::ToolProvider for BlockingProbe {
     async fn list(&self) -> anyhow::Result<Vec<molecule_host::hooks::ToolSpec>> {
         Ok(vec![molecule_host::hooks::ToolSpec {
             name: "probe".to_string(),
+            title: None,
             description: "Reports that it ran.".to_string(),
             parameters_json: r#"{"type":"object","properties":{}}"#.to_string(),
+            output_schema_json: None,
+            annotations_json: None,
         }])
     }
 
@@ -401,8 +405,11 @@ impl molecule_host::hooks::ToolProvider for CountingLister {
         self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(vec![molecule_host::hooks::ToolSpec {
             name: "probe".to_string(),
+            title: None,
             description: "Reports that it ran.".to_string(),
             parameters_json: r#"{"type":"object","properties":{}}"#.to_string(),
+            output_schema_json: None,
+            annotations_json: None,
         }])
     }
 
@@ -736,7 +743,7 @@ async fn test_large_system_prompt_triggers_compaction_with_compactable_history()
         .clone();
     assert!(
         last.iter()
-            .any(|m| m.content == "[output elided to save context]"),
+            .any(|m| m.content.starts_with("[output elided to save context")),
         "with large system prompt, compaction stubs middle reads that would otherwise fit without overhead"
     );
     Ok(())

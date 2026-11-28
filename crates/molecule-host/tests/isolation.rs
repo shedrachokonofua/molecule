@@ -199,3 +199,59 @@ async fn wc_counts_lines_from_stdin() -> anyhow::Result<()> {
     assert_eq!(String::from_utf8(out.stdout)?.trim(), "3");
     Ok(())
 }
+
+#[tokio::test]
+async fn extra_mounts_and_workspace_alias_are_preopened_and_readonly_enforced() -> anyhow::Result<()>
+{
+    let Some(registry) = COREUTILS.as_ref() else {
+        return Ok(());
+    };
+    let work = tempfile::tempdir()?;
+    let ro_dir = tempfile::tempdir()?;
+    let rw_dir = tempfile::tempdir()?;
+    std::fs::write(work.path().join("hello.txt"), "from-work\n")?;
+    std::fs::write(ro_dir.path().join("book.txt"), "from-ro\n")?;
+    std::fs::write(rw_dir.path().join("note.txt"), "from-rw\n")?;
+
+    let ws = Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadWrite)
+        .with_workspace_alias(true)
+        .with_mount(molecule_host::workspace::ExtraMount::new(
+            "/mnt/books",
+            ro_dir.path().to_path_buf(),
+            WorkspaceMode::ReadOnly,
+        )?)
+        .with_mount(molecule_host::workspace::ExtraMount::new(
+            "/memory/main",
+            rw_dir.path().to_path_buf(),
+            WorkspaceMode::ReadWrite,
+        )?);
+
+    // /workspace alias sees the same workspace root as /work
+    let alias_out = run(registry, &ws, "cat", &["/workspace/hello.txt"]).await?;
+    assert_eq!(alias_out.code, 0);
+    assert_eq!(alias_out.stdout, b"from-work\n");
+
+    // RO extra mount allows reads, refuses writes
+    let ro_read = run(registry, &ws, "cat", &["/mnt/books/book.txt"]).await?;
+    assert_eq!(ro_read.code, 0);
+    assert_eq!(ro_read.stdout, b"from-ro\n");
+    let ro_write = run(registry, &ws, "touch", &["/mnt/books/blocked.txt"]).await?;
+    assert_ne!(ro_write.code, 0, "write to read-only mount must fail");
+    assert!(!ro_dir.path().join("blocked.txt").exists());
+
+    // RW extra mount allows reads and writes
+    let rw_read = run(registry, &ws, "cat", &["/memory/main/note.txt"]).await?;
+    assert_eq!(rw_read.code, 0);
+    assert_eq!(rw_read.stdout, b"from-rw\n");
+    let rw_write = run(registry, &ws, "touch", &["/memory/main/created.txt"]).await?;
+    assert_eq!(rw_write.code, 0);
+    assert!(rw_dir.path().join("created.txt").exists());
+
+    // /workspace cwd is accepted when alias_workspace is enabled
+    let mut cwd_spec = CommandSpec::new("cat", ["hello.txt"]);
+    cwd_spec.cwd = "/workspace".to_string();
+    let cwd_out = run_command(registry, &ws, &cwd_spec).await?;
+    assert_eq!(cwd_out.code, 0);
+    assert_eq!(cwd_out.stdout, b"from-work\n");
+    Ok(())
+}

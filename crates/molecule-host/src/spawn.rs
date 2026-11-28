@@ -170,13 +170,12 @@ pub fn child_workspace(
 ) -> anyhow::Result<(Workspace, Option<tempfile::TempDir>)> {
     let (base, scratch) = match mode {
         WitWorkspaceMode::Shared => (parent.clone(), None),
-        WitWorkspaceMode::ReadOnly => (
-            Workspace::new(parent.root().to_path_buf(), WorkspaceMode::ReadOnly),
-            None,
-        ),
+        WitWorkspaceMode::ReadOnly => (parent.with_mode(WorkspaceMode::ReadOnly), None),
         WitWorkspaceMode::Scratch => {
             let dir = tempfile::tempdir()?;
-            let ws = Workspace::new(dir.path().to_path_buf(), WorkspaceMode::ReadWrite);
+            let ws = Workspace::new(dir.path().to_path_buf(), WorkspaceMode::ReadWrite)
+                .with_workspace_alias(parent.alias_workspace())
+                .with_skills_dir(parent.skills_dir().map(std::path::Path::to_path_buf));
             (ws, Some(dir))
         }
     };
@@ -211,6 +210,7 @@ fn child_request(
             },
             answer_schema: None,
             plan: false,
+            reasoning_effort: None,
         },
         session: None,
     }

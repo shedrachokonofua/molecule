@@ -93,6 +93,73 @@ pub fn is_builtin_read_only(name: &str) -> bool {
     matches!(name, READ_FILE | GLOB | GREP)
 }
 
+/// Head and tail sizes kept inline when offloading a long tool output.
+const OFFLOAD_HEAD_CHARS: usize = 12_000;
+const OFFLOAD_TAIL_CHARS: usize = 10_000;
+
+/// Sanitizes a tool call id into a safe single filename component.
+pub(crate) fn sanitize_handle_id(call_id: &str) -> String {
+    let mut out: String = call_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    if out.is_empty() {
+        out.push_str("output");
+    }
+    out
+}
+
+/// Bounds a tool result for the transcript. When `offload_dir` is `Some` and
+/// `text` exceeds [`RESULT_CAP_CHARS`], the full output is written losslessly to
+/// `<offload_dir>/<call_id>.txt` and the inline observation keeps both the head
+/// and tail (preserving headers and trailing errors) plus the exact file handle.
+pub fn cap_result_with_offload(text: &str, call_id: &str, offload_dir: Option<&Path>) -> String {
+    let total = text.chars().count();
+    if total <= RESULT_CAP_CHARS {
+        return text.to_string();
+    }
+    let Some(dir) = offload_dir else {
+        return cap_result(text);
+    };
+    let filename = format!("{}.txt", sanitize_handle_id(call_id));
+    let full_path = dir.join(&filename);
+    let saved = std::fs::create_dir_all(dir)
+        .and_then(|_| std::fs::write(&full_path, text))
+        .is_ok();
+    if !saved {
+        return cap_result(text);
+    }
+    let head_end = text
+        .char_indices()
+        .nth(OFFLOAD_HEAD_CHARS)
+        .map_or(text.len(), |(i, _)| i);
+    let tail_skip = total.saturating_sub(OFFLOAD_TAIL_CHARS);
+    let tail_start = text
+        .char_indices()
+        .nth(tail_skip)
+        .map_or(text.len(), |(i, _)| i);
+    let elided = total.saturating_sub(OFFLOAD_HEAD_CHARS + OFFLOAD_TAIL_CHARS);
+    let lines = text.lines().count();
+    format!(
+        "{}
+
+[... {elided} chars elided; full output ({} bytes, {lines} lines) saved to {} — inspect with read_file or bash ...]
+
+{}",
+        &text[..head_end],
+        text.len(),
+        full_path.display(),
+        &text[tail_start..],
+    )
+}
+
 /// Truncates `text` to at most `RESULT_CAP_CHARS` characters and appends a note
 /// stating how much was dropped. Text within the cap is returned unchanged.
 pub fn cap_result(text: &str) -> String {
@@ -188,58 +255,133 @@ pub fn apply_exact_edit(content: &str, old: &str, new: &str) -> Result<String, S
     }
 }
 
-/// File tools over one workspace root. Every path is resolved under the root,
-/// and every read is recorded so that later writes can be checked.
+/// An extra preopened root (e.g. `/skills`, `/memory/main`, `/mnt/annas`)
+/// accessible to the file tools alongside the primary workspace root.
+#[derive(Debug, Clone)]
+pub struct ExtraRoot {
+    pub root: PathBuf,
+    pub writable: bool,
+}
+
+/// File tools over one workspace root (plus optional alias & extra mounted
+/// roots). Every path is resolved inside its owning root, and every read is
+/// recorded so that later writes can be checked.
 #[derive(Debug)]
 pub struct Workspace {
     root: PathBuf,
+    alias_root: Option<PathBuf>,
+    extra_roots: Vec<ExtraRoot>,
     ledger: ReadLedger,
+    seen_agents_md: std::collections::HashSet<PathBuf>,
 }
 
 impl Workspace {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            alias_root: None,
+            extra_roots: Vec::new(),
             ledger: ReadLedger::new(),
+            seen_agents_md: std::collections::HashSet::new(),
         }
+    }
+
+    /// Registers an absolute alias (such as `/workspace`) that maps onto `self.root`.
+    pub fn with_alias(mut self, alias: impl Into<PathBuf>) -> Self {
+        self.alias_root = Some(alias.into());
+        self
+    }
+
+    /// Registers an additional mounted root accessible via absolute paths.
+    pub fn with_extra_root(mut self, root: impl Into<PathBuf>, writable: bool) -> Self {
+        self.extra_roots.push(ExtraRoot {
+            root: root.into(),
+            writable,
+        });
+        self
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Resolves `path` under the root. Absolute paths outside the root and `..`
-    /// components that climb out of it are refused. Normalization is lexical so
-    /// that files which do not exist yet can still be written; links are then
-    /// refused by `refuse_symlinks_below_root`, which lexical checks cannot see.
-    pub(crate) fn resolve(&self, path: &str) -> Result<PathBuf, String> {
-        let joined = crate::grep::resolve_path(&self.root, Some(path));
+    fn normalize_lexical(joined: &Path) -> PathBuf {
         let mut normalized = PathBuf::new();
         for component in joined.components() {
             match component {
                 std::path::Component::ParentDir => {
                     normalized.pop();
                 }
+                std::path::Component::CurDir => {}
                 other => normalized.push(other.as_os_str()),
             }
         }
+        normalized
+    }
+
+    /// Resolves `path` under the primary workspace root, its alias (if set), or
+    /// one of the configured extra roots. Returns `(resolved_path, owning_root, writable)`.
+    fn resolve_with_root(&self, path: &str) -> Result<(PathBuf, &Path, bool), String> {
+        let raw = Path::new(path);
+        // Check workspace alias (e.g. `/workspace/foo` -> `/work/foo`).
+        if let Some(alias) = &self.alias_root
+            && raw.is_absolute()
+        {
+            let norm_raw = Self::normalize_lexical(raw);
+            if let Ok(rel) = norm_raw.strip_prefix(alias) {
+                let mapped = if rel.as_os_str().is_empty() {
+                    self.root.clone()
+                } else {
+                    self.root.join(rel)
+                };
+                self.refuse_symlinks_below(&self.root, &mapped, path)?;
+                return Ok((mapped, &self.root, true));
+            }
+        }
+
+        // Check extra mounted roots (e.g. `/memory/main`, `/mnt/annas`, `/skills`).
+        if raw.is_absolute() {
+            let norm_raw = Self::normalize_lexical(raw);
+            for extra in &self.extra_roots {
+                if norm_raw.starts_with(&extra.root) {
+                    self.refuse_symlinks_below(&extra.root, &norm_raw, path)?;
+                    return Ok((norm_raw, &extra.root, extra.writable));
+                }
+            }
+        }
+
+        let joined = crate::grep::resolve_path(&self.root, Some(path));
+        let normalized = Self::normalize_lexical(&joined);
         if !normalized.starts_with(&self.root) {
             return Err(format!("path `{path}` is outside the workspace"));
         }
-        self.refuse_symlinks_below_root(&normalized, path)?;
-        Ok(normalized)
+        self.refuse_symlinks_below(&self.root, &normalized, path)?;
+        Ok((normalized, &self.root, true))
     }
 
-    /// Refuses `full` when any component between the root and `full` is a
-    /// symbolic link, including a dangling one. Links are refused even when they
-    /// point inside the root: following them would let a write reach a target
-    /// the read ledger never saw. The root itself may be a link, since the
-    /// embedder chose it.
-    fn refuse_symlinks_below_root(&self, full: &Path, path: &str) -> Result<(), String> {
-        let Ok(rel) = full.strip_prefix(&self.root) else {
+    /// Resolves `path` under the root (or an allowed alias / extra root).
+    pub(crate) fn resolve(&self, path: &str) -> Result<PathBuf, String> {
+        self.resolve_with_root(path).map(|(full, _, _)| full)
+    }
+
+    fn resolve_writable(&self, path: &str) -> Result<PathBuf, String> {
+        let (full, root, writable) = self.resolve_with_root(path)?;
+        if !writable {
+            return Err(format!(
+                "path `{path}` is inside read-only mount `{}`",
+                root.display()
+            ));
+        }
+        Ok(full)
+    }
+
+    /// Refuses `full` when any component between `base` and `full` is a
+    /// symbolic link, including a dangling one.
+    fn refuse_symlinks_below(&self, base: &Path, full: &Path, path: &str) -> Result<(), String> {
+        let Ok(rel) = full.strip_prefix(base) else {
             return Ok(());
         };
-        let mut current = self.root.clone();
+        let mut current = base.to_path_buf();
         for component in rel.components() {
             current.push(component);
             if let Ok(meta) = std::fs::symlink_metadata(&current)
@@ -253,23 +395,76 @@ impl Workspace {
         Ok(())
     }
 
+    /// Discovers unseen `AGENTS.md` files in subdirectories between `self.root`
+    /// (exclusive) and `full.parent()` (inclusive), returning a concise footer
+    /// note once per directory.
+    fn discover_scoped_agents_md(&mut self, full: &Path) -> Option<String> {
+        let parent = full.parent()?;
+        let Ok(rel_dir) = parent.strip_prefix(&self.root) else {
+            return None;
+        };
+        if rel_dir.as_os_str().is_empty() {
+            return None;
+        }
+        let mut current = self.root.clone();
+        let mut notes = Vec::new();
+        for comp in rel_dir.components() {
+            current.push(comp);
+            let candidate = current.join("AGENTS.md");
+            if self.seen_agents_md.contains(&candidate) {
+                continue;
+            }
+            if candidate.is_file()
+                && let Ok(text) = std::fs::read_to_string(&candidate)
+            {
+                self.seen_agents_md.insert(candidate.clone());
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let display = candidate
+                        .strip_prefix(&self.root)
+                        .unwrap_or(&candidate)
+                        .display();
+                    notes.push(format!(
+                        "[Scoped instructions from {display}]
+{trimmed}"
+                    ));
+                }
+            }
+        }
+        if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join(
+                "
+
+",
+            ))
+        }
+    }
+
     /// Returns the file's text and records its content as read in this run.
     pub fn read_file(&mut self, path: &str) -> Result<String, String> {
         let full = self.resolve(path)?;
         let content = std::fs::read_to_string(&full)
             .map_err(|e| format!("read_file {}: {e}", full.display()))?;
         self.ledger.record_read(&full, &content);
-        Ok(content)
+        if let Some(scoped) = self.discover_scoped_agents_md(&full) {
+            Ok(format!(
+                "{content}
+
+{scoped}"
+            ))
+        } else {
+            Ok(content)
+        }
     }
 
     /// Creates or overwrites a file, creating missing parent directories.
     /// Overwriting requires the file to have been read in this run and to be
     /// unchanged since.
     pub fn write_file(&mut self, path: &str, content: &str) -> Result<String, String> {
-        let full = self.resolve(path)?;
+        let full = self.resolve_writable(path)?;
         if let Some(parent) = full.parent() {
-            // `resolve` refused any link on the way, so the directories it
-            // creates are all inside the workspace.
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("write_file {}: {e}", full.display()))?;
         }
@@ -281,14 +476,23 @@ impl Workspace {
         std::fs::write(&full, content)
             .map_err(|e| format!("write_file {}: {e}", full.display()))?;
         self.ledger.record_read(&full, content);
-        Ok(format!("wrote {} bytes to {path}", content.len()))
+        let msg = format!("wrote {} bytes to {path}", content.len());
+        if let Some(scoped) = self.discover_scoped_agents_md(&full) {
+            Ok(format!(
+                "{msg}
+
+{scoped}"
+            ))
+        } else {
+            Ok(msg)
+        }
     }
 
     /// Replaces the single exact occurrence of `old` with `new`. The file must
     /// have been read in this run and be unchanged since. Returns the edit's
     /// observation without any checker output; the caller appends that.
     pub fn edit_file(&mut self, path: &str, old: &str, new: &str) -> Result<String, String> {
-        let full = self.resolve(path)?;
+        let full = self.resolve_writable(path)?;
         let current = std::fs::read_to_string(&full)
             .map_err(|e| format!("edit_file {}: {e}", full.display()))?;
         self.ledger.check_writable(&full, &current)?;
@@ -296,7 +500,16 @@ impl Workspace {
         std::fs::write(&full, &updated)
             .map_err(|e| format!("edit_file {}: {e}", full.display()))?;
         self.ledger.record_read(&full, &updated);
-        Ok(format!("edited {path}"))
+        let msg = format!("edited {path}");
+        if let Some(scoped) = self.discover_scoped_agents_md(&full) {
+            Ok(format!(
+                "{msg}
+
+{scoped}"
+            ))
+        } else {
+            Ok(msg)
+        }
     }
 
     /// Lists files under the root whose root-relative path matches `pattern`.
@@ -1412,5 +1625,77 @@ mod builtin_dispatch_tests {
         let mut b = builtins_in(dir.path());
         let err = b.invoke(READ_FILE, "not json").unwrap_err();
         assert!(err.contains("read_file"), "got: {err}");
+    }
+
+    #[test]
+    fn test_cap_result_with_offload_keeps_head_tail_and_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let offload = dir.path().join("outputs");
+        let head_marker = "START_HEADER_LINE\n";
+        let tail_marker = "\nFINAL_STACK_TRACE_ERROR";
+        let big = format!(
+            "{head_marker}{}{tail_marker}",
+            "x".repeat(RESULT_CAP_CHARS + 5_000)
+        );
+        let capped = cap_result_with_offload(&big, "call/123", Some(&offload));
+        assert!(capped.starts_with(head_marker));
+        assert!(capped.ends_with(tail_marker));
+        assert!(
+            capped.contains("call_123.txt"),
+            "must include offload path handle"
+        );
+        assert_eq!(
+            std::fs::read_to_string(offload.join("call_123.txt")).unwrap(),
+            big
+        );
+    }
+
+    #[test]
+    fn test_workspace_alias_extra_mounts_and_scoped_agents_md() {
+        let work_dir = tempfile::tempdir().unwrap();
+        let ro_dir = tempfile::tempdir().unwrap();
+        let rw_mem = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(work_dir.path().join("sub")).unwrap();
+        std::fs::write(work_dir.path().join("sub/AGENTS.md"), "Always run lint.").unwrap();
+        std::fs::write(work_dir.path().join("sub/code.txt"), "hello").unwrap();
+        std::fs::write(ro_dir.path().join("book.txt"), "readonly-data").unwrap();
+        std::fs::write(rw_mem.path().join("MEMORY.md"), "mem").unwrap();
+
+        let alias = PathBuf::from("/virtual-workspace-alias");
+        let mut ws = Workspace::new(work_dir.path())
+            .with_alias(&alias)
+            .with_extra_root(ro_dir.path(), false)
+            .with_extra_root(rw_mem.path(), true);
+
+        // Alias resolves into work_dir and injects scoped AGENTS.md once.
+        let first = ws
+            .read_file("/virtual-workspace-alias/sub/code.txt")
+            .unwrap();
+        assert!(first.contains("hello"));
+        assert!(first.contains("Always run lint."));
+        let second = ws.read_file("sub/code.txt").unwrap();
+        assert_eq!(
+            second, "hello",
+            "scoped AGENTS.md must only be injected once"
+        );
+
+        // RO extra root allows read, refuses write.
+        let ro_path = ro_dir.path().join("book.txt");
+        assert_eq!(
+            ws.read_file(ro_path.to_str().unwrap()).unwrap(),
+            "readonly-data"
+        );
+        assert!(
+            ws.write_file(ro_path.to_str().unwrap(), "nope")
+                .unwrap_err()
+                .contains("read-only")
+        );
+
+        // RW extra root allows read and write.
+        let mem_path = rw_mem.path().join("MEMORY.md");
+        assert_eq!(ws.read_file(mem_path.to_str().unwrap()).unwrap(), "mem");
+        ws.write_file(mem_path.to_str().unwrap(), "updated")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&mem_path).unwrap(), "updated");
     }
 }

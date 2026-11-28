@@ -41,6 +41,7 @@ fn request(input: &str) -> RunRequest {
             },
             answer_schema: None,
             plan: false,
+            reasoning_effort: None,
         },
         session: None,
     }
@@ -197,6 +198,7 @@ impl molecule_host::hooks::ModelProvider for GatedChildModel {
             message: molecule_host::hooks::Message {
                 role: molecule_host::hooks::Role::Assistant,
                 content: "gated child answer".to_string(),
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,

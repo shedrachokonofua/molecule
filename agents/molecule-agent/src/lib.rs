@@ -70,7 +70,11 @@ mod component {
                 answer_schema: schema.as_ref(),
             };
 
-            let mut model = WitModel { system, tools };
+            let mut model = WitModel {
+                system,
+                tools,
+                reasoning_effort: req.config.reasoning_effort.clone(),
+            };
             let builtins = if matches!(req.config.action_space, ActionSpace::Bash) {
                 ::molecule::tools::Builtins::bash_only(workspace(), std::sync::Arc::new(WitHost))
             } else {
@@ -159,6 +163,7 @@ mod component {
     struct WitModel {
         system: String,
         tools: Vec<model_types::ToolSpec>,
+        reasoning_effort: Option<String>,
     }
 
     impl ModelClient for WitModel {
@@ -171,6 +176,7 @@ mod component {
             let mut messages = vec![model_types::Message {
                 role: model_types::Role::System,
                 content: system_content(&self.system, plan),
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -182,6 +188,7 @@ mod component {
                 tools: self.tools.clone(),
                 max_tokens: None,
                 tool_choice: chat::ToolChoice::Auto,
+                reasoning_effort: self.reasoning_effort.clone(),
             })?;
             while let Some(delta) = stream.next() {
                 let kind = match delta.kind {
@@ -198,6 +205,7 @@ mod component {
             let completion = stream.finish()?;
             Ok(Turn {
                 text: completion.message.content,
+                reasoning: completion.message.reasoning,
                 tool_calls: completion
                     .message
                     .tool_calls
@@ -226,6 +234,7 @@ mod component {
                 model_types::Message {
                     role: model_types::Role::System,
                     content: SUMMARY_PROMPT.to_string(),
+                    blocks: Vec::new(),
                     reasoning: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -233,6 +242,7 @@ mod component {
                 model_types::Message {
                     role: model_types::Role::User,
                     content: transcript,
+                    blocks: Vec::new(),
                     reasoning: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -244,6 +254,7 @@ mod component {
                 tools: Vec::new(),
                 max_tokens: Some(1024),
                 tool_choice: chat::ToolChoice::None,
+                reasoning_effort: None,
             })?;
             let completion = stream.finish()?;
             Ok(completion.message.content)
@@ -272,6 +283,57 @@ mod component {
         }
     }
 
+    fn to_wit_block(block: &react::ContentBlock) -> model_types::ContentBlock {
+        match block {
+            react::ContentBlock::Text(t) => model_types::ContentBlock::Text(t.clone()),
+            react::ContentBlock::Image {
+                mime_type,
+                data_base64,
+            } => model_types::ContentBlock::Image(model_types::ImageBlock {
+                mime_type: mime_type.clone(),
+                data_base64: data_base64.clone(),
+            }),
+            react::ContentBlock::Audio {
+                mime_type,
+                data_base64,
+            } => model_types::ContentBlock::Audio(model_types::AudioBlock {
+                mime_type: mime_type.clone(),
+                data_base64: data_base64.clone(),
+            }),
+            react::ContentBlock::ResourceLink {
+                uri,
+                name,
+                mime_type,
+                description,
+            } => model_types::ContentBlock::ResourceLink(model_types::ResourceLinkBlock {
+                uri: uri.clone(),
+                name: name.clone(),
+                mime_type: mime_type.clone(),
+                description: description.clone(),
+            }),
+        }
+    }
+
+    fn from_wit_block(block: model_types::ContentBlock) -> react::ContentBlock {
+        match block {
+            model_types::ContentBlock::Text(t) => react::ContentBlock::Text(t),
+            model_types::ContentBlock::Image(i) => react::ContentBlock::Image {
+                mime_type: i.mime_type,
+                data_base64: i.data_base64,
+            },
+            model_types::ContentBlock::Audio(a) => react::ContentBlock::Audio {
+                mime_type: a.mime_type,
+                data_base64: a.data_base64,
+            },
+            model_types::ContentBlock::ResourceLink(r) => react::ContentBlock::ResourceLink {
+                uri: r.uri,
+                name: r.name,
+                mime_type: r.mime_type,
+                description: r.description,
+            },
+        }
+    }
+
     fn to_wit_message(message: &react::Message) -> model_types::Message {
         let role = match message.role() {
             react::Role::User => model_types::Role::User,
@@ -282,14 +344,20 @@ mod component {
             react::Message::User(text) | react::Message::Nudge(text) => model_types::Message {
                 role,
                 content: text.clone(),
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             },
-            react::Message::Assistant { text, tool_calls } => model_types::Message {
+            react::Message::Assistant {
+                text,
+                reasoning,
+                tool_calls,
+            } => model_types::Message {
                 role,
                 content: text.clone(),
-                reasoning: None,
+                blocks: Vec::new(),
+                reasoning: reasoning.clone(),
                 tool_calls: tool_calls
                     .iter()
                     .map(|c| model_types::ToolCall {
@@ -301,10 +369,14 @@ mod component {
                 tool_call_id: None,
             },
             react::Message::Observation {
-                call_id, output, ..
+                call_id,
+                output,
+                blocks,
+                ..
             } => model_types::Message {
                 role,
                 content: output.clone(),
+                blocks: blocks.iter().map(to_wit_block).collect(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: Some(call_id.clone()),
@@ -346,8 +418,11 @@ mod component {
                 };
                 model_types::ToolSpec {
                     name: name.to_string(),
+                    title: None,
                     description: description.to_string(),
                     parameters_json: parameters_json.to_string(),
+                    output_schema_json: None,
+                    annotations_json: None,
                 }
             })
             .collect();
@@ -667,8 +742,50 @@ mod component {
                 self.builtins
                     .invoke_as(tool_call_id, &call.name, &call.args_json)
             } else {
-                tool_call::invoke(&call.name, &call.args_json)
+                tool_call::invoke(&call.name, &call.args_json).and_then(|out| {
+                    if out.is_error {
+                        Err(out.text)
+                    } else {
+                        Ok(out.text)
+                    }
+                })
             }
+        }
+
+        fn invoke_rich(&mut self, call: &ToolCall) -> react::ToolResultData {
+            if self.builtins.handles(&call.name) {
+                return match self
+                    .builtins
+                    .invoke_as(&call.id, &call.name, &call.args_json)
+                {
+                    Ok(text) => react::ToolResultData {
+                        text,
+                        blocks: Vec::new(),
+                        is_error: false,
+                    },
+                    Err(text) => react::ToolResultData {
+                        text,
+                        blocks: Vec::new(),
+                        is_error: true,
+                    },
+                };
+            }
+            match tool_call::invoke(&call.name, &call.args_json) {
+                Ok(out) => react::ToolResultData {
+                    text: out.text,
+                    blocks: out.blocks.into_iter().map(from_wit_block).collect(),
+                    is_error: out.is_error,
+                },
+                Err(e) => react::ToolResultData {
+                    text: e,
+                    blocks: Vec::new(),
+                    is_error: true,
+                },
+            }
+        }
+
+        fn offload_dir(&self) -> Option<&std::path::Path> {
+            Some(std::path::Path::new("/work/.molecule/outputs"))
         }
 
         fn is_fan_out(&self, name: &str) -> bool {
@@ -760,9 +877,32 @@ mod component {
         }
     }
 
-    /// The run's workspace, preopened by the host as `/work`.
+    /// The run's workspace, preopened by the host as `/work`, plus any
+    /// preopened alias (`/workspace`) or extra mounts (`/skills`, `/memory/*`,
+    /// `/mnt/*`).
     fn workspace() -> ::molecule::tools::Workspace {
-        ::molecule::tools::Workspace::new("/work")
+        let mut ws = ::molecule::tools::Workspace::new("/work");
+        if std::fs::metadata("/workspace").is_ok() {
+            ws = ws.with_alias("/workspace");
+        }
+        if std::fs::metadata("/skills").is_ok() {
+            ws = ws.with_extra_root("/skills", false);
+        }
+        if let Ok(entries) = std::fs::read_dir("/memory") {
+            for entry in entries.flatten() {
+                ws = ws.with_extra_root(entry.path(), true);
+            }
+        } else if std::fs::metadata("/memory").is_ok() {
+            ws = ws.with_extra_root("/memory", true);
+        }
+        if let Ok(entries) = std::fs::read_dir("/mnt") {
+            for entry in entries.flatten() {
+                ws = ws.with_extra_root(entry.path(), false);
+            }
+        } else if std::fs::metadata("/mnt").is_ok() {
+            ws = ws.with_extra_root("/mnt", false);
+        }
+        ws
     }
 
     struct WitPolicy;
@@ -838,14 +978,44 @@ mod component {
             }));
         }
 
+        fn reasoning(&mut self, msg: &str, block: u32, text: &str) {
+            events::emit(&Event::Reasoning(self::molecule::agent::types::TextEvent {
+                msg: msg.to_string(),
+                block,
+                text: text.to_string(),
+            }));
+        }
+
         fn tool_result(&mut self, id: &str, output: &str, is_error: bool) {
             events::emit(&Event::ToolResult(
                 self::molecule::agent::types::ToolResult {
                     id: id.to_string(),
                     output: output.to_string(),
+                    blocks: Vec::new(),
                     is_error,
                 },
             ));
+        }
+
+        fn tool_result_blocks(
+            &mut self,
+            id: &str,
+            output: &str,
+            blocks: &[react::ContentBlock],
+            is_error: bool,
+        ) {
+            events::emit(&Event::ToolResult(
+                self::molecule::agent::types::ToolResult {
+                    id: id.to_string(),
+                    output: output.to_string(),
+                    blocks: blocks.iter().map(to_wit_block).collect(),
+                    is_error,
+                },
+            ));
+        }
+
+        fn checkpoint(&mut self, state: &SessionState) {
+            events::emit(&Event::Checkpoint(state.encode()));
         }
     }
 }

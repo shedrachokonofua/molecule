@@ -11,8 +11,12 @@ pub use crate::bindings::molecule::agent::types::{
     ToolResult, WorkspaceMode as AgentWorkspaceMode,
 };
 pub use crate::bindings::molecule::model::chat::{ChatRequest, Completion, ModelDelta, ToolChoice};
-pub use crate::bindings::molecule::model::types::{Message, Role, ToolCall, ToolSpec, Usage};
+pub use crate::bindings::molecule::model::types::{
+    AudioBlock, ContentBlock, ImageBlock, Message, ResourceLinkBlock, Role, ToolCall, ToolSpec,
+    Usage,
+};
 pub use crate::bindings::molecule::policy::check::Verdict;
+pub use crate::bindings::molecule::tools::call::ToolOutput;
 
 /// Stream of model deltas plus the final completion.
 #[async_trait]
@@ -35,6 +39,52 @@ pub trait ModelProvider: Send + Sync {
 pub trait ToolProvider: Send + Sync {
     async fn list(&self) -> anyhow::Result<Vec<ToolSpec>>;
     async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String>;
+
+    /// Rich invocation returning structured JSON, multimodal content blocks,
+    /// metadata, and explicit error signaling. Embedders that only return text
+    /// keep the default implementation delegating to [`ToolProvider::invoke`].
+    async fn invoke_rich(&self, name: String, args_json: String) -> anyhow::Result<ToolOutput> {
+        let text = self.invoke(name, args_json).await?;
+        Ok(ToolOutput {
+            text,
+            blocks: Vec::new(),
+            structured_json: None,
+            meta_json: None,
+            is_error: false,
+        })
+    }
+}
+
+/// Per-command host capability gating. Every capability defaults to `false` so
+/// command components stay maximally isolated unless explicitly opted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CommandCapabilities {
+    /// Link `molecule:git/remote`.
+    pub git_remote: bool,
+    /// Link `molecule:process/spawn`.
+    pub process_spawn: bool,
+    /// Link policy-checked `molecule:tools/call`.
+    pub tools_call: bool,
+    /// Link host-mediated `wasi:http/outgoing-handler`.
+    pub http_outgoing: bool,
+}
+
+impl CommandCapabilities {
+    /// Default capabilities for stock Molecule commands (`git` gets
+    /// `git_remote`, `bash` gets `process_spawn`; all other commands get none).
+    pub fn default_for(command_name: &str) -> Self {
+        match command_name {
+            "git" => Self {
+                git_remote: true,
+                ..Self::default()
+            },
+            "bash" => Self {
+                process_spawn: true,
+                ..Self::default()
+            },
+            _ => Self::default(),
+        }
+    }
 }
 
 /// A background job's engine identity at the time one of its tool calls runs.
@@ -213,6 +263,13 @@ pub struct HostConfig {
     pub control_source: Arc<dyn ControlSource>,
     pub event_sink: Arc<dyn EventSink>,
     pub git_remote: Arc<dyn GitRemote>,
+    /// Host-mediated HTTP handler for commands granted `http_outgoing`.
+    /// Defaults to [`crate::http::DefaultHttpHandler`] (denies all requests).
+    pub http_handler: Arc<dyn crate::http::HttpHandler>,
+    /// Per-command capability overrides (keyed by command name, e.g. `"js"`,
+    /// `"bun"`, `"node"`, `"tool"`). Unlisted commands fall back to
+    /// [`CommandCapabilities::default_for`].
+    pub command_capabilities: std::collections::HashMap<String, CommandCapabilities>,
     pub spawn_policy: SpawnPolicy,
     pub session_store: Arc<dyn SessionStore>,
     /// Environment every agent instance starts with. The SDK's shell exports
@@ -248,6 +305,8 @@ impl HostConfig {
             control_source: Arc::new(EmptyControlSource),
             event_sink: Arc::new(NoopEventSink),
             git_remote: Arc::new(DefaultGitRemote),
+            http_handler: Arc::new(crate::http::DefaultHttpHandler),
+            command_capabilities: std::collections::HashMap::new(),
             spawn_policy: SpawnPolicy::default(),
             session_store: Arc::new(MemorySessionStore::default()),
             agent_env: Vec::new(),
@@ -308,6 +367,32 @@ impl HostConfig {
     pub fn git_remote(mut self, remote: Arc<dyn GitRemote>) -> Self {
         self.git_remote = remote;
         self
+    }
+
+    /// Sets the host-mediated HTTP handler for commands granted
+    /// [`CommandCapabilities::http_outgoing`].
+    pub fn http_handler(mut self, handler: Arc<dyn crate::http::HttpHandler>) -> Self {
+        self.http_handler = handler;
+        self
+    }
+
+    /// Grants explicit capabilities to a named command component (e.g. `"js"`,
+    /// `"bun"`, `"node"`, `"tool"`).
+    pub fn command_capability(
+        mut self,
+        command: impl Into<String>,
+        caps: CommandCapabilities,
+    ) -> Self {
+        self.command_capabilities.insert(command.into(), caps);
+        self
+    }
+
+    /// Effective capabilities for `command`.
+    pub fn capabilities_for(&self, command: &str) -> CommandCapabilities {
+        self.command_capabilities
+            .get(command)
+            .copied()
+            .unwrap_or_else(|| CommandCapabilities::default_for(command))
     }
 
     /// Sets the SpawnPolicy.

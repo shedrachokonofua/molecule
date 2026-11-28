@@ -57,6 +57,8 @@ pub struct RunState {
     pub control_source: Arc<dyn ControlSource>,
     pub event_sink: Arc<dyn EventSink>,
     pub git_remote: Arc<dyn GitRemote>,
+    pub http_handler: Arc<dyn crate::http::HttpHandler>,
+    pub command_capabilities: std::collections::HashMap<String, crate::hooks::CommandCapabilities>,
     pub session_store: Arc<dyn SessionStore>,
     pub spawn_policy: SpawnPolicy,
     pub max_children: usize,
@@ -117,6 +119,8 @@ impl RunState {
             control_source: Arc::new(EmptyControlSource),
             event_sink: Arc::new(NoopEventSink),
             git_remote: Arc::new(DefaultGitRemote),
+            http_handler: Arc::new(crate::http::DefaultHttpHandler),
+            command_capabilities: std::collections::HashMap::new(),
             session_store: Arc::new(MemorySessionStore::default()),
             spawn_policy: SpawnPolicy::default(),
             max_children: DEFAULT_MAX_CHILDREN,
@@ -172,6 +176,8 @@ impl RunState {
             control_source: config.control_source.clone(),
             event_sink: config.event_sink.clone(),
             git_remote: config.git_remote.clone(),
+            http_handler: config.http_handler.clone(),
+            command_capabilities: config.command_capabilities.clone(),
             session_store: config.session_store.clone(),
             spawn_policy: config.spawn_policy,
             depth_remaining: config.spawn_policy.max_depth,
@@ -219,6 +225,8 @@ impl RunState {
         child.control_source = self.control_source.clone();
         child.event_sink = self.event_sink.clone();
         child.git_remote = self.git_remote.clone();
+        child.http_handler = self.http_handler.clone();
+        child.command_capabilities = self.command_capabilities.clone();
         child.session_store = self.session_store.clone();
         child.spawn_policy = self.spawn_policy;
         child.max_children = self.max_children;
@@ -331,7 +339,9 @@ fn job_progress_text(e: &bindings::molecule::agent::events::Event) -> Option<Str
         Event::Reasoning(t) => t.text.clone(),
         Event::Delta(d) => d.text.clone(),
         Event::ToolResult(r) => format!("{}\n", r.output),
-        Event::ToolCall(_) | Event::Plan(_) | Event::Usage(_) => return None,
+        Event::ToolCall(_) | Event::Plan(_) | Event::Usage(_) | Event::Checkpoint(_) => {
+            return None;
+        }
     };
     (!text.is_empty()).then_some(text)
 }
@@ -547,13 +557,13 @@ impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
             epoch_deadline: self.job_budget(),
             ..self.limits
         };
-        let child = crate::process::prepare_command_with_git_remote(
+        let child = crate::process::prepare_command_with_context(
             &self.registry,
             &self.workspace,
             &crate::jobs::bash_script_spec(&script, &resolved, self.agent_env.to_vec()),
             &job_limits,
             self.workspace.skills_dir(),
-            self.git_remote.clone(),
+            self.command_host_context(),
         );
         let label = if launch.label.is_empty() {
             script.chars().take(80).collect()
@@ -664,6 +674,25 @@ impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
 }
 
 impl RunState {
+    pub(crate) fn command_host_context(&self) -> crate::process::CommandHostContext {
+        let job_identity = match (&self.job_generation, &self.parent_native_id) {
+            (Some(generation), Some(native_id)) => Some(JobIdentity {
+                generation: generation.clone(),
+                native_id: native_id.clone(),
+            }),
+            _ => None,
+        };
+        crate::process::CommandHostContext {
+            git_remote: self.git_remote.clone(),
+            http_handler: self.http_handler.clone(),
+            tool_provider: self.tool_provider.clone(),
+            policy_hook: self.policy_hook.clone(),
+            control_source: self.control_source.clone(),
+            job_identity,
+            command_capabilities: self.command_capabilities.clone(),
+        }
+    }
+
     async fn track_job(
         &self,
         native_id: String,
@@ -891,13 +920,13 @@ impl bindings::molecule::process::spawn::Host for Arc<RunState> {
             stdin: req.stdin,
         };
 
-        let child = crate::process::spawn_command_with_git_remote(
+        let child = crate::process::spawn_command_with_context(
             &self.registry,
             &self.workspace,
             &spec,
             &self.limits,
             self.workspace.skills_dir(),
-            self.git_remote.clone(),
+            self.command_host_context(),
         );
 
         let id = guard.alloc_id();
@@ -924,12 +953,16 @@ impl bindings::molecule::tools::call::Host for Arc<RunState> {
         }
     }
 
-    async fn invoke(&mut self, name: String, args_json: String) -> Result<String, String> {
+    async fn invoke(
+        &mut self,
+        name: String,
+        args_json: String,
+    ) -> Result<bindings::molecule::tools::call::ToolOutput, String> {
         if let Some(provider) = &self.tool_provider {
             provider
-                .invoke(name, args_json)
+                .invoke_rich(name, args_json)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| format!("{e:#}"))
         } else {
             Err("tool provider not configured".to_string())
         }

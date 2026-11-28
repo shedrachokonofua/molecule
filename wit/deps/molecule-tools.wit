@@ -1,8 +1,16 @@
 package molecule:tools@0.1.0;
 
 interface call {
-    use molecule:model/types@0.1.0.{tool-spec};
+    use molecule:model/types@0.1.0.{content-block, tool-spec};
+
+    record tool-output {
+        text: string,
+        blocks: list<content-block>,
+        structured-json: option<string>,
+        meta-json: option<string>,
+        is-error: bool,
+    }
 
     %list: func() -> list<tool-spec>;
-    invoke: func(name: string, args-json: string) -> result<string, string>;
+    invoke: func(name: string, args-json: string) -> result<tool-output, string>;
 }

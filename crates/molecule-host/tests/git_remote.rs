@@ -866,6 +866,7 @@ fn agent_request(input: &str) -> RunRequest {
             },
             answer_schema: None,
             plan: false,
+            reasoning_effort: None,
         },
         session: None,
     }

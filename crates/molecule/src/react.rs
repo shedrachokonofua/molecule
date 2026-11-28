@@ -60,17 +60,49 @@ pub struct ToolCall {
     pub args_json: String,
 }
 
+/// Rich multimodal content block carried on tool observations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContentBlock {
+    Text(String),
+    Image {
+        mime_type: String,
+        data_base64: String,
+    },
+    Audio {
+        mime_type: String,
+        data_base64: String,
+    },
+    ResourceLink {
+        uri: String,
+        name: Option<String>,
+        mime_type: Option<String>,
+        description: Option<String>,
+    },
+}
+
+/// Rich output returned by a [`ToolHost`] invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToolResultData {
+    pub text: String,
+    pub blocks: Vec<ContentBlock>,
+    pub is_error: bool,
+}
+
 /// One message in the history the loop keeps. Deltas are never stored here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
     User(String),
     Assistant {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
         tool_calls: Vec<ToolCall>,
     },
     Observation {
         call_id: String,
         output: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocks: Vec<ContentBlock>,
         is_error: bool,
     },
     Nudge(String),
@@ -127,6 +159,7 @@ pub struct StreamPiece {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Turn {
     pub text: String,
+    pub reasoning: Option<String>,
     pub tool_calls: Vec<ToolCall>,
 }
 
@@ -152,6 +185,30 @@ pub trait ToolHost {
 
     /// Run a group of fan-out calls and return one `(observation, is_error)`
     /// per call, in order. The default runs them one by one through `invoke`.
+    /// Rich invocation returning text, multimodal content blocks, and error
+    /// status. Delegates to [`ToolHost::invoke_as`] so background jobs keep
+    /// their originating tool-call id.
+    fn invoke_rich(&mut self, call: &ToolCall) -> ToolResultData {
+        match self.invoke_as(&call.id, call) {
+            Ok(text) => ToolResultData {
+                text,
+                blocks: Vec::new(),
+                is_error: false,
+            },
+            Err(text) => ToolResultData {
+                text,
+                blocks: Vec::new(),
+                is_error: true,
+            },
+        }
+    }
+
+    /// Optional workspace directory where oversized or compacted tool outputs
+    /// are persisted losslessly instead of truncated or discarded.
+    fn offload_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     fn invoke_group(&mut self, calls: &[ToolCall]) -> Vec<(String, bool)> {
         calls
             .iter()
@@ -195,10 +252,34 @@ pub trait EventSink {
         let _ = call;
     }
 
+    /// A model message's complete reasoning text.
+    fn reasoning(&mut self, msg: &str, block: u32, text: &str) {
+        let _ = (msg, block, text);
+    }
+
     /// The observation a tool call produced: its output, a refusal, or the
     /// note that it never ran.
     fn tool_result(&mut self, id: &str, output: &str, is_error: bool) {
         let _ = (id, output, is_error);
+    }
+
+    /// Rich tool result carrying multimodal content blocks. Defaults to
+    /// forwarding text to [`EventSink::tool_result`].
+    fn tool_result_blocks(
+        &mut self,
+        id: &str,
+        output: &str,
+        blocks: &[ContentBlock],
+        is_error: bool,
+    ) {
+        let _ = blocks;
+        self.tool_result(id, output, is_error);
+    }
+
+    /// Mid-turn durable session checkpoint emitted after each tool batch so an
+    /// embedder can persist progress against crashes.
+    fn checkpoint(&mut self, state: &SessionState) {
+        let _ = state;
     }
 }
 
@@ -385,11 +466,13 @@ pub fn run_resumed(
         let mut bounds = config.bounds;
         bounds.fixed_overhead_tokens +=
             crate::compaction::estimate_bytes_as_tokens(plan.as_ref().map_or(0, String::len));
+        let offload_dir = tools.offload_dir().map(std::path::Path::to_path_buf);
         match compact_if_needed(
             &mut history,
             bounds,
             model,
             &mut compaction,
+            offload_dir.as_deref(),
             &mut |history| {
                 if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
                     Some(Status::Deadline)
@@ -417,44 +500,100 @@ pub fn run_resumed(
             return finish(status, String::new(), history, plan, &compaction);
         }
 
-        let mut coalescer = DeltaCoalescer::default();
-        let mut text_block: Option<u32> = None;
-        let turn = {
-            let mut on_piece = |piece: StreamPiece| {
-                let now = Instant::now();
-                if piece.kind == DeltaKind::Text {
-                    text_block.get_or_insert(piece.block);
-                }
-                for delta in coalescer.check_timeouts(now) {
-                    sink.delta(delta);
-                }
-                for delta in coalescer.push_at(&msg, piece.block, piece.kind, &piece.text, now) {
-                    sink.delta(delta);
-                }
+        let mut image_budget = crate::compaction::DEFAULT_IMAGE_BUDGET;
+        let mut image_chunk = crate::compaction::DEFAULT_IMAGE_EVICT_CHUNK;
+        let mut recovery_attempt = 0u8;
+        let mut text_block;
+        let turn = loop {
+            let mut coalescer = DeltaCoalescer::default();
+            text_block = None;
+            let request_view =
+                crate::compaction::evict_images_chunked(&history, image_budget, image_chunk);
+            let res = {
+                let mut on_piece = |piece: StreamPiece| {
+                    let now = Instant::now();
+                    if piece.kind == DeltaKind::Text {
+                        text_block.get_or_insert(piece.block);
+                    }
+                    for delta in coalescer.check_timeouts(now) {
+                        sink.delta(delta);
+                    }
+                    for delta in coalescer.push_at(&msg, piece.block, piece.kind, &piece.text, now)
+                    {
+                        sink.delta(delta);
+                    }
+                };
+                model.respond(&request_view, plan.as_deref(), &mut on_piece)
             };
-            model.respond(&history, plan.as_deref(), &mut on_piece)
-        };
-        for delta in coalescer.flush_all() {
-            sink.delta(delta);
-        }
-        if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-            return finish(Status::Deadline, String::new(), history, plan, &compaction);
-        }
-        if let Some(status) = drain_control(control, &mut history, &mut inbox) {
-            return finish(status, String::new(), history, plan, &compaction);
-        }
-        let turn = match turn {
-            Ok(turn) => turn,
-            Err(e) => {
-                return finish(
-                    Status::Failed,
-                    format!("model error: {e}"),
-                    history,
-                    plan,
-                    &compaction,
-                );
+            for delta in coalescer.flush_all() {
+                sink.delta(delta);
+            }
+            if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
+                return finish(Status::Deadline, String::new(), history, plan, &compaction);
+            }
+            if let Some(status) = drain_control(control, &mut history, &mut inbox) {
+                return finish(status, String::new(), history, plan, &compaction);
+            }
+            match res {
+                Ok(turn) => break turn,
+                Err(e) if recovery_attempt < 2 && is_context_length_error(&e) => {
+                    recovery_attempt += 1;
+                    if recovery_attempt == 1 {
+                        let cut = history.len().saturating_sub(2).max(1);
+                        let compacted = crate::compaction::stub_before_index(
+                            &history,
+                            cut,
+                            offload_dir.as_deref(),
+                        );
+                        history = if compacted == history {
+                            crate::compaction::stub_before_index(
+                                &history,
+                                history.len(),
+                                offload_dir.as_deref(),
+                            )
+                        } else {
+                            compacted
+                        };
+                        compaction.stub_passes += 1;
+                        image_budget = 2;
+                        image_chunk = 2;
+                    } else {
+                        let forced_window = (bounds.context_window / 2).max(1_024);
+                        if crate::compaction::recent_start(&history, forced_window)
+                            > compaction.first_unsummarized()
+                        {
+                            let middle_start = compaction.first_unsummarized();
+                            let middle_end =
+                                crate::compaction::recent_start(&history, forced_window);
+                            let summary = model
+                                .summarize(&history[middle_start..middle_end])
+                                .unwrap_or_else(|_| compaction.summary.clone());
+                            let bounded = crate::compaction::enforce_summary_bound(&summary);
+                            history =
+                                crate::compaction::fold_middle(&history, &bounded, forced_window);
+                            compaction.summary = bounded;
+                            compaction.fold_passes += 1;
+                        }
+                        image_budget = 0;
+                        image_chunk = 1;
+                    }
+                }
+                Err(e) => {
+                    return finish(
+                        Status::Failed,
+                        format!("model error: {e}"),
+                        history,
+                        plan,
+                        &compaction,
+                    );
+                }
             }
         };
+        if let Some(reasoning) = &turn.reasoning
+            && !reasoning.is_empty()
+        {
+            sink.reasoning(&msg, 0, reasoning);
+        }
         if !turn.text.is_empty() {
             sink.text(&msg, text_block.unwrap_or(0), &turn.text);
         }
@@ -466,6 +605,7 @@ pub fn run_resumed(
                     retries_left -= 1;
                     history.push(Message::Assistant {
                         text: turn.text,
+                        reasoning: turn.reasoning,
                         tool_calls: Vec::new(),
                     });
                     history.push(Message::Nudge(SCHEMA_RETRY.to_string()));
@@ -477,6 +617,7 @@ pub fn run_resumed(
 
         history.push(Message::Assistant {
             text: turn.text.clone(),
+            reasoning: turn.reasoning.clone(),
             tool_calls: turn.tool_calls.clone(),
         });
 
@@ -502,29 +643,39 @@ pub fn run_resumed(
         let mut nudge = false;
         let mut pending: Vec<String> = Vec::new();
         for (call, observation) in turn.tool_calls.iter().zip(observations) {
-            let Some((output, is_error)) = observation else {
+            let Some(obs) = observation else {
                 pending.push(call.id.clone());
-                sink.tool_result(&call.id, NOT_RUN, true);
+                sink.tool_result_blocks(&call.id, NOT_RUN, &[], true);
                 history.push(Message::Observation {
                     call_id: call.id.clone(),
                     output: NOT_RUN.to_string(),
+                    blocks: Vec::new(),
                     is_error: true,
                 });
                 continue;
             };
-            sink.tool_result(&call.id, &output, is_error);
+            sink.tool_result_blocks(&call.id, &obs.text, &obs.blocks, obs.is_error);
             history.push(Message::Observation {
                 call_id: call.id.clone(),
-                output,
-                is_error,
+                output: obs.text,
+                blocks: obs.blocks,
+                is_error: obs.is_error,
             });
-            match stuck.record(call, is_error) {
+            match stuck.record(call, obs.is_error) {
                 StuckAction::Stop => stop = true,
                 StuckAction::Nudge => nudge = true,
                 StuckAction::None => {}
             }
         }
         history.extend(steers.drain(..).map(Message::User));
+        sink.checkpoint(&SessionState {
+            history: history.clone(),
+            summary: compaction.summary.clone(),
+            plan: plan.clone(),
+            stub_passes: compaction.stub_passes,
+            fold_passes: compaction.fold_passes,
+            pending_call_ids: pending.clone(),
+        });
         if canceled {
             return finish_pending(Status::Canceled, history, plan, &compaction, pending);
         }
@@ -575,11 +726,22 @@ impl Compaction {
 /// threshold the bulky middle outputs are stubbed, at the fold threshold the middle
 /// is summarized by a tool-free model call. Each pass runs whenever its threshold is
 /// reached, so a window that refills after a fold is compacted again.
+fn is_context_length_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("prompt is too long")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("too many tokens")
+        || lower.contains("input is too long")
+        || lower.contains("context window")
+}
+
 fn compact_if_needed(
     history: &mut Vec<Message>,
     bounds: Bounds,
     model: &mut dyn ModelClient,
     compaction: &mut Compaction,
+    offload_dir: Option<&std::path::Path>,
     check_stop: &mut dyn FnMut(&mut Vec<Message>) -> Option<Status>,
 ) -> Result<Option<Status>, String> {
     let window = bounds.context_window;
@@ -587,7 +749,7 @@ fn compact_if_needed(
     match crate::compaction::pressure(used, u64::from(window)) {
         crate::compaction::Pressure::None => Ok(None),
         crate::compaction::Pressure::Stub => {
-            *history = crate::compaction::stub_middle(history, window);
+            *history = crate::compaction::stub_middle_with_offload(history, window, offload_dir);
             compaction.stub_passes += 1;
             Ok(None)
         }
@@ -661,6 +823,7 @@ fn finish(
     if completed {
         outcome.session.history.push(Message::Assistant {
             text: answer.clone(),
+            reasoning: None,
             tool_calls: Vec::new(),
         });
     }
@@ -739,9 +902,9 @@ fn run_calls(
     plan_enabled: bool,
     gate: &mut Gate<'_>,
     can_run: &mut dyn FnMut() -> bool,
-) -> Vec<Option<(String, bool)>> {
+) -> Vec<Option<ToolResultData>> {
     let available = available_tools(gate.tools.specs(), plan_enabled);
-    let mut results: Vec<Option<(String, bool)>> = vec![None; calls.len()];
+    let mut results: Vec<Option<ToolResultData>> = vec![None; calls.len()];
     for batch in plan_batches(calls, |name| batch_class(gate.tools, name)) {
         if batch_class(gate.tools, &calls[batch[0]].name) != BatchClass::FanOut {
             for idx in batch {
@@ -771,10 +934,19 @@ fn run_calls(
         if group.is_empty() {
             continue;
         }
+        let offload_dir = gate.tools.offload_dir().map(std::path::Path::to_path_buf);
         let outputs = gate.tools.invoke_group(&group);
         for (&idx, (output, is_error)) in admitted.iter().zip(outputs) {
             emit_tool_output(gate.sink, &calls[idx], &output);
-            results[idx] = Some((tools::cap_result(&output), is_error));
+            results[idx] = Some(ToolResultData {
+                text: tools::cap_result_with_offload(
+                    &output,
+                    &calls[idx].id,
+                    offload_dir.as_deref(),
+                ),
+                blocks: Vec::new(),
+                is_error,
+            });
         }
         poll_after_result(gate);
     }
@@ -830,7 +1002,7 @@ fn run_one(
     available: &[String],
     gate: &mut Gate<'_>,
     can_run: &mut dyn FnMut() -> bool,
-) -> (String, bool) {
+) -> ToolResultData {
     if let Admission::Refused(observation) = admit(call, available, gate, can_run) {
         return observation;
     }
@@ -838,25 +1010,34 @@ fn run_one(
         let text = plan_text(&call.args_json);
         gate.sink.plan(&text);
         *gate.plan = Some(text.clone());
-        return (tools::cap_result(&text), false);
+        return ToolResultData {
+            text: tools::cap_result(&text),
+            blocks: Vec::new(),
+            is_error: false,
+        };
     }
-    match gate.tools.invoke_as(&call.id, call) {
-        Ok(out) => {
-            emit_tool_output(gate.sink, call, &out);
-            (tools::cap_result(&out), false)
-        }
-        Err(e) => {
-            emit_tool_output(gate.sink, call, &e);
-            (tools::cap_result(&e), true)
-        }
-    }
+    let offload_dir = gate.tools.offload_dir().map(std::path::Path::to_path_buf);
+    let mut res = gate.tools.invoke_rich(call);
+    emit_tool_output(gate.sink, call, &res.text);
+    res.text = tools::cap_result_with_offload(&res.text, &call.id, offload_dir.as_deref());
+    res
 }
 
 /// Whether a call may execute: it must name an available tool, and the policy
 /// must allow it, after any `ask` is approved.
 enum Admission {
     Run,
-    Refused((String, bool)),
+    Refused(ToolResultData),
+}
+
+impl Admission {
+    fn refused(text: String) -> Self {
+        Self::Refused(ToolResultData {
+            text,
+            blocks: Vec::new(),
+            is_error: true,
+        })
+    }
 }
 
 fn admit(
@@ -866,28 +1047,25 @@ fn admit(
     can_run: &mut dyn FnMut() -> bool,
 ) -> Admission {
     if !available.iter().any(|name| name == &call.name) {
-        return Admission::Refused((tools::unknown_tool_observation(&call.name, available), true));
+        return Admission::refused(tools::unknown_tool_observation(&call.name, available));
     }
     match gate.policy.check(call) {
-        Verdict::Deny(reason) => return Admission::Refused((tools::cap_result(&reason), true)),
+        Verdict::Deny(reason) => return Admission::refused(tools::cap_result(&reason)),
         Verdict::Ask(id) => {
             match await_approval(&id, gate.control, gate.inbox, gate.steers, can_run) {
                 Decision::Approved if !can_run() => {
-                    return Admission::Refused(("approval timed out".to_string(), true));
+                    return Admission::refused("approval timed out".to_string());
                 }
                 Decision::Approved => {}
                 Decision::Denied => {
-                    return Admission::Refused(("approval denied".to_string(), true));
+                    return Admission::refused("approval denied".to_string());
                 }
                 Decision::TimedOut => {
-                    return Admission::Refused(("approval timed out".to_string(), true));
+                    return Admission::refused("approval timed out".to_string());
                 }
                 Decision::Canceled => {
                     *gate.canceled = true;
-                    return Admission::Refused((
-                        "run canceled while awaiting approval".to_string(),
-                        true,
-                    ));
+                    return Admission::refused("run canceled while awaiting approval".to_string());
                 }
             }
         }
@@ -1158,6 +1336,7 @@ mod tests {
         assert_eq!(
             Message::Assistant {
                 text: String::new(),
+                reasoning: None,
                 tool_calls: Vec::new()
             }
             .role(),
@@ -1167,6 +1346,7 @@ mod tests {
             Message::Observation {
                 call_id: "c".into(),
                 output: String::new(),
+                blocks: Vec::new(),
                 is_error: false
             }
             .role(),
@@ -1287,6 +1467,7 @@ mod loop_tests {
     fn turn_call(name: &str, args: &str) -> Turn {
         Turn {
             text: String::new(),
+            reasoning: None,
             tool_calls: vec![ToolCall {
                 id: format!("id-{name}"),
                 name: name.to_string(),
@@ -1298,6 +1479,7 @@ mod loop_tests {
     fn final_turn(text: &str) -> Turn {
         Turn {
             text: text.to_string(),
+            reasoning: None,
             tool_calls: Vec::new(),
         }
     }
@@ -2329,6 +2511,7 @@ mod loop_tests {
             turns: VecDeque::from([
                 Turn {
                     text: String::new(),
+                    reasoning: None,
                     tool_calls: vec![
                         ToolCall {
                             id: "a".to_string(),
@@ -2394,6 +2577,7 @@ mod loop_tests {
             turns: VecDeque::from([
                 Turn {
                     text: String::new(),
+                    reasoning: None,
                     tool_calls: vec![
                         ToolCall {
                             id: "a".to_string(),
@@ -2454,6 +2638,7 @@ mod loop_tests {
             turns: VecDeque::from([
                 Turn {
                     text: String::new(),
+                    reasoning: None,
                     tool_calls: vec![
                         ToolCall {
                             id: "a".to_string(),
@@ -2511,6 +2696,7 @@ mod loop_tests {
             turns: VecDeque::from([
                 Turn {
                     text: String::new(),
+                    reasoning: None,
                     tool_calls: vec![
                         ToolCall {
                             id: "a".to_string(),
@@ -2993,6 +3179,7 @@ mod loop_tests {
     fn test_a_fold_of_an_oversized_middle_never_sends_more_than_the_window() {
         let three_reads = Turn {
             text: String::new(),
+            reasoning: None,
             tool_calls: vec![
                 ToolCall {
                     id: "a".to_string(),
@@ -3121,6 +3308,7 @@ mod loop_tests {
         for _ in 0..4 {
             history.push(Message::Assistant {
                 text: "recent".to_string(),
+                reasoning: None,
                 tool_calls: Vec::new(),
             });
         }
@@ -3196,6 +3384,7 @@ mod loop_tests {
         let clock = std::rc::Rc::new(std::cell::Cell::new(0u64));
         let read = |id: &str| Turn {
             text: String::new(),
+            reasoning: None,
             tool_calls: vec![ToolCall {
                 id: id.to_string(),
                 name: "read_file".to_string(),
@@ -3251,6 +3440,7 @@ mod loop_tests {
     fn test_fixed_request_overhead_counts_toward_the_fold_threshold() {
         let read = |id: &str| Turn {
             text: String::new(),
+            reasoning: None,
             tool_calls: vec![ToolCall {
                 id: id.to_string(),
                 name: "read_file".to_string(),
@@ -3306,6 +3496,7 @@ mod loop_tests {
     fn test_a_run_folds_its_middle_at_the_fold_threshold() {
         let read = |id: &str| Turn {
             text: String::new(),
+            reasoning: None,
             tool_calls: vec![ToolCall {
                 id: id.to_string(),
                 name: "read_file".to_string(),
@@ -3373,6 +3564,7 @@ mod loop_tests {
     fn test_outputs_that_enter_the_middle_after_a_stub_pass_are_stubbed() {
         let read = |id: &str| Turn {
             text: String::new(),
+            reasoning: None,
             tool_calls: vec![ToolCall {
                 id: id.to_string(),
                 name: "read_file".to_string(),
@@ -3464,6 +3656,7 @@ mod loop_tests {
             Message::User("task".to_string()),
             Message::Assistant {
                 text: "x".repeat(44_000),
+                reasoning: None,
                 tool_calls: Vec::new(),
             },
             Message::User("next".to_string()),
@@ -3481,6 +3674,7 @@ mod loop_tests {
             bounds,
             &mut model,
             &mut compaction,
+            None,
             &mut |_| None,
         )
         .expect("a fold with no middle cannot fail");
@@ -3506,6 +3700,7 @@ mod loop_tests {
     fn test_a_run_in_the_stub_band_stubs_without_summarizing() {
         let read = |id: &str| Turn {
             text: String::new(),
+            reasoning: None,
             tool_calls: vec![ToolCall {
                 id: id.to_string(),
                 name: "read_file".to_string(),
@@ -3678,6 +3873,7 @@ mod loop_tests {
             Message::User("first task".to_string()),
             Message::Assistant {
                 text: "did it".to_string(),
+                reasoning: None,
                 tool_calls: Vec::new(),
             },
         ];
@@ -3799,5 +3995,109 @@ mod loop_tests {
             self.asks += 1;
             Verdict::Ask(self.id.clone())
         }
+    }
+
+    #[test]
+    fn test_reactive_prompt_too_long_recovers_and_emits_checkpoints() {
+        struct OverflowThenOk {
+            calls: usize,
+        }
+        impl ModelClient for OverflowThenOk {
+            fn respond(
+                &mut self,
+                history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, String> {
+                self.calls += 1;
+                match self.calls {
+                    1 => Ok(Turn {
+                        text: String::new(),
+                        reasoning: Some("thinking step 1".to_string()),
+                        tool_calls: vec![ToolCall {
+                            id: "c1".to_string(),
+                            name: "echo".to_string(),
+                            args_json: "{}".to_string(),
+                        }],
+                    }),
+                    2 => Err("400 Bad Request: prompt is too long: 210000 tokens".to_string()),
+                    _ => {
+                        assert!(history.iter().any(|m| matches!(
+                            m,
+                            Message::Observation { output, .. } if output == crate::compaction::STUB_TEXT
+                        )), "recovery pass must compact history before retry");
+                        Ok(Turn {
+                            text: "recovered".to_string(),
+                            reasoning: None,
+                            tool_calls: Vec::new(),
+                        })
+                    }
+                }
+            }
+        }
+        struct BigTool;
+        impl ToolHost for BigTool {
+            fn specs(&self) -> Vec<String> {
+                vec!["echo".to_string()]
+            }
+            fn is_read_only(&self, _: &str) -> bool {
+                true
+            }
+            fn invoke(&mut self, _: &ToolCall) -> Result<String, String> {
+                Ok("y".repeat(5_000))
+            }
+        }
+        #[derive(Default)]
+        struct RecordingSink {
+            checkpoints: usize,
+            reasonings: Vec<String>,
+        }
+        impl EventSink for RecordingSink {
+            fn delta(&mut self, _: Delta) {}
+            fn plan(&mut self, _: &str) {}
+            fn reasoning(&mut self, _: &str, _: u32, text: &str) {
+                self.reasonings.push(text.to_string());
+            }
+            fn checkpoint(&mut self, state: &SessionState) {
+                assert!(!state.history.is_empty());
+                self.checkpoints += 1;
+            }
+        }
+        struct AllowAll;
+        impl PolicyGate for AllowAll {
+            fn check(&mut self, _: &ToolCall) -> Verdict {
+                Verdict::Allow
+            }
+        }
+        let mut model = OverflowThenOk { calls: 0 };
+        let mut tools = BigTool;
+        let mut policy = AllowAll;
+        let mut sink = RecordingSink::default();
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 5,
+                deadline_ms: 60_000,
+                context_window: 200_000,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+        };
+        let out = run(
+            "go",
+            &config,
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(out.answer, "recovered");
+        assert_eq!(
+            sink.checkpoints, 1,
+            "mid-turn checkpoint must fire after tool batch"
+        );
+        assert_eq!(sink.reasonings, vec!["thinking step 1"]);
     }
 }

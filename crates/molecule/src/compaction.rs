@@ -8,7 +8,16 @@
 //! window is [`RECENT_FRACTION`] of the window and always holds at least the last
 //! [`MIN_RECENT_TURNS`] turns.
 
-use crate::react::Message;
+use std::path::Path;
+
+use crate::react::{ContentBlock, Message};
+
+/// Default maximum images retained verbatim in the model request view.
+pub const DEFAULT_IMAGE_BUDGET: usize = 10;
+/// Number of oldest images evicted per roll to keep prompt-cache prefixes stable.
+pub const DEFAULT_IMAGE_EVICT_CHUNK: usize = 5;
+/// Marker replacing an evicted image block in the model request view.
+pub const IMAGE_EVICTED_TEXT: &str = "[image evicted to preserve context budget]";
 
 /// Maximum tokens allowed in a running summary.
 pub const MAX_SUMMARY_TOKENS: u64 = 1024;
@@ -78,7 +87,27 @@ fn recent_turns_floor(history: &[Message]) -> usize {
 /// longer than the stub is kept, since the stub would make the history larger.
 /// The task and the recent window are left verbatim.
 pub fn stub_middle(history: &[Message], window: u32) -> Vec<Message> {
+    stub_middle_with_offload(history, window, None)
+}
+
+/// Like [`stub_middle`], but when `offload_dir` is `Some`, persists each elided
+/// observation to `<offload_dir>/elided-<call_id>.txt` and leaves a retrieval
+/// handle instead of destroying the content.
+pub fn stub_middle_with_offload(
+    history: &[Message],
+    window: u32,
+    offload_dir: Option<&Path>,
+) -> Vec<Message> {
     let start = recent_start(history, window);
+    stub_before_index(history, start, offload_dir)
+}
+
+/// Stubs/offloads bulky observations before `before_idx`.
+pub(crate) fn stub_before_index(
+    history: &[Message],
+    before_idx: usize,
+    offload_dir: Option<&Path>,
+) -> Vec<Message> {
     history
         .iter()
         .enumerate()
@@ -86,12 +115,98 @@ pub fn stub_middle(history: &[Message], window: u32) -> Vec<Message> {
             Message::Observation {
                 call_id,
                 output,
+                blocks,
                 is_error,
-            } if i < start && output.len() > STUB_TEXT.len() => Message::Observation {
-                call_id: call_id.clone(),
-                output: STUB_TEXT.to_string(),
-                is_error: *is_error,
-            },
+            } if i < before_idx && (output.len() > STUB_TEXT.len() || !blocks.is_empty()) => {
+                let replacement = if let Some(dir) = offload_dir {
+                    let fname = format!("elided-{}.txt", crate::tools::sanitize_handle_id(call_id));
+                    let path = dir.join(fname);
+                    let saved = std::fs::create_dir_all(dir)
+                        .and_then(|_| std::fs::write(&path, output))
+                        .is_ok();
+                    if saved {
+                        let note = format!(
+                            "[output elided to save context; full {} bytes saved to {}]",
+                            output.len(),
+                            path.display()
+                        );
+                        if note.len() < output.len() {
+                            note
+                        } else {
+                            STUB_TEXT.to_string()
+                        }
+                    } else {
+                        STUB_TEXT.to_string()
+                    }
+                } else {
+                    STUB_TEXT.to_string()
+                };
+                Message::Observation {
+                    call_id: call_id.clone(),
+                    output: replacement,
+                    blocks: Vec::new(),
+                    is_error: *is_error,
+                }
+            }
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// Cache-friendly chunked image eviction.
+///
+/// Returns a shallow view of `history` where at most `budget` image blocks remain
+/// verbatim. When total images exceed `budget`, oldest images are evicted in
+/// multiples of `chunk` so the evicted prefix stays identical for the next
+/// `chunk` image turns (preserving provider prompt caching).
+pub fn evict_images_chunked(history: &[Message], budget: usize, chunk: usize) -> Vec<Message> {
+    let total_images: usize = history
+        .iter()
+        .map(|m| match m {
+            Message::Observation { blocks, .. } => blocks
+                .iter()
+                .filter(|b| matches!(b, ContentBlock::Image { .. }))
+                .count(),
+            _ => 0,
+        })
+        .sum();
+    if total_images <= budget {
+        return history.to_vec();
+    }
+    let step = chunk.max(1);
+    let excess = total_images - budget;
+    let mut to_evict = (excess.div_ceil(step) * step).min(total_images);
+
+    history
+        .iter()
+        .map(|m| match m {
+            Message::Observation {
+                call_id,
+                output,
+                blocks,
+                is_error,
+            } if to_evict > 0
+                && blocks
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Image { .. })) =>
+            {
+                let new_blocks = blocks
+                    .iter()
+                    .map(|b| match b {
+                        ContentBlock::Image { .. } if to_evict > 0 => {
+                            to_evict -= 1;
+                            ContentBlock::Text(IMAGE_EVICTED_TEXT.to_string())
+                        }
+                        other => other.clone(),
+                    })
+                    .collect();
+                Message::Observation {
+                    call_id: call_id.clone(),
+                    output: output.clone(),
+                    blocks: new_blocks,
+                    is_error: *is_error,
+                }
+            }
             other => other.clone(),
         })
         .collect()
@@ -135,7 +250,9 @@ pub fn render_summary_source(messages: &[Message]) -> String {
         match message {
             Message::User(text) => transcript.push_str(&format!("User: {text}\n")),
             Message::Nudge(text) => transcript.push_str(&format!("System note: {text}\n")),
-            Message::Assistant { text, tool_calls } => {
+            Message::Assistant {
+                text, tool_calls, ..
+            } => {
                 transcript.push_str(&format!("Assistant: {text}"));
                 for call in tool_calls {
                     transcript.push_str(&format!(
@@ -146,9 +263,27 @@ pub fn render_summary_source(messages: &[Message]) -> String {
                 transcript.push('\n');
             }
             Message::Observation {
-                call_id, output, ..
+                call_id,
+                output,
+                blocks,
+                ..
             } => {
-                transcript.push_str(&format!("Tool result {call_id}: {output}\n"));
+                transcript.push_str(&format!("Tool result {call_id}: {output}"));
+                for b in blocks {
+                    match b {
+                        ContentBlock::Image { mime_type, .. } => {
+                            transcript.push_str(&format!(" [image: {mime_type}]"));
+                        }
+                        ContentBlock::Audio { mime_type, .. } => {
+                            transcript.push_str(&format!(" [audio: {mime_type}]"));
+                        }
+                        ContentBlock::ResourceLink { uri, .. } => {
+                            transcript.push_str(&format!(" [resource: {uri}]"));
+                        }
+                        ContentBlock::Text(_) => {}
+                    }
+                }
+                transcript.push('\n');
             }
         }
     }
@@ -237,14 +372,32 @@ pub fn estimate_bytes_as_tokens(bytes: usize) -> u64 {
 fn message_bytes(message: &Message) -> usize {
     match message {
         Message::User(text) | Message::Nudge(text) => text.len(),
-        Message::Assistant { text, tool_calls } => {
+        Message::Assistant {
+            text,
+            reasoning,
+            tool_calls,
+        } => {
             text.len()
+                + reasoning.as_deref().map_or(0, str::len)
                 + tool_calls
                     .iter()
                     .map(|c| c.name.len() + c.args_json.len())
                     .sum::<usize>()
         }
-        Message::Observation { output, .. } => output.len(),
+        Message::Observation { output, blocks, .. } => {
+            let block_bytes: usize = blocks
+                .iter()
+                .map(|b| match b {
+                    ContentBlock::Text(t) => t.len(),
+                    ContentBlock::Image { .. } => 6_400,
+                    ContentBlock::Audio { .. } => 4_000,
+                    ContentBlock::ResourceLink {
+                        uri, description, ..
+                    } => uri.len() + description.as_deref().map_or(0, str::len),
+                })
+                .sum();
+            output.len() + block_bytes
+        }
     }
 }
 
@@ -256,6 +409,7 @@ mod tests {
         Message::Observation {
             call_id: call_id.to_string(),
             output: output.to_string(),
+            blocks: Vec::new(),
             is_error: false,
         }
     }
@@ -267,6 +421,7 @@ mod tests {
     fn assistant_calls(call_ids: &[&str]) -> Message {
         Message::Assistant {
             text: String::new(),
+            reasoning: None,
             tool_calls: call_ids
                 .iter()
                 .map(|id| crate::react::ToolCall {
@@ -334,6 +489,7 @@ mod tests {
     #[test]
     fn test_summary_chunks_split_oversized_tool_arguments() {
         let middle = vec![Message::Assistant {
+            reasoning: None,
             text: "calling tool".to_string(),
             tool_calls: vec![crate::react::ToolCall {
                 id: "call-id".to_string(),
@@ -583,11 +739,95 @@ mod tests {
         let history = vec![
             Message::User("abcd".to_string()),
             Message::Observation {
+                blocks: Vec::new(),
                 call_id: "c".to_string(),
                 output: "abcdefgh".to_string(),
                 is_error: false,
             },
         ];
         assert_eq!(estimate_tokens(&history), 3);
+    }
+
+    #[test]
+    fn test_chunked_image_eviction_keeps_prefix_stable_across_chunk() {
+        let make_hist = |count: usize| -> Vec<Message> {
+            let mut h = vec![Message::User("browse".to_string())];
+            for i in 0..count {
+                h.push(Message::Observation {
+                    call_id: format!("c{i}"),
+                    output: format!("shot {i}"),
+                    blocks: vec![ContentBlock::Image {
+                        mime_type: "image/png".to_string(),
+                        data_base64: format!("img-{i}"),
+                    }],
+                    is_error: false,
+                });
+            }
+            h
+        };
+        let remaining_ids = |msgs: &[Message]| -> Vec<String> {
+            msgs.iter()
+                .filter_map(|m| match m {
+                    Message::Observation { blocks, .. } => blocks.iter().find_map(|b| match b {
+                        ContentBlock::Image { data_base64, .. } => Some(data_base64.clone()),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // At budget (10), nothing evicted.
+        assert_eq!(
+            remaining_ids(&evict_images_chunked(&make_hist(10), 10, 5)).len(),
+            10
+        );
+
+        // At 11..=15, exactly 5 oldest images are evicted so the prefix stays identical!
+        let v11 = evict_images_chunked(&make_hist(11), 10, 5);
+        let v15 = evict_images_chunked(&make_hist(15), 10, 5);
+        assert_eq!(
+            remaining_ids(&v11),
+            vec!["img-5", "img-6", "img-7", "img-8", "img-9", "img-10"]
+        );
+        assert_eq!(
+            &v11[..],
+            &v15[..v11.len()],
+            "prefix must stay cache-identical across turns 11..15"
+        );
+
+        // At 16, chunk rolls to 10 evicted.
+        let v16 = evict_images_chunked(&make_hist(16), 10, 5);
+        assert_eq!(
+            remaining_ids(&v16),
+            vec!["img-10", "img-11", "img-12", "img-13", "img-14", "img-15"]
+        );
+    }
+
+    #[test]
+    fn test_stub_middle_with_offload_preserves_full_output_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let offload = dir.path().join("outputs");
+        let big = "line of output\n".repeat(400);
+        let history = vec![
+            Message::User("task".to_string()),
+            assistant("c1"),
+            observation("c1", &big),
+            assistant("c2"),
+            observation("c2", "ok"),
+            assistant("c3"),
+            observation("c3", "done"),
+        ];
+        let compacted = stub_middle_with_offload(&history, 1_000, Some(&offload));
+        match &compacted[2] {
+            Message::Observation { output, .. } => {
+                assert!(output.contains("elided-c1.txt"), "got {output}");
+            }
+            other => panic!("expected observation, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(offload.join("elided-c1.txt")).unwrap(),
+            big
+        );
     }
 }

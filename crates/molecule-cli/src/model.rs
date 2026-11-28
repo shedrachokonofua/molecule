@@ -11,8 +11,8 @@ use std::sync::Arc;
 use futures::{StreamExt, stream};
 use molecule_host::bindings::molecule::model::chat::DeltaKind as ModelDeltaKind;
 use molecule_host::hooks::{
-    ChatRequest, Completion, Message, ModelCompletionStream, ModelDelta, ModelProvider, Role,
-    ToolCall, ToolSpec, Usage,
+    ChatRequest, Completion, ContentBlock, Message, ModelCompletionStream, ModelDelta,
+    ModelProvider, Role, ToolCall, ToolSpec, Usage,
 };
 
 /// How long a request may take to connect. The stream itself has no total
@@ -119,6 +119,11 @@ impl ModelProvider for OpenAi {
         if !request.tools.is_empty() {
             body["tools"] = openai_tools(&request.tools);
         }
+        if let Some(effort) = &request.reasoning_effort
+            && !effort.is_empty()
+        {
+            body["reasoning_effort"] = serde_json::Value::String(effort.clone());
+        }
         let mut req = self
             .client
             .post(&self.endpoint)
@@ -162,6 +167,21 @@ impl ModelProvider for Anthropic {
         }
         if !request.tools.is_empty() {
             body["tools"] = anthropic_tools(&request.tools);
+        }
+        if let Some(effort) = &request.reasoning_effort
+            && !effort.is_empty()
+        {
+            let budget = match effort.as_str() {
+                "low" => 2_048,
+                "medium" => 8_192,
+                "high" => 16_384,
+                "max" => 32_768,
+                _ => 8_192,
+            };
+            body["thinking"] = serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            });
         }
         let mut req = self
             .client
@@ -230,6 +250,86 @@ fn loose_json(text: &str) -> serde_json::Value {
     serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_string()))
 }
 
+fn openai_blocks_value(fallback_text: &str, blocks: &[ContentBlock]) -> serde_json::Value {
+    let mut parts = Vec::with_capacity(blocks.len() + 1);
+    if !fallback_text.is_empty() {
+        parts.push(serde_json::json!({ "type": "text", "text": fallback_text }));
+    }
+    for block in blocks {
+        match block {
+            ContentBlock::Text(t) => {
+                if !t.is_empty() && t != fallback_text {
+                    parts.push(serde_json::json!({ "type": "text", "text": t }));
+                }
+            }
+            ContentBlock::Image(img) => {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
+                    },
+                }));
+            }
+            ContentBlock::Audio(aud) => {
+                let format = aud.mime_type.rsplit('/').next().unwrap_or("wav");
+                parts.push(serde_json::json!({
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": aud.data_base64,
+                        "format": format,
+                    },
+                }));
+            }
+            ContentBlock::ResourceLink(res) => {
+                parts.push(serde_json::json!({
+                    "type": "text",
+                    "text": format!("[resource: {} ({})]", res.name.as_deref().unwrap_or(&res.uri), res.uri),
+                }));
+            }
+        }
+    }
+    serde_json::Value::Array(parts)
+}
+
+fn anthropic_blocks_value(fallback_text: &str, blocks: &[ContentBlock]) -> serde_json::Value {
+    let mut parts = Vec::with_capacity(blocks.len() + 1);
+    if !fallback_text.is_empty() {
+        parts.push(serde_json::json!({ "type": "text", "text": fallback_text }));
+    }
+    for block in blocks {
+        match block {
+            ContentBlock::Text(t) => {
+                if !t.is_empty() && t != fallback_text {
+                    parts.push(serde_json::json!({ "type": "text", "text": t }));
+                }
+            }
+            ContentBlock::Image(img) => {
+                parts.push(serde_json::json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": img.mime_type,
+                        "data": img.data_base64,
+                    },
+                }));
+            }
+            ContentBlock::Audio(aud) => {
+                parts.push(serde_json::json!({
+                    "type": "text",
+                    "text": format!("[audio: {}, {} base64 bytes]", aud.mime_type, aud.data_base64.len()),
+                }));
+            }
+            ContentBlock::ResourceLink(res) => {
+                parts.push(serde_json::json!({
+                    "type": "text",
+                    "text": format!("[resource: {} ({})]", res.name.as_deref().unwrap_or(&res.uri), res.uri),
+                }));
+            }
+        }
+    }
+    serde_json::Value::Array(parts)
+}
+
 fn openai_messages(messages: &[Message]) -> serde_json::Value {
     serde_json::Value::Array(
         messages
@@ -266,7 +366,12 @@ fn openai_messages(messages: &[Message]) -> serde_json::Value {
                 // addressed; dropping it beats sending a request the provider
                 // refuses wholesale.
                 Role::Tool => m.tool_call_id.as_ref().map(|id| {
-                    serde_json::json!({ "role": "tool", "tool_call_id": id, "content": m.content })
+                    let content = if m.blocks.is_empty() {
+                        serde_json::Value::String(m.content.clone())
+                    } else {
+                        openai_blocks_value(&m.content, &m.blocks)
+                    };
+                    serde_json::json!({ "role": "tool", "tool_call_id": id, "content": content })
                 }),
             }
             })
@@ -287,10 +392,15 @@ fn anthropic_messages(messages: &[Message]) -> (Option<serde_json::Value>, serde
             let results: Vec<_> = group
                 .iter()
                 .map(|m| {
+                    let content = if m.blocks.is_empty() {
+                        serde_json::Value::String(m.content.clone())
+                    } else {
+                        anthropic_blocks_value(&m.content, &m.blocks)
+                    };
                     serde_json::json!({
                         "type": "tool_result",
                         "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
-                        "content": m.content,
+                        "content": content,
                     })
                 })
                 .collect();
@@ -381,6 +491,7 @@ impl Accumulated {
             message: Message {
                 role: Role::Assistant,
                 content: std::mem::take(&mut self.text),
+                blocks: Vec::new(),
                 reasoning: (!self.reasoning.is_empty())
                     .then(|| std::mem::take(&mut self.reasoning)),
                 tool_calls: std::mem::take(&mut self.tool_calls),
@@ -1153,6 +1264,7 @@ data: {"type":"message_stop"}
             Message {
                 role: Role::System,
                 content: "sys".to_string(),
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: vec![],
                 tool_call_id: None,
@@ -1160,6 +1272,7 @@ data: {"type":"message_stop"}
             Message {
                 role: Role::Assistant,
                 content: "calling".to_string(),
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".to_string(),
@@ -1171,6 +1284,7 @@ data: {"type":"message_stop"}
             Message {
                 role: Role::Tool,
                 content: "out".to_string(),
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: vec![],
                 tool_call_id: Some("c1".to_string()),
@@ -1196,6 +1310,7 @@ data: {"type":"message_stop"}
             Message {
                 role: Role::System,
                 content: "sys".to_string(),
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: vec![],
                 tool_call_id: None,
@@ -1203,6 +1318,7 @@ data: {"type":"message_stop"}
             Message {
                 role: Role::Assistant,
                 content: "calling".to_string(),
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".to_string(),
@@ -1214,6 +1330,7 @@ data: {"type":"message_stop"}
             Message {
                 role: Role::Tool,
                 content: "out".to_string(),
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: vec![],
                 tool_call_id: Some("c1".to_string()),
@@ -1245,6 +1362,7 @@ data: {"type":"message_stop"}
         let result = |id: &str, content: &str| Message {
             role: Role::Tool,
             content: content.to_string(),
+            blocks: Vec::new(),
             reasoning: None,
             tool_calls: vec![],
             tool_call_id: Some(id.to_string()),
@@ -1253,6 +1371,7 @@ data: {"type":"message_stop"}
             Message {
                 role: Role::Assistant,
                 content: String::new(),
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: vec![call("c1", "read_file"), call("c2", "glob")],
                 tool_call_id: None,
@@ -1273,6 +1392,34 @@ data: {"type":"message_stop"}
                     { "type": "tool_result", "tool_use_id": "c2", "content": "two" },
                 ] },
             ])
+        );
+    }
+
+    #[test]
+    fn test_multimodal_tool_result_blocks_encode_for_openai_and_anthropic() {
+        let msg = Message {
+            role: Role::Tool,
+            content: "screenshot captured".to_string(),
+            blocks: vec![ContentBlock::Image(molecule_host::hooks::ImageBlock {
+                mime_type: "image/png".to_string(),
+                data_base64: "AAAA".to_string(),
+            })],
+            reasoning: None,
+            tool_calls: vec![],
+            tool_call_id: Some("t1".to_string()),
+        };
+        let oai = openai_messages(std::slice::from_ref(&msg));
+        assert_eq!(
+            oai[0]["content"][1]["image_url"]["url"],
+            serde_json::json!("data:image/png;base64,AAAA")
+        );
+        let (_, anth) = anthropic_messages(&[msg]);
+        assert_eq!(
+            anth[0]["content"][0]["content"][1],
+            serde_json::json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" }
+            })
         );
     }
 }

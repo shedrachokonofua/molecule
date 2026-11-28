@@ -1,4 +1,5 @@
 pub mod hooks;
+pub mod http;
 pub mod jobs;
 pub mod limits;
 pub mod linker;

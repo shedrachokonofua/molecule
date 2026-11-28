@@ -217,6 +217,7 @@ impl crate::hooks::ModelProvider for ScriptedModel {
             message: crate::hooks::Message {
                 role: crate::hooks::Role::Assistant,
                 content: turn.text,
+                blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: turn.tool_calls,
                 tool_call_id: None,
@@ -241,6 +242,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: None,
             tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
         }
     }
 
@@ -285,6 +287,7 @@ mod tests {
         request.messages.push(crate::hooks::Message {
             role: crate::hooks::Role::User,
             content: text.to_string(),
+            blocks: Vec::new(),
             reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: None,

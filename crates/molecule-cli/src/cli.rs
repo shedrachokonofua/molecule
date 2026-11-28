@@ -298,6 +298,7 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
             },
             answer_schema: None,
             plan: false,
+            reasoning_effort: None,
         },
         session: session.load()?,
     };
@@ -574,6 +575,7 @@ impl molecule_host::hooks::EventSink for StderrSink {
                     u.input_tokens, u.output_tokens
                 ));
             }
+            Event::Checkpoint(_) => {}
         }
     }
 }

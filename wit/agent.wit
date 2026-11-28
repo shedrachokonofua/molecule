@@ -1,7 +1,7 @@
 package molecule:agent@0.1.0;
 
 interface types {
-    use molecule:model/types@0.1.0.{tool-call, usage};
+    use molecule:model/types@0.1.0.{content-block, tool-call, usage};
 
     record limits {
         max-turns: u32,
@@ -22,6 +22,7 @@ interface types {
         limits: limits,
         answer-schema: option<string>,
         plan: bool,
+        reasoning-effort: option<string>,
     }
 
     record request {
@@ -68,6 +69,7 @@ interface types {
     record tool-result {
         id: string,
         output: string,
+        blocks: list<content-block>,
         is-error: bool,
     }
 
@@ -79,6 +81,7 @@ interface types {
         plan(string),
         usage(usage),
         delta(delta),
+        checkpoint(list<u8>),
     }
 
     record approval-payload {

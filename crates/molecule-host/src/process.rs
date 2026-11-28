@@ -11,6 +11,16 @@ use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::p2::pipe::MemoryInputPipe;
 use wasmtime_wasi::{I32Exit, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
+
+use crate::hooks::{
+    CommandCapabilities, Control, ControlSource, DefaultGitRemote, DefaultPolicyHook,
+    EmptyControlSource, GitRemote, JobIdentity, PolicyHook, PolicyVerdict, ToolCall, ToolOutput,
+    ToolProvider, ToolSpec,
+};
+use crate::http::{DefaultHttpHandler, HttpHandler, WasiHttpBridge};
 use crate::limits::{Limits, MemoryLimiter};
 use crate::registry::Registry;
 use crate::workspace::Workspace;
@@ -69,6 +79,7 @@ impl git_bindings::molecule::git::remote::Host for CommandStoreState {
             Service::ReceivePack => GitService::ReceivePack,
         };
         let connection = self
+            .context
             .git_remote
             .connect(&url, service)
             .await
@@ -133,13 +144,65 @@ impl wasmtime::component::HasData for CommandStoreState {
     type Data<'a> = &'a mut Self;
 }
 
-fn add_command_imports(linker: &mut Linker<CommandStoreState>) -> anyhow::Result<()> {
+/// Host hooks and capability policy propagated to command components (and any
+/// nested commands spawned by `bash`).
+#[derive(Clone)]
+pub struct CommandHostContext {
+    pub git_remote: Arc<dyn GitRemote>,
+    pub http_handler: Arc<dyn HttpHandler>,
+    pub tool_provider: Option<Arc<dyn ToolProvider>>,
+    pub policy_hook: Arc<dyn PolicyHook>,
+    pub control_source: Arc<dyn ControlSource>,
+    pub job_identity: Option<JobIdentity>,
+    pub command_capabilities: HashMap<String, CommandCapabilities>,
+}
+
+impl Default for CommandHostContext {
+    fn default() -> Self {
+        Self {
+            git_remote: Arc::new(DefaultGitRemote),
+            http_handler: Arc::new(DefaultHttpHandler),
+            tool_provider: None,
+            policy_hook: Arc::new(DefaultPolicyHook),
+            control_source: Arc::new(EmptyControlSource),
+            job_identity: None,
+            command_capabilities: HashMap::new(),
+        }
+    }
+}
+
+impl CommandHostContext {
+    pub fn capabilities_for(&self, command: &str) -> CommandCapabilities {
+        self.command_capabilities
+            .get(command)
+            .copied()
+            .unwrap_or_else(|| CommandCapabilities::default_for(command))
+    }
+}
+
+fn add_command_imports(
+    linker: &mut Linker<CommandStoreState>,
+    caps: CommandCapabilities,
+) -> anyhow::Result<()> {
     crate::linker::add_wasi_to_linker(linker)?;
-    // The git command imports its resource even when executing local porcelain.
-    git_bindings::molecule::git::remote::add_to_linker::<_, CommandStoreState>(linker, |s| s)?;
-    // A command component may run other commands; the same store data serves
-    // the child resource, so a script's non-builtins stay wasm components.
-    spawn_bindings::molecule::process::spawn::add_to_linker::<_, CommandStoreState>(linker, |s| s)?;
+    if caps.git_remote {
+        git_bindings::molecule::git::remote::add_to_linker::<_, CommandStoreState>(linker, |s| s)?;
+    }
+    if caps.process_spawn {
+        spawn_bindings::molecule::process::spawn::add_to_linker::<_, CommandStoreState>(
+            linker,
+            |s| s,
+        )?;
+    }
+    if caps.tools_call {
+        crate::bindings::molecule::tools::call::add_to_linker::<_, CommandStoreState>(
+            linker,
+            |s| s,
+        )?;
+    }
+    if caps.http_outgoing {
+        wasmtime_wasi_http::p2::add_only_http_to_linker_async(linker)?;
+    }
     Ok(())
 }
 
@@ -182,11 +245,15 @@ pub struct CommandOutput {
     pub code: i32,
 }
 
+static CMD_TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
 struct CommandStoreState {
     ctx: WasiCtx,
+    http_ctx: WasiHttpCtx,
+    http_bridge: WasiHttpBridge,
     table: ResourceTable,
     limiter: MemoryLimiter,
-    git_remote: Arc<dyn crate::hooks::GitRemote>,
+    context: CommandHostContext,
     /// Where a child command comes from: the same registry, workspace and
     /// skills preopen this command was given.
     registry: Registry,
@@ -227,6 +294,91 @@ impl WasiView for CommandStoreState {
     }
 }
 
+impl WasiHttpView for CommandStoreState {
+    fn http(&mut self) -> WasiHttpCtxView<'_> {
+        WasiHttpCtxView {
+            ctx: &mut self.http_ctx,
+            table: &mut self.table,
+            hooks: &mut self.http_bridge,
+        }
+    }
+}
+
+impl crate::bindings::molecule::tools::call::Host for CommandStoreState {
+    async fn list(&mut self) -> Vec<ToolSpec> {
+        if let Some(provider) = &self.context.tool_provider {
+            provider.list().await.unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
+    async fn invoke(&mut self, name: String, args_json: String) -> Result<ToolOutput, String> {
+        let Some(provider) = &self.context.tool_provider else {
+            return Err("tool provider not configured".to_string());
+        };
+        let call_id = format!(
+            "cmd-tool-{}",
+            CMD_TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let call = ToolCall {
+            id: call_id,
+            name: name.clone(),
+            args_json: args_json.clone(),
+        };
+        let verdict = self
+            .context
+            .policy_hook
+            .check_for_job(&call, self.context.job_identity.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+        match verdict {
+            PolicyVerdict::Allow => {}
+            PolicyVerdict::Deny(reason) => {
+                return Err(format!("policy denied tool `{name}`: {reason}"));
+            }
+            PolicyVerdict::Ask(approval_id) => loop {
+                if Instant::now() >= self.deadline_at {
+                    return Err(format!(
+                        "approval `{approval_id}` for tool `{name}` timed out"
+                    ));
+                }
+                let controls = self
+                    .context
+                    .control_source
+                    .poll_for_job(self.context.job_identity.clone())
+                    .await;
+                let mut decided = None;
+                for ctrl in controls {
+                    match ctrl {
+                        Control::Approval(a) if a.id == approval_id => {
+                            decided = Some(a.approved);
+                            break;
+                        }
+                        Control::Cancel(reason) => {
+                            return Err(format!("canceled while awaiting approval: {reason}"));
+                        }
+                        _ => {}
+                    }
+                }
+                match decided {
+                    Some(true) => break,
+                    Some(false) => {
+                        return Err(format!(
+                            "approval denied for tool `{name}` (id `{approval_id}`)"
+                        ));
+                    }
+                    None => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                }
+            },
+        }
+        provider
+            .invoke_rich(name, args_json)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+}
+
 impl spawn_bindings::molecule::process::spawn::Host for CommandStoreState {
     async fn spawn(
         &mut self,
@@ -263,7 +415,7 @@ impl spawn_bindings::molecule::process::spawn::Host for CommandStoreState {
             &spec,
             &limits,
             self.skills_dir.as_deref(),
-            self.git_remote.clone(),
+            self.context.clone(),
             self.depth + 1,
         );
         let resource = self
@@ -402,6 +554,28 @@ pub async fn run_command_with_git_remote(
     output_cap: usize,
     git_remote: Arc<dyn crate::hooks::GitRemote>,
 ) -> anyhow::Result<CommandOutput> {
+    let context = CommandHostContext {
+        git_remote,
+        ..CommandHostContext::default()
+    };
+    run_command_with_context(
+        registry, workspace, spec, limits, skills_dir, output_cap, context,
+    )
+    .await
+}
+
+/// Run a command with an explicit [`CommandHostContext`] carrying hooks and
+/// per-command capabilities.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_command_with_context(
+    registry: &Registry,
+    workspace: &Workspace,
+    spec: &CommandSpec,
+    limits: &Limits,
+    skills_dir: Option<&Path>,
+    output_cap: usize,
+    context: CommandHostContext,
+) -> anyhow::Result<CommandOutput> {
     let component = match registry.get(&spec.name) {
         Some(c) => c,
         None => {
@@ -445,12 +619,16 @@ pub async fn run_command_with_git_remote(
     effective_ws.apply_to_wasi(&mut builder)?;
     preopen_cwd(&effective_ws, &spec.cwd, &mut builder)?;
 
+    let caps = context.capabilities_for(&spec.name);
     let wasi_ctx = builder.build();
+    let http_bridge = WasiHttpBridge::new(context.http_handler.clone());
     let state = CommandStoreState {
         ctx: wasi_ctx,
+        http_ctx: WasiHttpCtx::new(),
+        http_bridge,
         table: ResourceTable::new(),
         limiter: MemoryLimiter::new(limits.memory_bytes),
-        git_remote,
+        context,
         registry: registry.clone(),
         workspace: effective_ws.clone(),
         skills_dir: effective_skills.map(Path::to_path_buf),
@@ -464,7 +642,7 @@ pub async fn run_command_with_git_remote(
     set_command_deadline(&mut store, limits);
 
     let mut linker = Linker::<CommandStoreState>::new(registry.engine());
-    add_command_imports(&mut linker)?;
+    add_command_imports(&mut linker, caps)?;
 
     let command =
         wasmtime_wasi::p2::bindings::Command::instantiate_async(&mut store, component, &linker)
@@ -770,11 +948,17 @@ fn preopen_cwd(
     cwd: &str,
     builder: &mut WasiCtxBuilder,
 ) -> anyhow::Result<()> {
-    let rel = match cwd.trim_end_matches('/') {
-        "/work" => "",
-        other => other.strip_prefix("/work/").ok_or_else(|| {
-            anyhow::anyhow!("cwd `{cwd}` is outside the workspace: it must be /work or /work/<rel>")
-        })?,
+    let trimmed = cwd.trim_end_matches('/');
+    let rel = if trimmed == "/work" || (workspace.alias_workspace() && trimmed == "/workspace") {
+        ""
+    } else if let Some(rest) = trimmed.strip_prefix("/work/") {
+        rest
+    } else if workspace.alias_workspace()
+        && let Some(rest) = trimmed.strip_prefix("/workspace/")
+    {
+        rest
+    } else {
+        anyhow::bail!("cwd `{cwd}` is outside the workspace: it must be /work or /work/<rel>");
     };
     if rel
         .split('/')
@@ -821,7 +1005,23 @@ pub fn spawn_command_with_git_remote(
     skills_dir: Option<&Path>,
     git_remote: Arc<dyn crate::hooks::GitRemote>,
 ) -> ChildProcess {
-    spawn_command_at_depth(registry, workspace, spec, limits, skills_dir, git_remote, 0)
+    let context = CommandHostContext {
+        git_remote,
+        ..CommandHostContext::default()
+    };
+    spawn_command_with_context(registry, workspace, spec, limits, skills_dir, context)
+}
+
+/// Spawn a command with an explicit [`CommandHostContext`].
+pub fn spawn_command_with_context(
+    registry: &Registry,
+    workspace: &Workspace,
+    spec: &CommandSpec,
+    limits: &Limits,
+    skills_dir: Option<&Path>,
+    context: CommandHostContext,
+) -> ChildProcess {
+    spawn_command_at_depth(registry, workspace, spec, limits, skills_dir, context, 0)
 }
 
 /// Prepare a command without executing it until `ChildProcess::start`.
@@ -833,7 +1033,24 @@ pub fn prepare_command_with_git_remote(
     skills_dir: Option<&Path>,
     git_remote: Arc<dyn crate::hooks::GitRemote>,
 ) -> ChildProcess {
-    prepare_command_at_depth(registry, workspace, spec, limits, skills_dir, git_remote, 0)
+    let context = CommandHostContext {
+        git_remote,
+        ..CommandHostContext::default()
+    };
+    prepare_command_with_context(registry, workspace, spec, limits, skills_dir, context)
+}
+
+/// Prepare a command with an explicit [`CommandHostContext`] without executing
+/// it until `ChildProcess::start`.
+pub fn prepare_command_with_context(
+    registry: &Registry,
+    workspace: &Workspace,
+    spec: &CommandSpec,
+    limits: &Limits,
+    skills_dir: Option<&Path>,
+    context: CommandHostContext,
+) -> ChildProcess {
+    prepare_command_at_depth(registry, workspace, spec, limits, skills_dir, context, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -843,11 +1060,11 @@ fn spawn_command_at_depth(
     spec: &CommandSpec,
     limits: &Limits,
     skills_dir: Option<&Path>,
-    git_remote: Arc<dyn crate::hooks::GitRemote>,
+    context: CommandHostContext,
     depth: u32,
 ) -> ChildProcess {
     let mut child = prepare_command_at_depth(
-        registry, workspace, spec, limits, skills_dir, git_remote, depth,
+        registry, workspace, spec, limits, skills_dir, context, depth,
     );
     child.start();
     child
@@ -863,7 +1080,7 @@ fn prepare_command_at_depth(
     spec: &CommandSpec,
     limits: &Limits,
     skills_dir: Option<&Path>,
-    git_remote: Arc<dyn crate::hooks::GitRemote>,
+    context: CommandHostContext,
     depth: u32,
 ) -> ChildProcess {
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
@@ -935,12 +1152,16 @@ fn prepare_command_at_depth(
             return 1;
         }
 
+        let caps = context.capabilities_for(&spec.name);
         let wasi_ctx = builder.build();
+        let http_bridge = WasiHttpBridge::new(context.http_handler.clone());
         let state = CommandStoreState {
             ctx: wasi_ctx,
+            http_ctx: WasiHttpCtx::new(),
+            http_bridge,
             table: ResourceTable::new(),
             limiter: MemoryLimiter::new(limits.memory_bytes),
-            git_remote,
+            context,
             registry: registry.clone(),
             workspace: effective_ws.clone(),
             skills_dir: effective_skills_dir,
@@ -954,7 +1175,7 @@ fn prepare_command_at_depth(
         set_command_deadline(&mut store, &limits);
 
         let mut linker = Linker::<CommandStoreState>::new(&engine);
-        if let Err(e) = add_command_imports(&mut linker) {
+        if let Err(e) = add_command_imports(&mut linker, caps) {
             let mut msg = format!("linker error: {e}\n").into_bytes();
             msg.truncate(16 * 1024);
             if sender.try_send(OutputChunk::Stderr(msg)).is_err() {

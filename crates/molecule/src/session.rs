@@ -92,6 +92,7 @@ mod tests {
                 Message::User("find the bug".to_string()),
                 Message::Assistant {
                     text: "looking".to_string(),
+                    reasoning: None,
                     tool_calls: Vec::new(),
                 },
             ],

@@ -53,14 +53,31 @@ const EVENT_QUEUE_CAPACITY: usize = 256;
 const EVENT_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bytes an event occupies in the forwarding queue, used against `EVENT_QUEUE_MAX_BYTES`.
+fn content_block_bytes(block: &crate::hooks::ContentBlock) -> usize {
+    match block {
+        crate::hooks::ContentBlock::Text(s) => s.len(),
+        crate::hooks::ContentBlock::Image(i) => i.mime_type.len() + i.data_base64.len(),
+        crate::hooks::ContentBlock::Audio(a) => a.mime_type.len() + a.data_base64.len(),
+        crate::hooks::ContentBlock::ResourceLink(r) => {
+            r.uri.len()
+                + r.name.as_deref().map_or(0, str::len)
+                + r.mime_type.as_deref().map_or(0, str::len)
+                + r.description.as_deref().map_or(0, str::len)
+        }
+    }
+}
+
 fn event_payload_bytes(event: &Event) -> usize {
     match event {
         Event::Text(t) | Event::Reasoning(t) => t.msg.len() + t.text.len(),
         Event::ToolCall(c) => c.id.len() + c.name.len() + c.args_json.len(),
-        Event::ToolResult(r) => r.id.len() + r.output.len(),
+        Event::ToolResult(r) => {
+            r.id.len() + r.output.len() + r.blocks.iter().map(content_block_bytes).sum::<usize>()
+        }
         Event::Plan(p) => p.len(),
         Event::Usage(_) => 0,
         Event::Delta(d) => d.msg.len() + d.text.len(),
+        Event::Checkpoint(bytes) => bytes.len(),
     }
 }
 

@@ -48,6 +48,7 @@ fn request_with_schema(
             },
             answer_schema: answer_schema.map(str::to_string),
             plan: false,
+            reasoning_effort: None,
         },
         session: None,
     }

@@ -1,10 +1,37 @@
 package molecule:model@0.1.0;
 
 interface types {
+    record image-block {
+        mime-type: string,
+        data-base64: string,
+    }
+
+    record audio-block {
+        mime-type: string,
+        data-base64: string,
+    }
+
+    record resource-link-block {
+        uri: string,
+        name: option<string>,
+        mime-type: option<string>,
+        description: option<string>,
+    }
+
+    variant content-block {
+        text(string),
+        image(image-block),
+        audio(audio-block),
+        resource-link(resource-link-block),
+    }
+
     record tool-spec {
         name: string,
+        title: option<string>,
         description: string,
         parameters-json: string,
+        output-schema-json: option<string>,
+        annotations-json: option<string>,
     }
 
     record tool-call {
@@ -23,6 +50,7 @@ interface types {
     record message {
         role: role,
         content: string,
+        blocks: list<content-block>,
         reasoning: option<string>,
         tool-calls: list<tool-call>,
         tool-call-id: option<string>,
@@ -42,6 +70,7 @@ interface chat {
         tools: list<tool-spec>,
         max-tokens: option<u32>,
         tool-choice: tool-choice,
+        reasoning-effort: option<string>,
     }
 
     enum tool-choice {

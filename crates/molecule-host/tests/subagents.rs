@@ -39,6 +39,7 @@ fn request(input: &str, spawn_depth_remaining: u32) -> RunRequest {
             },
             answer_schema: None,
             plan: false,
+            reasoning_effort: None,
         },
         session: None,
     }
