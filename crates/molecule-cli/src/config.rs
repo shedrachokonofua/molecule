@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use molecule_mcp::{McpCredential, McpServerConfig};
+
 use crate::git::GitRemotePolicy;
 
 /// Model settings shared by the config file and the flags.
@@ -41,6 +43,12 @@ impl Default for Subagents {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitRemotes {
     pub policies: Vec<GitRemotePolicy>,
+}
+
+/// Resolved `[[mcp]]` servers from the config file.
+#[derive(Debug, Clone, Default)]
+pub struct McpServers {
+    pub servers: Vec<McpServerConfig>,
 }
 
 /// The model dialect spoken at `url`.
@@ -111,6 +119,23 @@ struct GitFile {
     remotes: Vec<GitRemoteFile>,
 }
 
+/// One `[[mcp]]` Streamable HTTP MCP server entry as written in the config file.
+/// Credentials are read from the host environment (`token_env`) and never stored
+/// inline in the config file.
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+struct McpServerFile {
+    name: String,
+    url: String,
+    #[serde(default)]
+    token_env: Option<String>,
+    #[serde(default)]
+    header: Option<String>,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+}
+
 /// The whole config file. `components` and `action_space` sit at the top
 /// level: they are about the run, not the model.
 #[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -121,6 +146,8 @@ struct ConfigFile {
     subagents: SubagentsFile,
     #[serde(default)]
     git: GitFile,
+    #[serde(default)]
+    mcp: Vec<McpServerFile>,
     components: Option<PathBuf>,
     action_space: Option<String>,
 }
@@ -284,6 +311,60 @@ fn validate_url_prefix(prefix: &str) -> anyhow::Result<()> {
 
 /// Parses the config file at `path`, or the user default when `path` is
 /// `None` and that file exists. `None` means there is no file to apply.
+impl McpServers {
+    /// Loads `[[mcp]]` Streamable HTTP MCP server entries from `path` (or the
+    /// default config file). A configured `token_env` that is unset is an error
+    /// rather than silently sending an unauthenticated request.
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        let Some(file) = read_file(path)? else {
+            return Ok(Self::default());
+        };
+        let mut servers = Vec::with_capacity(file.mcp.len());
+        for entry in file.mcp {
+            anyhow::ensure!(
+                !entry.name.is_empty() && !entry.name.contains("__"),
+                "mcp server name {:?} must be non-empty and must not contain `__`",
+                entry.name
+            );
+            let upstream = url::Url::parse(&entry.url).map_err(|e| {
+                anyhow::anyhow!("mcp server {:?} url {:?}: {e}", entry.name, entry.url)
+            })?;
+            anyhow::ensure!(
+                matches!(upstream.scheme(), "http" | "https"),
+                "mcp server {:?} url must use http or https",
+                entry.name
+            );
+            let credential = match entry.token_env {
+                Some(var) => {
+                    let value = std::env::var(&var).map_err(|e| {
+                        anyhow::anyhow!("mcp server {:?} token_env {var}: {e}", entry.name)
+                    })?;
+                    let header = entry.header.unwrap_or_else(|| "Authorization".to_owned());
+                    let prefix = match entry.prefix {
+                        Some(p) => p,
+                        None if header.eq_ignore_ascii_case("authorization") => {
+                            "Bearer ".to_owned()
+                        }
+                        None => String::new(),
+                    };
+                    Some(McpCredential {
+                        header,
+                        value: format!("{prefix}{value}"),
+                    })
+                }
+                None => None,
+            };
+            servers.push(McpServerConfig {
+                name: entry.name,
+                upstream,
+                credential,
+                allowed_tools: entry.tools,
+            });
+        }
+        Ok(Self { servers })
+    }
+}
+
 fn read_file(path: Option<&Path>) -> anyhow::Result<Option<ConfigFile>> {
     let path = match path {
         Some(p) => p.to_path_buf(),
@@ -524,5 +605,36 @@ mod tests {
             Some(dirs::home_dir().unwrap().join("comp"))
         );
         assert_eq!(settings.action_space.as_deref(), Some("tools"));
+    }
+
+    #[test]
+    fn test_mcp_servers_resolve_token_env_and_tools_allowlist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let var = "MOLECULE_TEST_MCP_TOKEN_CFG";
+        // SAFETY: unique test env var not read by other tests.
+        unsafe { std::env::set_var(var, "secret-tok") };
+        let path = write_config(
+            dir.path(),
+            r#"
+[[mcp]]
+name = "docs"
+url = "https://mcp.example.com/mcp"
+token_env = "MOLECULE_TEST_MCP_TOKEN_CFG"
+tools = ["search_*", "get_doc"]
+"#,
+        );
+        let loaded = McpServers::load(Some(&path)).unwrap();
+        assert_eq!(loaded.servers.len(), 1);
+        let s = &loaded.servers[0];
+        assert_eq!(s.name, "docs");
+        assert_eq!(s.upstream.as_str(), "https://mcp.example.com/mcp");
+        assert_eq!(
+            s.allowed_tools.as_deref(),
+            Some(&["search_*".to_owned(), "get_doc".to_owned()][..])
+        );
+        let cred = s.credential.as_ref().expect("credential");
+        assert_eq!(cred.header, "Authorization");
+        assert_eq!(cred.value, "Bearer secret-tok");
+        unsafe { std::env::remove_var(var) };
     }
 }

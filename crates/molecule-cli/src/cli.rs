@@ -15,16 +15,20 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use clap::Parser;
 use molecule_host::hooks::{
-    ActionSpace, AgentConfig, AgentLimits, Control, ControlSource, Event, HostConfig, PolicyHook,
-    PolicyVerdict, RunRequest, SessionStore, SpawnPolicy, Status, ToolCall,
+    ActionSpace, AgentConfig, AgentLimits, CommandCapabilities, Control, ControlSource, Event,
+    HostConfig, PolicyHook, PolicyVerdict, RunRequest, SessionStore, SpawnPolicy, Status, ToolCall,
 };
+use molecule_host::http::DefaultHttpHandler;
 use molecule_host::limits::Limits;
 use molecule_host::registry::Registry;
 use molecule_host::run::Host;
 use molecule_host::workspace::{Workspace, WorkspaceMode};
+use molecule_mcp::{
+    CodeModeContext, McpScope, McpToolCache, McpToolProvider, SharedMcpTools, StaticServerSource,
+};
 
 use crate::components::AGENT;
-use crate::config::{GitRemotes, ModelConfig, RunSettings, Subagents};
+use crate::config::{GitRemotes, McpServers, ModelConfig, RunSettings, Subagents};
 use crate::git::HttpGitRemote;
 use crate::sessions::Sessions;
 
@@ -208,6 +212,7 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
     let mut model = ModelConfig::load(args.config.as_deref())?;
     let subagents = Subagents::load(args.config.as_deref())?;
     let git_remotes = GitRemotes::load(args.config.as_deref())?;
+    let mcp_servers = McpServers::load(args.config.as_deref())?;
     let settings = RunSettings::load(args.config.as_deref())?;
     model.override_with(
         args.model.clone(),
@@ -256,15 +261,17 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
         interrupt: interrupt.clone(),
     });
 
-    let config = HostConfig::new(registry)
-        .limits(Limits {
-            epoch_deadline: std::time::Duration::from_secs(900),
-            memory_bytes: 1024 * 1024 * 1024,
-        })
+    let limits = Limits {
+        epoch_deadline: std::time::Duration::from_secs(900),
+        memory_bytes: 1024 * 1024 * 1024,
+    };
+    let policy: Arc<dyn PolicyHook> = Arc::new(Allow);
+    let mut config = HostConfig::new(registry.clone())
+        .limits(limits)
         .model_provider(provider)
         .event_sink(Arc::new(StderrSink::default()))
-        .control_source(control)
-        .policy_hook(Arc::new(Allow))
+        .control_source(control.clone())
+        .policy_hook(policy.clone())
         .spawn_policy(SpawnPolicy {
             max_depth: subagents.max_depth,
             max_concurrency: subagents.max_concurrency,
@@ -273,6 +280,41 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
             crate::git::client()?,
             git_remotes.policies,
         )));
+    if !mcp_servers.servers.is_empty() {
+        let mcp = Arc::new(
+            McpToolProvider::new(
+                Arc::new(StaticServerSource::new(mcp_servers.servers)),
+                McpScope::default(),
+                Arc::new(McpToolCache::default()),
+            )
+            .with_skills_dir(args.skills.clone()),
+        );
+        let code_mode = registry.get("js").is_some().then(|| CodeModeContext {
+            registry: registry.clone(),
+            work_dir: workspace_dir.clone(),
+            extra_mounts: Vec::new(),
+            env: Vec::new(),
+            limits,
+            policy: policy.clone(),
+            control: control.clone(),
+            http_handler: Arc::new(DefaultHttpHandler),
+            workspace_alias: false,
+        });
+        let progress_cb = Arc::new(|ev: molecule_mcp::ProgressEvent| {
+            eprintln!("[{}] {}", ev.source, ev.text);
+        });
+        mcp.set_turn_context(Some(progress_cb), None, code_mode, None);
+        config = config.tool_provider(Arc::new(SharedMcpTools(mcp)));
+        for cmd in ["js", "bun", "node", "tool"] {
+            config = config.command_capability(
+                cmd,
+                CommandCapabilities {
+                    tools_call: true,
+                    ..CommandCapabilities::default()
+                },
+            );
+        }
+    }
     let host = Host::new(config);
 
     let workspace = match &args.skills {

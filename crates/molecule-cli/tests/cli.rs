@@ -43,11 +43,26 @@ fn molecule(home: &Path) -> Command {
     ] {
         cmd.env_remove(var);
     }
-    cmd.env(
-        "XDG_CACHE_HOME",
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join("molecule-test-cache"),
-    );
+    cmd.env("XDG_CACHE_HOME", shared_test_cache());
     cmd
+}
+
+/// Returns the shared `XDG_CACHE_HOME` for CLI tests after pre-compiling the
+/// components into `$XDG_CACHE_HOME/molecule/compiled` once per test binary,
+/// preventing parallel CLI tests from racing to cold-compile large `.wasm`
+/// components simultaneously.
+fn shared_test_cache() -> PathBuf {
+    static WARMED: std::sync::Once = std::sync::Once::new();
+    let cache_root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("molecule-test-cache");
+    WARMED.call_once(|| {
+        if let Some(components) = components_dir()
+            && components.is_dir()
+        {
+            let compiled = cache_root.join("molecule").join("compiled");
+            let _ = molecule_host::registry::Registry::load_cached(&components, Some(&compiled));
+        }
+    });
+    cache_root
 }
 
 fn stdout(out: &Output) -> String {

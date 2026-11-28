@@ -76,6 +76,9 @@ test:
     - cargo test --workspace
 
 components:
+  # Building StarlingMonkey + CPython + WASI-SDK components plus running the
+  # full component test suite can exceed the 1h default on busy runners.
+  timeout: 2h
   # The pinned componentize-py v0.25.1 binary requires GLIBC_2.39; bookworm ships 2.36.
   image: rust:1.99.0-trixie@sha256:81015672d6939b0265f09adf96d5de125482bb1330106076956b0518e74edc90
   needs:

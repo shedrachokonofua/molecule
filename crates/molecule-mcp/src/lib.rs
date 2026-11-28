@@ -1,0 +1,27 @@
+//! Reusable MCP `2025-11-25` + `2026-07-28` client, runner-wide tool & skill
+//! cache, protocol extensions (Tasks, MRTR/Elicitation, Events, Skills,
+//! Resources, Prompts), and harness-side JS Code Mode [`molecule_host::hooks::ToolProvider`]
+//! for Molecule embedders (`molecule-cli`, `daimyo-molecule`, or custom hosts).
+#![warn(missing_docs)]
+
+pub mod cache;
+pub mod client;
+pub mod ext;
+
+pub use rmcp;
+
+pub use cache::{
+    CacheLookup, MCP_SKILL_FILES_CAPACITY, MCP_SKILL_FILES_MAX_BYTES, MCP_TOOLS_CAPACITY,
+    MCP_TOOLS_TTL, McpCacheKey, McpScope, McpSkillCache, McpToolCache, SubscriptionClaim,
+};
+pub use client::{
+    CallInterceptor, CodeModeContext, CommandMcpTools, ElicitationCallback, GrantedTool,
+    MCP_CALL_TIMEOUT, MCP_CLIENT_IDLE, MCP_DIRECT_MAX, MCP_PREFIX, McpCredential, McpServerConfig,
+    McpToolProvider, MetaToolNames, ProgressCallback, ProgressEvent, ServerSource, SharedMcpTools,
+    StaticServerSource, split_mcp_name, unwrap_call_tool,
+};
+pub use ext::{
+    EVENTS_EXTENSION_ID, EventChannel, EventsListResult, EventsPollResult, McpEvent, McpEventHub,
+    PendingElicitation, PendingMrtr, TASKS_EXTENSION_ID, build_elicitation_response, glob_matches,
+    materialize_mcp_skill, rmcp_result_to_tool_output,
+};

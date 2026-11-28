@@ -1,0 +1,2758 @@
+//! MCP `2025-11-25` + `2026-07-28` Streamable HTTP client, [`ToolProvider`],
+//! and harness-side JS/TS Code Mode runner.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::future::Either;
+use molecule_host::hooks::{
+    CommandCapabilities, ControlSource, PolicyHook, ToolOutput, ToolProvider, ToolSpec,
+};
+use molecule_host::http::HttpHandler;
+use molecule_host::limits::Limits;
+use molecule_host::process::{CommandHostContext, CommandSpec, run_command_with_context};
+use molecule_host::registry::Registry;
+use molecule_host::workspace::{ExtraMount, Workspace, WorkspaceMode};
+use rmcp::model::{
+    CacheScope, CallToolRequestParams, CallToolResponse, CancelTaskParams, ClientCapabilities,
+    ClientConfig, ClientRequest, CustomRequest, ElicitRequestParams, ElicitationCapability,
+    ExtensionCapabilities, FormElicitationCapability, GetPromptRequestParams,
+    GetSkillRequestParams, GetTaskParams, InputRequest, InputResponses, ProtocolVersion,
+    ReadResourceRequestParams, RequestParamsMeta, ResourceContents, SKILLS_EXTENSION_ID,
+    ServerCapabilities, ServerNotification, SkillResources, SubscriptionFilter, TaskPayload,
+    UrlElicitationCapability,
+};
+use rmcp::service::{NotificationContext, RoleClient};
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClient, StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
+    StreamableHttpError, StreamableHttpPostResponse,
+};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use crate::cache::{CacheLookup, MCP_TOOLS_TTL, McpCacheKey, McpScope, McpToolCache};
+use crate::ext::{
+    EVENTS_EXTENSION_ID, EventsListResult, EventsPollResult, McpEvent, McpEventHub,
+    PendingElicitation, PendingMrtr, TASKS_EXTENSION_ID, build_elicitation_response, glob_matches,
+    materialize_mcp_skill, rmcp_result_to_tool_output,
+};
+
+/// Prefix of direct MCP tool names exposed to the agent (`mcp__<server>__<tool>`).
+pub const MCP_PREFIX: &str = "mcp__";
+
+/// Maximum tools returned directly with full JSON Schemas before switching to
+/// on-demand `search_tools` + `call_tool`.
+pub const MCP_DIRECT_MAX: usize = 24;
+
+/// Maximum tools returned by one `search_tools` query.
+const MCP_SEARCH_MAX: usize = 12;
+
+/// Approval-safe timeout for remote MCP `tools/call` (65 minutes).
+pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
+
+/// Default idle timeout before closing an unused MCP HTTP session.
+pub const MCP_CLIENT_IDLE: Duration = Duration::from_secs(60);
+
+/// Timeout for background stale-while-revalidate refreshes.
+const MCP_REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default poll interval for MCP Tasks when the server omits `pollInterval`.
+const MCP_TASK_DEFAULT_POLL: Duration = Duration::from_millis(500);
+
+/// Maximum poll interval for MCP Tasks.
+const MCP_TASK_MAX_POLL: Duration = Duration::from_secs(5);
+
+/// Maximum automatic MRTR rounds (e.g. `roots/list`) per tool call.
+const DEFAULT_MRTR_MAX_ROUNDS: usize = 8;
+
+/// Maximum stdout/stderr bytes captured from a Code Mode JS run.
+const CODE_MODE_OUTPUT_CAP: usize = 256 * 1024;
+
+// ---------------------------------------------------------------------------
+// Configuration, ServerSource & Pluggable Embedder Hooks
+// ---------------------------------------------------------------------------
+
+/// Authentication header sent to an MCP server; redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpCredential {
+    /// HTTP header name (e.g. `"authorization"` or `"x-api-key"`).
+    pub header: String,
+    /// Full header value (e.g. `"Bearer tok"`).
+    pub value: String,
+}
+
+impl std::fmt::Debug for McpCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpCredential")
+            .field("header", &self.header)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Configuration for one MCP Streamable HTTP server.
+#[derive(Clone, Debug)]
+pub struct McpServerConfig {
+    /// Server alias used in `mcp__<name>__<tool>`.
+    pub name: String,
+    /// Streamable HTTP endpoint URL.
+    pub upstream: url::Url,
+    /// Optional authentication header.
+    pub credential: Option<McpCredential>,
+    /// Optional glob allowlist of tool names (`None` allows all server tools).
+    pub allowed_tools: Option<Vec<String>>,
+}
+
+/// Dynamic source of MCP servers and tool-visibility rules.
+///
+/// Standalone embedders can use [`StaticServerSource`]; multi-tenant platforms
+/// (such as Daimyo) implement this over live rotatable grants and policy gates.
+pub trait ServerSource: Send + Sync {
+    /// Currently configured MCP servers in deterministic priority order.
+    fn servers(&self) -> Vec<McpServerConfig>;
+
+    /// Whether `tool` on `server` is visible and callable.
+    fn is_tool_allowed(&self, server: &str, tool: &str) -> bool {
+        self.servers().into_iter().any(|srv| {
+            srv.name == server
+                && srv
+                    .allowed_tools
+                    .as_ref()
+                    .is_none_or(|patterns| patterns.iter().any(|p| glob_matches(p, tool)))
+        })
+    }
+
+    /// Optional per-tool schema transformation before listing (e.g. advertising
+    /// file-transfer rules). Defaults to identity.
+    fn transform_tool(&self, _server: &str, tool: rmcp::model::Tool) -> rmcp::model::Tool {
+        tool
+    }
+}
+
+/// Static [`ServerSource`] backed by a fixed server list.
+#[derive(Clone, Debug, Default)]
+pub struct StaticServerSource {
+    servers: Vec<McpServerConfig>,
+}
+
+impl StaticServerSource {
+    /// Creates a static source from `servers`.
+    pub fn new(servers: Vec<McpServerConfig>) -> Self {
+        Self { servers }
+    }
+}
+
+impl ServerSource for StaticServerSource {
+    fn servers(&self) -> Vec<McpServerConfig> {
+        self.servers.clone()
+    }
+}
+
+/// Optional host-side interceptor invoked before sending `tools/call` to a
+/// remote MCP server (e.g. brokering `$file`/`$out` binary transfers directly).
+#[async_trait::async_trait]
+pub trait CallInterceptor: Send + Sync {
+    /// Returns `Ok(Some(output))` to short-circuit the remote MCP call, or
+    /// `Ok(None)` to proceed normally.
+    async fn intercept(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: &rmcp::model::JsonObject,
+        traceparent: Option<&str>,
+    ) -> anyhow::Result<Option<ToolOutput>>;
+}
+
+/// Live progress text emitted by MCP `notifications/progress` or task updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgressEvent {
+    /// Source identifier (e.g. `"mcp:server"` or `"mcp-task:id"`).
+    pub source: String,
+    /// Human-readable progress line.
+    pub text: String,
+}
+
+/// Callback receiving live MCP progress notifications.
+pub type ProgressCallback = Arc<dyn Fn(ProgressEvent) + Send + Sync>;
+
+/// Callback notified when an MCP tool or task pauses awaiting human elicitation.
+pub type ElicitationCallback = Arc<dyn Fn(PendingMrtr) + Send + Sync>;
+
+/// Names of the built-in MCP meta-tools exposed by [`McpToolProvider`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaToolNames {
+    /// On-demand tool search (`mcp__<ns>__search_tools`).
+    pub search_tools: String,
+    /// On-demand tool invocation (`mcp__<ns>__call_tool`).
+    pub call_tool: String,
+    /// Lazy `resources/list` + `resources/read` (`mcp__<ns>__mcp_resources`).
+    pub resources: String,
+    /// Lazy `prompts/list` + `prompts/get` (`mcp__<ns>__mcp_prompts`).
+    pub prompts: String,
+    /// SEP-3415 `events/*` (`mcp__<ns>__mcp_events`).
+    pub events: String,
+    /// SEP-2640 `skills/*` (`mcp__<ns>__mcp_skills`).
+    pub skills: String,
+    /// Harness-side JS/TS Code Mode (`mcp__<ns>__code_mode`).
+    pub code_mode: String,
+}
+
+impl MetaToolNames {
+    /// Builds standard `mcp__<namespace>__*` names (e.g. `"molecule"` or `"daimyo"`).
+    pub fn with_namespace(namespace: &str) -> Self {
+        Self {
+            search_tools: format!("{MCP_PREFIX}{namespace}__search_tools"),
+            call_tool: format!("{MCP_PREFIX}{namespace}__call_tool"),
+            resources: format!("{MCP_PREFIX}{namespace}__mcp_resources"),
+            prompts: format!("{MCP_PREFIX}{namespace}__mcp_prompts"),
+            events: format!("{MCP_PREFIX}{namespace}__mcp_events"),
+            skills: format!("{MCP_PREFIX}{namespace}__mcp_skills"),
+            code_mode: format!("{MCP_PREFIX}{namespace}__code_mode"),
+        }
+    }
+
+    /// Whether `name` matches any built-in meta-tool name.
+    pub fn is_meta_tool(&self, name: &str) -> bool {
+        name == self.search_tools
+            || name == self.call_tool
+            || name == self.resources
+            || name == self.prompts
+            || name == self.events
+            || name == self.skills
+            || name == self.code_mode
+    }
+}
+
+impl Default for MetaToolNames {
+    fn default() -> Self {
+        Self::with_namespace("molecule")
+    }
+}
+
+/// Execution context for harness-side JS/TS Code Mode (`js.wasm`).
+#[derive(Clone)]
+pub struct CodeModeContext {
+    /// Compiled command registry containing `js.wasm`.
+    pub registry: Registry,
+    /// Workspace directory mounted read-write at `/work`.
+    pub work_dir: PathBuf,
+    /// Optional additional host mounts (`/memory/...`, `/mnt/...`, etc.).
+    pub extra_mounts: Vec<ExtraMount>,
+    /// Environment variables passed into the sandboxed JS run.
+    pub env: Vec<(String, String)>,
+    /// Memory and epoch time limits for the JS execution.
+    pub limits: Limits,
+    /// Policy hook enforcing tool allowlists, deny rules, and approvals.
+    pub policy: Arc<dyn PolicyHook>,
+    /// Control source delivering approval resolutions and cancels.
+    pub control: Arc<dyn ControlSource>,
+    /// HTTP egress handler for `fetch()` inside Code Mode scripts.
+    pub http_handler: Arc<dyn HttpHandler>,
+    /// Whether to expose `/workspace` as an alias of `/work`.
+    pub workspace_alias: bool,
+}
+
+/// One visible MCP tool paired with its server alias.
+#[derive(Clone, Debug)]
+pub struct GrantedTool {
+    /// Server alias.
+    pub server: String,
+    /// Advertised MCP tool metadata & schemas.
+    pub tool: rmcp::model::Tool,
+}
+
+/// Splits `mcp__<server>__<tool>` into `(server, tool)`.
+pub fn split_mcp_name(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix(MCP_PREFIX)?.split_once("__")
+}
+
+/// Unwraps a `call_tool` meta-tool payload `{server, tool, arguments}` into
+/// `("mcp__<server>__<tool>", args_json)`.
+pub fn unwrap_call_tool(args_json: &str) -> Result<(String, String), String> {
+    #[derive(serde::Deserialize)]
+    struct Call {
+        server: String,
+        tool: String,
+        #[serde(default)]
+        arguments: Value,
+    }
+    let call: Call = serde_json::from_str(args_json).map_err(|error| {
+        format!("call_tool takes {{\"server\", \"tool\", \"arguments\"}}: {error}")
+    })?;
+    if call.server.is_empty() || call.tool.is_empty() {
+        return Err("call_tool needs non-empty server and tool".to_owned());
+    }
+    let arguments = match call.arguments {
+        Value::Null => Value::Object(Default::default()),
+        Value::Object(map) => Value::Object(map),
+        Value::String(text) if text.trim().is_empty() => Value::Object(Default::default()),
+        Value::String(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            _ => return Err("call_tool arguments must be a JSON object".to_owned()),
+        },
+        _ => return Err("call_tool arguments must be a JSON object".to_owned()),
+    };
+    Ok((
+        format!("{MCP_PREFIX}{}__{}", call.server, call.tool),
+        arguments.to_string(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Internal rmcp ClientHandler + Stateless Transport Wrapper + Slot Pooling
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct McpClientHandler {
+    client_name: String,
+    scope: McpScope,
+    server: String,
+    cache: Arc<McpToolCache>,
+    event_hub: Arc<McpEventHub>,
+    progress_cb: Arc<std::sync::Mutex<Option<ProgressCallback>>>,
+}
+
+impl McpClientHandler {
+    fn emit_progress(&self, source: String, text: String) {
+        let cb = self
+            .progress_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = cb {
+            cb(ProgressEvent { source, text });
+        }
+    }
+}
+
+impl rmcp::ClientHandler for McpClientHandler {
+    fn get_info(&self) -> ClientConfig {
+        let mut extensions: ExtensionCapabilities = BTreeMap::new();
+        extensions.insert(TASKS_EXTENSION_ID.to_owned(), Default::default());
+        extensions.insert(SKILLS_EXTENSION_ID.to_owned(), Default::default());
+        extensions.insert(EVENTS_EXTENSION_ID.to_owned(), Default::default());
+        let mut caps = ClientCapabilities::default();
+        caps.elicitation = Some(
+            ElicitationCapability::new()
+                .with_form(FormElicitationCapability::default())
+                .with_url(UrlElicitationCapability::default()),
+        );
+        caps.extensions = Some(extensions);
+        ClientConfig::new(
+            caps,
+            rmcp::model::Implementation::new(self.client_name.clone(), env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        self.cache.invalidate_server(&self.scope, &self.server);
+    }
+
+    async fn on_progress(
+        &self,
+        params: rmcp::model::ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let line = match (&params.message, params.total) {
+            (Some(msg), Some(total)) => {
+                format!("[progress {}/{}] {msg}\n", params.progress, total)
+            }
+            (Some(msg), None) => format!("[progress {}] {msg}\n", params.progress),
+            (None, Some(total)) => format!("[progress {}/{}]\n", params.progress, total),
+            (None, None) => format!("[progress {}]\n", params.progress),
+        };
+        self.emit_progress(format!("mcp:{}", self.server), line);
+    }
+
+    async fn on_task_status(
+        &self,
+        params: rmcp::model::TaskStatusNotificationParams,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        let msg = params
+            .task
+            .task
+            .status_message
+            .as_deref()
+            .unwrap_or_default();
+        self.emit_progress(
+            format!("mcp:{}", self.server),
+            format!(
+                "[task {} {:?}] {}\n",
+                params.task.task.task_id, params.task.task.status, msg
+            ),
+        );
+    }
+
+    async fn on_custom_notification(
+        &self,
+        notification: rmcp::model::CustomNotification,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        if notification.method.starts_with("notifications/events")
+            && let Some(params) = notification.params
+            && let Ok(event) = serde_json::from_value::<McpEvent>(params)
+        {
+            self.event_hub.push(self.server.clone(), event);
+        }
+    }
+}
+
+type RunningMcpClient = rmcp::service::RunningService<RoleClient, McpClientHandler>;
+
+type SseStream = futures::stream::BoxStream<
+    'static,
+    Result<sse_stream::Sse, rmcp::transport::streamable_http_client::SseError>,
+>;
+
+/// Streamable HTTP client wrapper that refuses unprompted standalone `GET`
+/// notification streams (`last_event_id == None`) so idle sessions hold zero
+/// open sockets, while permitting `Last-Event-ID` resumptions and `Peer::listen`.
+#[derive(Clone)]
+struct NoStandaloneStream<C>(C);
+
+impl<C: StreamableHttpClient> StreamableHttpClient for NoStandaloneStream<C> {
+    type Error = C::Error;
+
+    fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: rmcp::model::ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> impl Future<Output = Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>>>
+    + Send
+    + '_ {
+        self.0
+            .post_message(uri, message, session_id, auth_header, custom_headers)
+    }
+
+    fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: rmcp::model::ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> impl Future<Output = Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>>>
+    + Send
+    + '_ {
+        self.0.post_message_with_max_sse_event_size(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            max_sse_event_size,
+        )
+    }
+
+    fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> impl Future<Output = Result<(), StreamableHttpError<Self::Error>>> + Send + '_ {
+        self.0
+            .delete_session(uri, session_id, auth_header, custom_headers)
+    }
+
+    fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> impl Future<Output = Result<SseStream, StreamableHttpError<Self::Error>>> + Send + '_ {
+        if last_event_id.is_none() {
+            return Either::Left(futures::future::ready(Err(
+                StreamableHttpError::ServerDoesNotSupportSse,
+            )));
+        }
+        Either::Right(self.0.get_stream(
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
+        ))
+    }
+
+    fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> impl Future<Output = Result<SseStream, StreamableHttpError<Self::Error>>> + Send + '_ {
+        if last_event_id.is_none() {
+            return Either::Left(futures::future::ready(Err(
+                StreamableHttpError::ServerDoesNotSupportSse,
+            )));
+        }
+        Either::Right(self.0.get_stream_with_max_sse_event_size(
+            uri,
+            session_id,
+            last_event_id,
+            auth_header,
+            custom_headers,
+            max_sse_event_size,
+        ))
+    }
+}
+
+struct McpState {
+    upstream: url::Url,
+    credential: Option<McpCredential>,
+    client: Option<Arc<RunningMcpClient>>,
+}
+
+struct PrivateCache {
+    tools: Arc<Vec<rmcp::model::Tool>>,
+    fetched: Instant,
+    ttl: Duration,
+}
+
+struct Usage {
+    in_flight: usize,
+    last_used: tokio::time::Instant,
+}
+
+struct McpSlot {
+    state: Mutex<McpState>,
+    listing: Mutex<()>,
+    key: std::sync::Mutex<McpCacheKey>,
+    capabilities: std::sync::Mutex<Option<ServerCapabilities>>,
+    private_tools: std::sync::Mutex<Option<PrivateCache>>,
+    usage: std::sync::Mutex<Usage>,
+    idle: Duration,
+    handler: McpClientHandler,
+}
+
+struct Lease {
+    slot: Arc<McpSlot>,
+    client: Arc<RunningMcpClient>,
+}
+
+impl std::ops::Deref for Lease {
+    type Target = RunningMcpClient;
+
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut usage = self.slot.usage();
+        usage.in_flight -= 1;
+        usage.last_used = tokio::time::Instant::now();
+        let idle = usage.in_flight == 0;
+        drop(usage);
+        if idle {
+            McpSlot::release_when_idle(self.slot.clone(), self.client.clone());
+        }
+    }
+}
+
+impl McpSlot {
+    fn new(
+        target: &McpServerConfig,
+        key: McpCacheKey,
+        idle: Duration,
+        handler: McpClientHandler,
+    ) -> Self {
+        Self {
+            state: Mutex::new(McpState {
+                upstream: target.upstream.clone(),
+                credential: target.credential.clone(),
+                client: None,
+            }),
+            listing: Mutex::new(()),
+            key: std::sync::Mutex::new(key),
+            capabilities: std::sync::Mutex::new(None),
+            private_tools: std::sync::Mutex::new(None),
+            usage: std::sync::Mutex::new(Usage {
+                in_flight: 0,
+                last_used: tokio::time::Instant::now(),
+            }),
+            idle,
+            handler,
+        }
+    }
+
+    fn usage(&self) -> std::sync::MutexGuard<'_, Usage> {
+        self.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn capabilities(&self) -> Option<ServerCapabilities> {
+        self.capabilities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn private_cached(&self) -> Option<Arc<Vec<rmcp::model::Tool>>> {
+        let guard = self
+            .private_tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.as_ref()?;
+        (entry.ttl > Duration::ZERO && entry.fetched.elapsed() < entry.ttl)
+            .then(|| Arc::clone(&entry.tools))
+    }
+
+    fn update_key(&self, key: &McpCacheKey) {
+        let mut slot_key = self
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *slot_key != *key {
+            *slot_key = key.clone();
+            *self
+                .private_tools
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    async fn lease(self: &Arc<Self>, target: &McpServerConfig) -> anyhow::Result<Lease> {
+        let mut state = self.state.lock().await;
+        if state.upstream != target.upstream || state.credential != target.credential {
+            if let Some(old) = state.client.take() {
+                old.cancellation_token().cancel();
+            }
+            state.upstream = target.upstream.clone();
+            state.credential = target.credential.clone();
+        }
+        let client = match &state.client {
+            Some(client) if !client.is_closed() => client.clone(),
+            _ => {
+                let connected = Self::connect(target, self.handler.clone()).await?;
+                if let Some(info) = connected.peer_info() {
+                    *self
+                        .capabilities
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(info.capabilities.clone());
+                }
+                let client = Arc::new(connected);
+                if let Some(info) = client.peer_info() {
+                    let supports_list_changed = info
+                        .capabilities
+                        .tools
+                        .as_ref()
+                        .and_then(|t| t.list_changed)
+                        .unwrap_or(false);
+                    if supports_list_changed
+                        && info.protocol_version >= ProtocolVersion::V_2026_07_28
+                    {
+                        let cache_key = self
+                            .key
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(claim) = self.handler.cache.claim_subscription(cache_key) {
+                            let peer = client.peer().clone();
+                            let cache = self.handler.cache.clone();
+                            let scope = self.handler.scope.clone();
+                            let server = self.handler.server.clone();
+                            let event_hub = self.handler.event_hub.clone();
+                            let client_keepalive = client.clone();
+                            tokio::spawn(async move {
+                                let _claim = claim;
+                                let _keepalive = client_keepalive;
+                                let filter =
+                                    SubscriptionFilter::builder().tools_list_changed().build();
+                                if let Ok(mut subscription) = peer.listen(filter).await {
+                                    while let Ok(Some(notif)) = subscription.next().await {
+                                        match notif {
+                                            ServerNotification::ToolListChangedNotification(_) => {
+                                                cache.invalidate_server(&scope, &server);
+                                            }
+                                            ServerNotification::CustomNotification(custom)
+                                                if custom
+                                                    .method
+                                                    .starts_with("notifications/events") =>
+                                            {
+                                                if let Some(params) = custom.params
+                                                    && let Ok(ev) =
+                                                        serde_json::from_value::<McpEvent>(params)
+                                                {
+                                                    event_hub.push(server.clone(), ev);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                state.client = Some(client.clone());
+                client
+            }
+        };
+        self.usage().in_flight += 1;
+        Ok(Lease {
+            slot: self.clone(),
+            client,
+        })
+    }
+
+    async fn connect(
+        target: &McpServerConfig,
+        handler: McpClientHandler,
+    ) -> anyhow::Result<RunningMcpClient> {
+        let mut headers = HashMap::new();
+        if let Some(credential) = &target.credential {
+            headers.insert(
+                http::HeaderName::try_from(credential.header.as_str())?,
+                http::HeaderValue::try_from(credential.value.as_str())?,
+            );
+        }
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(MCP_CALL_TIMEOUT)
+            .build()?;
+        let config = StreamableHttpClientTransportConfig::with_uri(target.upstream.to_string())
+            .custom_headers(headers);
+        let transport =
+            StreamableHttpClientTransport::with_client(NoStandaloneStream(http), config);
+        rmcp::service::serve_client(handler, transport)
+            .await
+            .map_err(|error| anyhow::anyhow!("connecting to MCP server {}: {error}", target.name))
+    }
+
+    fn release_when_idle(slot: Arc<Self>, client: Arc<RunningMcpClient>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            tokio::time::sleep(slot.idle).await;
+            let mut state = slot.state.lock().await;
+            {
+                let usage = slot.usage();
+                if usage.in_flight > 0 || usage.last_used.elapsed() < slot.idle {
+                    return;
+                }
+            }
+            if state
+                .client
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &client))
+            {
+                state.client = None;
+                drop(state);
+                client.cancellation_token().cancel();
+            }
+        });
+    }
+
+    async fn evict(&self, failed: &Arc<RunningMcpClient>) {
+        let mut state = self.state.lock().await;
+        if state
+            .client
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, failed))
+        {
+            state.client = None;
+        }
+    }
+
+    async fn fetch(
+        self: &Arc<Self>,
+        cache: &McpToolCache,
+        target: &McpServerConfig,
+        key: &McpCacheKey,
+        reuse: bool,
+    ) -> anyhow::Result<Arc<Vec<rmcp::model::Tool>>> {
+        let client = match self.lease(target).await {
+            Ok(client) => client,
+            Err(error) => {
+                cache.remove(key);
+                return Err(error);
+            }
+        };
+        let _listing = self.listing.lock().await;
+        if reuse && let Some(tools) = cache.peek(key) {
+            return Ok(tools);
+        }
+        match client.list_all_tools_with_cache_hint().await {
+            Ok(merged) => {
+                let tools = Arc::new(merged.items);
+                if merged.cache_scope == Some(CacheScope::Private) {
+                    cache.remove(key);
+                    let ttl = merged
+                        .ttl_ms
+                        .map(Duration::from_millis)
+                        .unwrap_or(MCP_TOOLS_TTL);
+                    *self
+                        .private_tools
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PrivateCache {
+                        tools: tools.clone(),
+                        fetched: Instant::now(),
+                        ttl,
+                    });
+                } else {
+                    *self
+                        .private_tools
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    cache.insert_with_hint(
+                        key.clone(),
+                        tools.clone(),
+                        merged.ttl_ms,
+                        merged.cache_scope,
+                    );
+                }
+                Ok(tools)
+            }
+            Err(error) => {
+                cache.remove(key);
+                self.evict(&client.client).await;
+                Err(error.into())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public McpToolProvider
+// ---------------------------------------------------------------------------
+
+/// Full MCP `2025-11-25` + `2026-07-28` client implementing
+/// [`molecule_host::hooks::ToolProvider`].
+pub struct McpToolProvider {
+    source: Arc<dyn ServerSource>,
+    scope: McpScope,
+    cache: Arc<McpToolCache>,
+    meta_names: MetaToolNames,
+    client_name: String,
+    client_idle: Duration,
+    direct_max: usize,
+    slots: std::sync::Mutex<HashMap<String, Arc<McpSlot>>>,
+    exclusive: Arc<Mutex<()>>,
+    interceptor: Option<Arc<dyn CallInterceptor>>,
+    skills_dir: Option<PathBuf>,
+    progress_cb: Arc<std::sync::Mutex<Option<ProgressCallback>>>,
+    traceparent: std::sync::Mutex<Option<String>>,
+    code_mode: std::sync::Mutex<Option<CodeModeContext>>,
+    elicitation_cb: std::sync::Mutex<Option<ElicitationCallback>>,
+    event_hub: Arc<McpEventHub>,
+}
+
+impl McpToolProvider {
+    /// Creates an [`McpToolProvider`] backed by `source`, `scope`, and shared `cache`.
+    pub fn new(source: Arc<dyn ServerSource>, scope: McpScope, cache: Arc<McpToolCache>) -> Self {
+        Self {
+            source,
+            scope,
+            cache,
+            meta_names: MetaToolNames::default(),
+            client_name: "molecule".to_owned(),
+            client_idle: MCP_CLIENT_IDLE,
+            direct_max: MCP_DIRECT_MAX,
+            slots: std::sync::Mutex::new(HashMap::new()),
+            exclusive: Arc::new(Mutex::new(())),
+            interceptor: None,
+            skills_dir: None,
+            progress_cb: Arc::new(std::sync::Mutex::new(None)),
+            traceparent: std::sync::Mutex::new(None),
+            code_mode: std::sync::Mutex::new(None),
+            elicitation_cb: std::sync::Mutex::new(None),
+            event_hub: Arc::new(McpEventHub::new()),
+        }
+    }
+
+    /// Overrides the meta-tool names (e.g. `MetaToolNames::with_namespace("daimyo")`).
+    pub fn with_meta_names(mut self, meta_names: MetaToolNames) -> Self {
+        self.meta_names = meta_names;
+        self
+    }
+
+    /// Sets the `clientInfo.name` advertised during MCP `initialize`.
+    pub fn with_client_name(mut self, name: impl Into<String>) -> Self {
+        self.client_name = name.into();
+        self
+    }
+
+    /// Overrides the maximum tool count listed directly before switching to
+    /// `search_tools` + `call_tool` (default: [`MCP_DIRECT_MAX`]).
+    pub fn with_direct_max(mut self, direct_max: usize) -> Self {
+        self.direct_max = direct_max;
+        self
+    }
+
+    /// Overrides how long an idle MCP HTTP client stays open before closing.
+    pub fn with_client_idle(mut self, idle: Duration) -> Self {
+        self.client_idle = idle;
+        self
+    }
+
+    /// Sets the skills directory used when materializing SEP-2640 MCP skills.
+    pub fn with_skills_dir(mut self, skills_dir: Option<PathBuf>) -> Self {
+        self.skills_dir = skills_dir;
+        self
+    }
+
+    /// Installs an optional pre-call [`CallInterceptor`] (e.g. `$file`/`$out` brokering).
+    pub fn with_interceptor(mut self, interceptor: Arc<dyn CallInterceptor>) -> Self {
+        self.interceptor = Some(interceptor);
+        self
+    }
+
+    /// Returns the configured [`MetaToolNames`].
+    pub fn meta_names(&self) -> &MetaToolNames {
+        &self.meta_names
+    }
+
+    /// Whether `name` is one of this provider's built-in meta-tools.
+    pub fn is_meta_tool(&self, name: &str) -> bool {
+        self.meta_names.is_meta_tool(name)
+    }
+
+    /// Sets per-turn hooks (live progress sink, W3C `traceparent`, Code Mode
+    /// context, and elicitation notification hook).
+    pub fn set_turn_context(
+        &self,
+        progress_cb: Option<ProgressCallback>,
+        traceparent: Option<String>,
+        code_mode: Option<CodeModeContext>,
+        elicitation_cb: Option<ElicitationCallback>,
+    ) {
+        *self
+            .progress_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = progress_cb;
+        *self
+            .traceparent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = traceparent;
+        *self
+            .code_mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = code_mode;
+        *self
+            .elicitation_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = elicitation_cb;
+    }
+
+    /// Clears per-turn hooks once a turn ends.
+    pub fn clear_turn_context(&self) {
+        self.set_turn_context(None, None, None, None);
+    }
+
+    /// Access to the SEP-3415 event hub.
+    pub fn event_hub(&self) -> &Arc<McpEventHub> {
+        &self.event_hub
+    }
+
+    /// Whether any MCP server is configured or Code Mode is attached.
+    pub fn has_servers_or_code_mode(&self) -> bool {
+        !self.source.servers().is_empty()
+            || self
+                .code_mode
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some()
+    }
+
+    fn key(&self, target: &McpServerConfig) -> McpCacheKey {
+        McpCacheKey::new(self.scope.clone(), target.name.clone(), &target.upstream)
+    }
+
+    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<McpSlot>>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn slot(&self, target: &McpServerConfig, key: &McpCacheKey) -> Arc<McpSlot> {
+        let mut slots = self.slots();
+        let slot = slots
+            .entry(target.name.clone())
+            .or_insert_with(|| {
+                let handler = McpClientHandler {
+                    client_name: self.client_name.clone(),
+                    scope: self.scope.clone(),
+                    server: target.name.clone(),
+                    cache: self.cache.clone(),
+                    event_hub: self.event_hub.clone(),
+                    progress_cb: self.progress_cb.clone(),
+                };
+                Arc::new(McpSlot::new(target, key.clone(), self.client_idle, handler))
+            })
+            .clone();
+        slot.update_key(key);
+        slot
+    }
+
+    fn retain_configured(&self, targets: &[McpServerConfig]) {
+        self.slots()
+            .retain(|name, _| targets.iter().any(|t| t.name == *name));
+    }
+
+    async fn tools(&self, target: &McpServerConfig) -> anyhow::Result<Arc<Vec<rmcp::model::Tool>>> {
+        let key = self.key(target);
+        let slot = self.slot(target, &key);
+        if let Some(private) = slot.private_cached() {
+            return Ok(private);
+        }
+        match self.cache.get(&key) {
+            CacheLookup::Fresh(tools) => Ok(tools),
+            CacheLookup::Stale { tools, refresh } => {
+                if refresh {
+                    self.spawn_refresh(slot, target.clone(), key);
+                }
+                Ok(tools)
+            }
+            CacheLookup::Miss => slot.fetch(&self.cache, target, &key, true).await,
+        }
+    }
+
+    fn spawn_refresh(&self, slot: Arc<McpSlot>, target: McpServerConfig, key: McpCacheKey) {
+        let cache = self.cache.clone();
+        tokio::spawn(async move {
+            let refreshed = tokio::time::timeout(
+                MCP_REFRESH_TIMEOUT,
+                slot.fetch(&cache, &target, &key, false),
+            )
+            .await;
+            match refreshed {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(server = %target.name, %error, "background MCP tool list refresh failed");
+                }
+                Err(_) => {
+                    cache.finish_refresh(&key);
+                    tracing::warn!(server = %target.name, "background MCP tool list refresh timed out");
+                }
+            }
+        });
+    }
+
+    /// Lists all visible tools across all configured servers (in server order),
+    /// applying [`ServerSource::is_tool_allowed`] and [`ServerSource::transform_tool`].
+    pub async fn granted_tools(&self) -> Vec<GrantedTool> {
+        let targets = self.source.servers();
+        self.retain_configured(&targets);
+        let listed = futures::future::join_all(targets.iter().map(|t| self.tools(t))).await;
+        let mut granted = Vec::new();
+        for (target, tools) in targets.iter().zip(listed) {
+            let tools = match tools {
+                Ok(tools) => tools,
+                Err(error) => {
+                    tracing::warn!(server = %target.name, %error, "an MCP server could not be listed");
+                    continue;
+                }
+            };
+            granted.extend(
+                tools
+                    .iter()
+                    .filter(|tool| self.source.is_tool_allowed(&target.name, &tool.name))
+                    .map(|tool| GrantedTool {
+                        server: target.name.clone(),
+                        tool: self.source.transform_tool(&target.name, tool.clone()),
+                    }),
+            );
+        }
+        granted
+    }
+
+    /// Lists every visible MCP tool directly with full schemas (used by Code Mode).
+    pub async fn list_all_direct(&self) -> anyhow::Result<Vec<ToolSpec>> {
+        let granted = self.granted_tools().await;
+        Ok(granted.iter().map(mcp_direct_spec).collect())
+    }
+
+    fn capability_servers(&self) -> CapabilityServers {
+        let mut out = CapabilityServers::default();
+        let slots = self.slots();
+        for (name, slot) in slots.iter() {
+            let Some(caps) = slot.capabilities() else {
+                continue;
+            };
+            if caps.resources.is_some() {
+                out.resources.push(name.clone());
+            }
+            if caps.prompts.is_some() {
+                out.prompts.push(name.clone());
+            }
+            if caps.supports_skills() {
+                out.skills.push(name.clone());
+            }
+            if caps
+                .extensions
+                .as_ref()
+                .is_some_and(|ext| ext.contains_key(EVENTS_EXTENSION_ID))
+            {
+                out.events.push(name.clone());
+            }
+        }
+        out.resources.sort();
+        out.prompts.sort();
+        out.skills.sort();
+        out.events.sort();
+        out
+    }
+
+    async fn search(&self, args_json: &str) -> anyhow::Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Search {
+            query: String,
+        }
+        let Search { query } = serde_json::from_str(args_json).map_err(|error| {
+            anyhow::anyhow!(
+                "{} takes {{\"query\": \"tool names or keywords\"}}: {error}",
+                self.meta_names.search_tools
+            )
+        })?;
+        let granted = self.granted_tools().await;
+        let found = search_tools(&granted, &query);
+        if found.is_empty() {
+            return Ok(format!(
+                "No MCP tool matches {query:?}. The tools are listed by server in {}'s description.",
+                self.meta_names.search_tools
+            ));
+        }
+        let found: Vec<Value> = found
+            .into_iter()
+            .map(|granted| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("server".to_owned(), Value::String(granted.server.clone()));
+                obj.insert(
+                    "tool".to_owned(),
+                    Value::String(granted.tool.name.to_string()),
+                );
+                if let Some(title) = &granted.tool.title {
+                    obj.insert("title".to_owned(), Value::String(title.clone()));
+                }
+                obj.insert(
+                    "description".to_owned(),
+                    Value::String(
+                        granted
+                            .tool
+                            .description
+                            .as_deref()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ),
+                );
+                obj.insert(
+                    "parameters".to_owned(),
+                    Value::Object((*granted.tool.input_schema).clone()),
+                );
+                if let Some(out_schema) = &granted.tool.output_schema {
+                    obj.insert(
+                        "outputSchema".to_owned(),
+                        Value::Object((**out_schema).clone()),
+                    );
+                }
+                if let Some(ann) = &granted.tool.annotations
+                    && let Ok(v) = serde_json::to_value(ann)
+                {
+                    obj.insert("annotations".to_owned(), v);
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        Ok(serde_json::to_string_pretty(&found)?)
+    }
+
+    fn is_explicitly_mutating(&self, key: &McpCacheKey, slot: &McpSlot, tool: &str) -> bool {
+        let lookup = |tools: &[rmcp::model::Tool]| {
+            tools
+                .iter()
+                .find(|t| t.name.as_ref() == tool)
+                .is_some_and(|t| {
+                    t.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(false)
+                })
+        };
+        if let Some(private) = slot.private_cached() {
+            return lookup(&private);
+        }
+        if let Some(cached) = self.cache.peek(key) {
+            return lookup(&cached);
+        }
+        false
+    }
+
+    async fn lease_server(
+        &self,
+        server: &str,
+    ) -> anyhow::Result<(McpServerConfig, McpCacheKey, Arc<McpSlot>, Lease)> {
+        let target = self
+            .source
+            .servers()
+            .into_iter()
+            .find(|t| t.name == server)
+            .ok_or_else(|| anyhow::anyhow!("no MCP server named {server}"))?;
+        let key = self.key(&target);
+        let slot = self.slot(&target, &key);
+        let client = slot.lease(&target).await?;
+        Ok((target, key, slot, client))
+    }
+
+    async fn handle_resources(&self, args_json: &str) -> anyhow::Result<ToolOutput> {
+        #[derive(serde::Deserialize)]
+        struct Args {
+            action: String,
+            server: String,
+            #[serde(default)]
+            uri: Option<String>,
+        }
+        let args: Args = serde_json::from_str(args_json)?;
+        let (_target, _key, _slot, client) = self.lease_server(&args.server).await?;
+        match args.action.as_str() {
+            "list" => {
+                let resources = client.list_all_resources().await?;
+                Ok(text_output(serde_json::to_string_pretty(&resources)?))
+            }
+            "read" => {
+                let uri = args
+                    .uri
+                    .ok_or_else(|| anyhow::anyhow!("resources read requires \"uri\""))?;
+                let res = client
+                    .read_resource(ReadResourceRequestParams::new(uri))
+                    .await?;
+                let mut texts = Vec::new();
+                let mut blocks = Vec::new();
+                for content in res.contents {
+                    match content {
+                        ResourceContents::TextResourceContents { text, .. } => {
+                            texts.push(text.clone());
+                            blocks.push(molecule_host::hooks::ContentBlock::Text(text));
+                        }
+                        ResourceContents::BlobResourceContents {
+                            blob,
+                            mime_type,
+                            uri,
+                            ..
+                        } => {
+                            let mime =
+                                mime_type.unwrap_or_else(|| "application/octet-stream".to_owned());
+                            if mime.starts_with("image/") {
+                                blocks.push(molecule_host::hooks::ContentBlock::Image(
+                                    molecule_host::hooks::ImageBlock {
+                                        mime_type: mime,
+                                        data_base64: blob,
+                                    },
+                                ));
+                            } else if mime.starts_with("audio/") {
+                                blocks.push(molecule_host::hooks::ContentBlock::Audio(
+                                    molecule_host::hooks::AudioBlock {
+                                        mime_type: mime,
+                                        data_base64: blob,
+                                    },
+                                ));
+                            } else {
+                                let s = format!(
+                                    "[binary resource {uri} ({mime}, {} base64 chars)]",
+                                    blob.len()
+                                );
+                                texts.push(s.clone());
+                                blocks.push(molecule_host::hooks::ContentBlock::Text(s));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(ToolOutput {
+                    text: if texts.is_empty() {
+                        format!("[{} resource content block(s)]", blocks.len())
+                    } else {
+                        texts.join("\n")
+                    },
+                    blocks,
+                    structured_json: None,
+                    meta_json: None,
+                    is_error: false,
+                })
+            }
+            other => anyhow::bail!("unknown resources action {other:?}; use \"list\" or \"read\""),
+        }
+    }
+
+    async fn handle_prompts(&self, args_json: &str) -> anyhow::Result<ToolOutput> {
+        #[derive(serde::Deserialize)]
+        struct Args {
+            action: String,
+            server: String,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            arguments: Option<rmcp::model::JsonObject>,
+        }
+        let args: Args = serde_json::from_str(args_json)?;
+        let (_target, _key, _slot, client) = self.lease_server(&args.server).await?;
+        match args.action.as_str() {
+            "list" => {
+                let prompts = client.list_all_prompts().await?;
+                Ok(text_output(serde_json::to_string_pretty(&prompts)?))
+            }
+            "get" => {
+                let name = args
+                    .name
+                    .ok_or_else(|| anyhow::anyhow!("prompts get requires \"name\""))?;
+                let mut params = GetPromptRequestParams::new(name);
+                if let Some(a) = args.arguments {
+                    params = params.with_arguments(a);
+                }
+                let result = client.get_prompt(params).await?;
+                Ok(text_output(serde_json::to_string_pretty(&result)?))
+            }
+            other => anyhow::bail!("unknown prompts action {other:?}; use \"list\" or \"get\""),
+        }
+    }
+
+    async fn handle_events(&self, args_json: &str) -> anyhow::Result<ToolOutput> {
+        #[derive(serde::Deserialize)]
+        struct Args {
+            action: String,
+            #[serde(default)]
+            server: Option<String>,
+            #[serde(default)]
+            channel: Option<String>,
+            #[serde(default)]
+            cursor: Option<String>,
+            #[serde(default)]
+            limit: Option<u32>,
+        }
+        let args: Args = serde_json::from_str(args_json)?;
+        if args.action == "drain" {
+            let delivered = self
+                .event_hub
+                .drain(args.server.as_deref(), args.channel.as_deref());
+            return Ok(text_output(serde_json::to_string_pretty(&delivered)?));
+        }
+        let server = args
+            .server
+            .ok_or_else(|| anyhow::anyhow!("events {} requires \"server\"", args.action))?;
+        let (_target, _key, _slot, client) = self.lease_server(&server).await?;
+        match args.action.as_str() {
+            "list" => {
+                let resp = client
+                    .peer()
+                    .send_request(ClientRequest::CustomRequest(CustomRequest::new(
+                        "events/list",
+                        None,
+                    )))
+                    .await?;
+                let val = serde_json::to_value(resp)?;
+                let parsed: EventsListResult =
+                    serde_json::from_value(val.clone()).unwrap_or_default();
+                let out = if parsed.channels.is_empty() && val.is_object() {
+                    serde_json::to_string_pretty(&val)?
+                } else {
+                    serde_json::to_string_pretty(&parsed)?
+                };
+                Ok(text_output(out))
+            }
+            "poll" => {
+                let mut params = serde_json::Map::new();
+                if let Some(ch) = args.channel {
+                    params.insert("channel".to_owned(), Value::String(ch));
+                }
+                if let Some(cur) = args.cursor {
+                    params.insert("cursor".to_owned(), Value::String(cur));
+                }
+                if let Some(lim) = args.limit {
+                    params.insert("limit".to_owned(), Value::Number(lim.into()));
+                }
+                let resp = client
+                    .peer()
+                    .send_request(ClientRequest::CustomRequest(CustomRequest::new(
+                        "events/poll",
+                        Some(Value::Object(params)),
+                    )))
+                    .await?;
+                let val = serde_json::to_value(resp)?;
+                let parsed: EventsPollResult =
+                    serde_json::from_value(val.clone()).unwrap_or_default();
+                let out = if parsed.events.is_empty() && val.is_object() {
+                    serde_json::to_string_pretty(&val)?
+                } else {
+                    serde_json::to_string_pretty(&parsed)?
+                };
+                Ok(text_output(out))
+            }
+            "subscribe" => {
+                let mut params = serde_json::Map::new();
+                if let Some(ch) = args.channel {
+                    params.insert("channel".to_owned(), Value::String(ch));
+                }
+                let resp = client
+                    .peer()
+                    .send_request(ClientRequest::CustomRequest(CustomRequest::new(
+                        "events/stream",
+                        Some(Value::Object(params)),
+                    )))
+                    .await?;
+                let val = serde_json::to_value(resp)?;
+                Ok(text_output(serde_json::to_string_pretty(&val)?))
+            }
+            other => anyhow::bail!(
+                "unknown events action {other:?}; use \"list\", \"poll\", \"subscribe\", or \"drain\""
+            ),
+        }
+    }
+
+    async fn handle_skills(&self, args_json: &str) -> anyhow::Result<ToolOutput> {
+        #[derive(serde::Deserialize)]
+        struct Args {
+            action: String,
+            server: String,
+            #[serde(default)]
+            uri: Option<String>,
+        }
+        let args: Args = serde_json::from_str(args_json)?;
+        let (_target, _key, _slot, client) = self.lease_server(&args.server).await?;
+        match args.action.as_str() {
+            "list" => {
+                let merged = client.list_all_skills_with_cache_hint().await?;
+                let summary: Vec<Value> = merged
+                    .items
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "uri": s.uri,
+                            "name": s.name(),
+                            "description": s.frontmatter.description,
+                            "fileCount": match &s.resources {
+                                SkillResources::Files(f) => Value::from(f.len()),
+                                SkillResources::Dynamic => Value::String("dynamic".to_owned()),
+                                _ => Value::Null,
+                            },
+                        })
+                    })
+                    .collect();
+                Ok(text_output(serde_json::to_string_pretty(&summary)?))
+            }
+            "get" | "materialize" => {
+                let uri = args
+                    .uri
+                    .ok_or_else(|| anyhow::anyhow!("skills {} requires \"uri\"", args.action))?;
+                let result = client.get_skill(GetSkillRequestParams::new(uri)).await?;
+                let skill = &result.skill;
+                let mut verified_files: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut skill_md = None;
+                let skill_files = match &skill.resources {
+                    SkillResources::Files(f) => f.as_slice(),
+                    _ => &[],
+                };
+                for res in skill_files {
+                    let bytes = if let Some(cached) = self.cache.skills().get(
+                        res.digest
+                            .strip_prefix("sha256:")
+                            .unwrap_or(&res.digest)
+                            .to_ascii_lowercase()
+                            .as_str(),
+                    ) {
+                        cached.to_vec()
+                    } else {
+                        let read = client
+                            .read_resource(ReadResourceRequestParams::new(res.uri.clone()))
+                            .await?;
+                        let raw = extract_resource_bytes(&read.contents)?;
+                        self.cache
+                            .skills()
+                            .verify_and_insert(&res.digest, raw)
+                            .map_err(anyhow::Error::msg)?
+                            .to_vec()
+                    };
+                    let rel = res
+                        .uri
+                        .strip_prefix(&skill.uri)
+                        .unwrap_or(&res.uri)
+                        .trim_start_matches('/')
+                        .to_owned();
+                    let rel = if rel.is_empty() {
+                        "SKILL.md".to_owned()
+                    } else {
+                        rel
+                    };
+                    if rel == "SKILL.md" {
+                        skill_md = Some(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                    verified_files.push((rel, bytes));
+                }
+                if args.action == "materialize" {
+                    let skills_root = self
+                        .skills_dir
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("no skills directory attached"))?;
+                    let dest = materialize_mcp_skill(
+                        skills_root,
+                        &args.server,
+                        skill.name(),
+                        &verified_files,
+                    )?;
+                    Ok(text_output(
+                        json!({
+                            "skill": skill.name(),
+                            "uri": skill.uri,
+                            "materializedPath": format!("/skills/mcp/{}/{}", args.server, skill.name()),
+                            "hostPath": dest.display().to_string(),
+                            "files": verified_files.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+                        })
+                        .to_string(),
+                    ))
+                } else {
+                    Ok(text_output(
+                        json!({
+                            "skill": skill.name(),
+                            "uri": skill.uri,
+                            "description": skill.frontmatter.description,
+                            "skillMd": skill_md,
+                            "files": verified_files.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+                        })
+                        .to_string(),
+                    ))
+                }
+            }
+            other => anyhow::bail!(
+                "unknown skills action {other:?}; use \"list\", \"get\", or \"materialize\""
+            ),
+        }
+    }
+
+    /// Executes a sandboxed TypeScript/JavaScript snippet inside `js.wasm` with
+    /// direct access to `mcp.<server>.<tool>(args)` (via `tools_provider`,
+    /// defaulting to [`CommandMcpTools`] wrapping `self`).
+    pub async fn handle_code_mode(
+        self: &Arc<Self>,
+        args_json: &str,
+        tools_provider: Option<Arc<dyn ToolProvider>>,
+    ) -> anyhow::Result<ToolOutput> {
+        #[derive(serde::Deserialize)]
+        struct Args {
+            code: String,
+            #[serde(default)]
+            args: Vec<String>,
+        }
+        let args: Args = serde_json::from_str(args_json)?;
+        let cm = self
+            .code_mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Code Mode is not enabled for this run"))?;
+        let mut ws = Workspace::new(cm.work_dir.clone(), WorkspaceMode::ReadWrite)
+            .with_workspace_alias(cm.workspace_alias)
+            .with_mounts(cm.extra_mounts.clone());
+        if let Some(skills) = &self.skills_dir
+            && let Ok(mount) = ExtraMount::new("/skills", skills.clone(), WorkspaceMode::ReadOnly)
+        {
+            ws = ws.with_mount(mount);
+        }
+        let mut cmd_args = vec!["-e".to_owned(), args.code];
+        cmd_args.extend(args.args);
+        let mut spec = CommandSpec::new("js", cmd_args);
+        spec.env = cm.env.clone();
+
+        let caps = CommandCapabilities {
+            http_outgoing: true,
+            tools_call: true,
+            ..CommandCapabilities::default()
+        };
+        let mut command_capabilities = HashMap::new();
+        for name in ["js", "bun", "node", "tool"] {
+            command_capabilities.insert(name.to_owned(), caps);
+        }
+        let provider = tools_provider.unwrap_or_else(|| {
+            Arc::new(CommandMcpTools(Arc::clone(self))) as Arc<dyn ToolProvider>
+        });
+        let ctx = CommandHostContext {
+            http_handler: cm.http_handler.clone(),
+            tool_provider: Some(provider),
+            policy_hook: cm.policy.clone(),
+            control_source: cm.control.clone(),
+            command_capabilities,
+            ..CommandHostContext::default()
+        };
+        let out = run_command_with_context(
+            &cm.registry,
+            &ws,
+            &spec,
+            &cm.limits,
+            None,
+            CODE_MODE_OUTPUT_CAP,
+            ctx,
+        )
+        .await?;
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.code != 0 {
+            let msg = if stderr.is_empty() {
+                format!("code_mode exited with status {}:\n{stdout}", out.code)
+            } else if stdout.is_empty() {
+                stderr
+            } else {
+                format!("{stdout}\n{stderr}")
+            };
+            return Ok(ToolOutput {
+                text: msg,
+                blocks: Vec::new(),
+                structured_json: None,
+                meta_json: None,
+                is_error: true,
+            });
+        }
+        let text = if stderr.is_empty() {
+            stdout
+        } else if stdout.is_empty() {
+            stderr
+        } else {
+            format!("{stdout}\n[stderr]\n{stderr}")
+        };
+        Ok(text_output(text))
+    }
+
+    async fn poll_task(
+        &self,
+        client: &Lease,
+        server: &str,
+        tool: &str,
+        arguments: &Value,
+        initial: rmcp::model::Task,
+    ) -> anyhow::Result<ToolOutput> {
+        let task_id = initial.task_id.clone();
+        let mut poll_ms = initial.poll_interval_ms;
+        let started = Instant::now();
+        let mut last_status = initial.status_message.clone().unwrap_or_default();
+        loop {
+            let sleep_dur = poll_ms
+                .map(Duration::from_millis)
+                .unwrap_or(MCP_TASK_DEFAULT_POLL)
+                .clamp(Duration::from_millis(50), MCP_TASK_MAX_POLL);
+            tokio::time::sleep(sleep_dur).await;
+            if started.elapsed() > MCP_CALL_TIMEOUT {
+                let _ = client
+                    .cancel_task(CancelTaskParams::new(task_id.clone()))
+                    .await;
+                anyhow::bail!("MCP task {task_id} on {server}/{tool} timed out");
+            }
+            let fetched = client.get_task(GetTaskParams::new(task_id.clone())).await?;
+            let detailed = fetched.task;
+            poll_ms = detailed.task.poll_interval_ms;
+            if let Some(msg) = &detailed.task.status_message
+                && msg != &last_status
+            {
+                last_status = msg.clone();
+                if let Some(cb) = self
+                    .progress_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                {
+                    cb(ProgressEvent {
+                        source: format!("mcp-task:{task_id}"),
+                        text: format!("[task {task_id}] {msg}\n"),
+                    });
+                }
+            }
+            match detailed.payload {
+                TaskPayload::Working => continue,
+                TaskPayload::Completed { result } => {
+                    let call_result: rmcp::model::CallToolResult =
+                        serde_json::from_value(Value::Object(result))?;
+                    return Ok(rmcp_result_to_tool_output(&call_result));
+                }
+                TaskPayload::Failed { error } => {
+                    let msg = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("MCP task failed");
+                    return Ok(ToolOutput {
+                        text: msg.to_owned(),
+                        blocks: Vec::new(),
+                        structured_json: Some(Value::Object(error).to_string()),
+                        meta_json: None,
+                        is_error: true,
+                    });
+                }
+                TaskPayload::Cancelled => {
+                    return Ok(ToolOutput {
+                        text: format!("MCP task {task_id} was cancelled"),
+                        blocks: Vec::new(),
+                        structured_json: None,
+                        meta_json: None,
+                        is_error: true,
+                    });
+                }
+                TaskPayload::InputRequired { input_requests } => {
+                    let (auto, elicitations) = split_input_requests(&input_requests);
+                    if elicitations.is_empty() && !auto.is_empty() {
+                        client
+                            .update_task(rmcp::model::UpdateTaskParams::new(task_id.clone(), auto))
+                            .await?;
+                        continue;
+                    }
+                    let pending = PendingMrtr {
+                        server: server.to_owned(),
+                        tool: tool.to_owned(),
+                        arguments: arguments.clone(),
+                        request_state: None,
+                        task_id: Some(task_id.clone()),
+                        resolved_responses: auto,
+                        elicitations,
+                    };
+                    return Ok(self.record_pending_elicitation(pending));
+                }
+                _ => {
+                    anyhow::bail!("unexpected MCP task payload for {task_id}");
+                }
+            }
+        }
+    }
+
+    fn record_pending_elicitation(&self, pending: PendingMrtr) -> ToolOutput {
+        let summary = pending
+            .elicitations
+            .iter()
+            .map(|e| match &e.url {
+                Some(url) => format!("{} ({url})", e.message),
+                None => e.message.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        if let Some(cb) = self
+            .elicitation_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            cb(pending);
+        }
+        text_output(format!(
+            "Recorded elicitation awaiting user input: {summary}. End your turn now; the user's answer will resume this request on the next turn."
+        ))
+    }
+
+    /// Resumes a paused [`PendingMrtr`] elicitation (either MRTR `requestState`
+    /// or SEP-2663 `tasks/update`) using the user's next-turn input.
+    pub async fn resume_pending_mrtr(
+        &self,
+        pending: &PendingMrtr,
+        user_input: &Value,
+    ) -> anyhow::Result<ToolOutput> {
+        anyhow::ensure!(
+            self.source.is_tool_allowed(&pending.server, &pending.tool),
+            "tool {} is no longer allowed on {}",
+            pending.tool,
+            pending.server
+        );
+        let (_target, _key, _slot, client) = self.lease_server(&pending.server).await?;
+
+        let mut responses: InputResponses = pending.resolved_responses.clone();
+        for elicit in &pending.elicitations {
+            responses.insert(
+                elicit.request_key.clone(),
+                build_elicitation_response(elicit, user_input),
+            );
+        }
+
+        if let Some(task_id) = &pending.task_id {
+            client
+                .update_task(rmcp::model::UpdateTaskParams::new(
+                    task_id.clone(),
+                    responses,
+                ))
+                .await?;
+            let fetched = client.get_task(GetTaskParams::new(task_id.clone())).await?;
+            let detailed = fetched.task;
+            return match detailed.payload {
+                TaskPayload::Completed { result } => {
+                    let call_result: rmcp::model::CallToolResult =
+                        serde_json::from_value(Value::Object(result))?;
+                    Ok(rmcp_result_to_tool_output(&call_result))
+                }
+                TaskPayload::Failed { error } => {
+                    let msg = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("MCP task failed");
+                    Ok(ToolOutput {
+                        text: msg.to_owned(),
+                        blocks: Vec::new(),
+                        structured_json: Some(Value::Object(error).to_string()),
+                        meta_json: None,
+                        is_error: true,
+                    })
+                }
+                TaskPayload::Cancelled => Ok(ToolOutput {
+                    text: format!("MCP task {task_id} was cancelled"),
+                    blocks: Vec::new(),
+                    structured_json: None,
+                    meta_json: None,
+                    is_error: true,
+                }),
+                TaskPayload::InputRequired { input_requests } => {
+                    let (auto, elicitations) = split_input_requests(&input_requests);
+                    if elicitations.is_empty() && !auto.is_empty() {
+                        client
+                            .update_task(rmcp::model::UpdateTaskParams::new(task_id.clone(), auto))
+                            .await?;
+                        return self
+                            .poll_task(
+                                &client,
+                                &pending.server,
+                                &pending.tool,
+                                &pending.arguments,
+                                detailed.task,
+                            )
+                            .await;
+                    }
+                    Ok(self.record_pending_elicitation(PendingMrtr {
+                        server: pending.server.clone(),
+                        tool: pending.tool.clone(),
+                        arguments: pending.arguments.clone(),
+                        request_state: None,
+                        task_id: Some(task_id.clone()),
+                        resolved_responses: auto,
+                        elicitations,
+                    }))
+                }
+                _ => {
+                    self.poll_task(
+                        &client,
+                        &pending.server,
+                        &pending.tool,
+                        &pending.arguments,
+                        detailed.task,
+                    )
+                    .await
+                }
+            };
+        }
+
+        let arguments: rmcp::model::JsonObject =
+            pending.arguments.as_object().cloned().unwrap_or_default();
+        let traceparent = self
+            .traceparent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut request_state: Option<String> = pending
+            .request_state
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut input_responses: Option<InputResponses> = Some(responses);
+
+        for _round in 0..=DEFAULT_MRTR_MAX_ROUNDS {
+            let mut params =
+                CallToolRequestParams::new(pending.tool.clone()).with_arguments(arguments.clone());
+            if let Some(tp) = &traceparent {
+                params.set_traceparent(tp);
+            }
+            if let Some(rs) = request_state.take() {
+                params = params.with_request_state(rs);
+            }
+            if let Some(ir) = input_responses.take() {
+                params = params.with_input_responses(ir);
+            }
+            match client.call_tool_once(params).await? {
+                CallToolResponse::Complete(result) => {
+                    return Ok(rmcp_result_to_tool_output(&result));
+                }
+                CallToolResponse::Task(created) => {
+                    return self
+                        .poll_task(
+                            &client,
+                            &pending.server,
+                            &pending.tool,
+                            &pending.arguments,
+                            created.task,
+                        )
+                        .await;
+                }
+                CallToolResponse::InputRequired(req) => {
+                    let empty = rmcp::model::InputRequests::new();
+                    let (auto, elicitations) =
+                        split_input_requests(req.input_requests.as_ref().unwrap_or(&empty));
+                    if elicitations.is_empty() && !auto.is_empty() {
+                        request_state = req.request_state;
+                        input_responses = Some(auto);
+                        continue;
+                    }
+                    return Ok(self.record_pending_elicitation(PendingMrtr {
+                        server: pending.server.clone(),
+                        tool: pending.tool.clone(),
+                        arguments: pending.arguments.clone(),
+                        request_state: req.request_state.map(Value::String),
+                        task_id: None,
+                        resolved_responses: auto,
+                        elicitations,
+                    }));
+                }
+                _ => {
+                    anyhow::bail!(
+                        "unexpected MCP call_tool_once response while resuming {}/{}",
+                        pending.server,
+                        pending.tool
+                    );
+                }
+            }
+        }
+        anyhow::bail!(
+            "MCP MRTR resume on {}/{} exceeded {} rounds",
+            pending.server,
+            pending.tool,
+            DEFAULT_MRTR_MAX_ROUNDS
+        )
+    }
+
+    async fn call_rich(&self, name: &str, args_json: &str) -> anyhow::Result<ToolOutput> {
+        let Some((server, tool)) = split_mcp_name(name) else {
+            anyhow::bail!("{name} is not an MCP tool");
+        };
+        anyhow::ensure!(
+            self.source.is_tool_allowed(server, tool),
+            "tool {tool} is not granted on {server}"
+        );
+        let arguments: rmcp::model::JsonObject = if args_json.trim().is_empty() {
+            Default::default()
+        } else {
+            serde_json::from_str(args_json)?
+        };
+        let target = self
+            .source
+            .servers()
+            .into_iter()
+            .find(|t| t.name == server)
+            .ok_or_else(|| anyhow::anyhow!("no MCP server named {server}"))?;
+        let key = self.key(&target);
+        let slot = self.slot(&target, &key);
+
+        let _exclusive_guard = if self.is_explicitly_mutating(&key, &slot, tool) {
+            Some(self.exclusive.lock().await)
+        } else {
+            None
+        };
+
+        let traceparent = self
+            .traceparent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        if let Some(interceptor) = &self.interceptor
+            && let Some(intercepted) = interceptor
+                .intercept(server, tool, &arguments, traceparent.as_deref())
+                .await?
+        {
+            return Ok(intercepted);
+        }
+
+        let client = match slot.lease(&target).await {
+            Ok(client) => client,
+            Err(error) => {
+                self.cache.remove(&key);
+                return Err(error);
+            }
+        };
+
+        let args_value = Value::Object(arguments.clone());
+        let mut request_state: Option<String> = None;
+        let mut input_responses: Option<InputResponses> = None;
+
+        for _round in 0..=DEFAULT_MRTR_MAX_ROUNDS {
+            let mut params =
+                CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments.clone());
+            if let Some(tp) = &traceparent {
+                params.set_traceparent(tp);
+            }
+            if let Some(rs) = request_state.take() {
+                params = params.with_request_state(rs);
+            }
+            if let Some(ir) = input_responses.take() {
+                params = params.with_input_responses(ir);
+            }
+            let response = match client.call_tool_once(params).await {
+                Ok(resp) => resp,
+                Err(error) => {
+                    self.cache.remove(&key);
+                    slot.evict(&client.client).await;
+                    return Err(error.into());
+                }
+            };
+            match response {
+                CallToolResponse::Complete(result) => {
+                    return Ok(rmcp_result_to_tool_output(&result));
+                }
+                CallToolResponse::Task(created) => {
+                    return self
+                        .poll_task(&client, server, tool, &args_value, created.task)
+                        .await;
+                }
+                CallToolResponse::InputRequired(req) => {
+                    let empty = rmcp::model::InputRequests::new();
+                    let (auto, elicitations) =
+                        split_input_requests(req.input_requests.as_ref().unwrap_or(&empty));
+                    if elicitations.is_empty() && !auto.is_empty() {
+                        request_state = req.request_state;
+                        input_responses = Some(auto);
+                        continue;
+                    }
+                    let pending = PendingMrtr {
+                        server: server.to_owned(),
+                        tool: tool.to_owned(),
+                        arguments: args_value,
+                        request_state: req.request_state.map(Value::String),
+                        task_id: None,
+                        resolved_responses: auto,
+                        elicitations,
+                    };
+                    return Ok(self.record_pending_elicitation(pending));
+                }
+                _ => {
+                    anyhow::bail!("unexpected MCP call_tool_once response on {server}/{tool}");
+                }
+            }
+        }
+        anyhow::bail!("MCP MRTR loop on {server}/{tool} exceeded {DEFAULT_MRTR_MAX_ROUNDS} rounds")
+    }
+}
+
+/// Wrapper implementing [`ToolProvider`] for `Arc<McpToolProvider>` so Code Mode
+/// can spawn nested `js.wasm` runs backed by [`CommandMcpTools`].
+#[derive(Clone)]
+pub struct SharedMcpTools(pub Arc<McpToolProvider>);
+
+#[async_trait::async_trait]
+impl ToolProvider for SharedMcpTools {
+    async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+        self.0.list().await
+    }
+
+    async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
+        let out = self.invoke_rich(name, args_json).await?;
+        if out.is_error {
+            anyhow::bail!(out.text);
+        }
+        Ok(out.text)
+    }
+
+    async fn invoke_rich(&self, name: String, args_json: String) -> anyhow::Result<ToolOutput> {
+        if name == self.0.meta_names.code_mode {
+            return self.0.handle_code_mode(&args_json, None).await;
+        }
+        self.0.invoke_rich(name, args_json).await
+    }
+}
+
+/// Adapter handed to `js.wasm` commands (`molecule:tools/call`) exposing all
+/// direct MCP tools while preventing recursive Code Mode calls.
+pub struct CommandMcpTools(pub Arc<McpToolProvider>);
+
+#[async_trait::async_trait]
+impl ToolProvider for CommandMcpTools {
+    async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+        self.0.list_all_direct().await
+    }
+
+    async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
+        let out = self.invoke_rich(name, args_json).await?;
+        if out.is_error {
+            anyhow::bail!(out.text);
+        }
+        Ok(out.text)
+    }
+
+    async fn invoke_rich(&self, name: String, args_json: String) -> anyhow::Result<ToolOutput> {
+        if name == self.0.meta_names.code_mode {
+            anyhow::bail!(
+                "recursive {} is not permitted inside Code Mode",
+                self.0.meta_names.code_mode
+            );
+        }
+        self.0.invoke_rich(name, args_json).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolProvider for McpToolProvider {
+    async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+        let granted = self.granted_tools().await;
+        let mut specs = if granted.is_empty() {
+            Vec::new()
+        } else if granted.len() <= self.direct_max {
+            granted.iter().map(mcp_direct_spec).collect()
+        } else {
+            vec![
+                mcp_search_spec(&self.meta_names, &granted),
+                mcp_call_spec(&self.meta_names),
+            ]
+        };
+
+        let caps = self.capability_servers();
+        if !caps.resources.is_empty() {
+            specs.push(mcp_resources_spec(&self.meta_names, &caps.resources));
+        }
+        if !caps.prompts.is_empty() {
+            specs.push(mcp_prompts_spec(&self.meta_names, &caps.prompts));
+        }
+        if !caps.events.is_empty() {
+            specs.push(mcp_events_spec(&self.meta_names, &caps.events));
+        }
+        if !caps.skills.is_empty() {
+            specs.push(mcp_skills_spec(&self.meta_names, &caps.skills));
+        }
+        if self
+            .code_mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            specs.push(mcp_code_mode_spec(&self.meta_names));
+        }
+        Ok(specs)
+    }
+
+    async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
+        let out = self.invoke_rich(name, args_json).await?;
+        if out.is_error {
+            anyhow::bail!(out.text);
+        }
+        Ok(out.text)
+    }
+
+    async fn invoke_rich(&self, name: String, args_json: String) -> anyhow::Result<ToolOutput> {
+        if name == self.meta_names.search_tools {
+            return Ok(text_output(self.search(&args_json).await?));
+        }
+        if name == self.meta_names.call_tool {
+            let (target_name, target_args) =
+                unwrap_call_tool(&args_json).map_err(anyhow::Error::msg)?;
+            return self.call_rich(&target_name, &target_args).await;
+        }
+        if name == self.meta_names.resources {
+            return self.handle_resources(&args_json).await;
+        }
+        if name == self.meta_names.prompts {
+            return self.handle_prompts(&args_json).await;
+        }
+        if name == self.meta_names.events {
+            return self.handle_events(&args_json).await;
+        }
+        if name == self.meta_names.skills {
+            return self.handle_skills(&args_json).await;
+        }
+        if name == self.meta_names.code_mode {
+            anyhow::bail!(
+                "{} requires SharedMcpTools wrapper",
+                self.meta_names.code_mode
+            );
+        }
+        self.call_rich(&name, &args_json).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: MRTR request splitting, base64, search, ToolSpec builders
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct CapabilityServers {
+    resources: Vec<String>,
+    prompts: Vec<String>,
+    skills: Vec<String>,
+    events: Vec<String>,
+}
+
+fn text_output(text: String) -> ToolOutput {
+    ToolOutput {
+        text,
+        blocks: Vec::new(),
+        structured_json: None,
+        meta_json: None,
+        is_error: false,
+    }
+}
+
+fn split_input_requests(
+    requests: &rmcp::model::InputRequests,
+) -> (InputResponses, Vec<PendingElicitation>) {
+    let mut auto = InputResponses::new();
+    let mut elicitations = Vec::new();
+    for (key, req) in requests {
+        match req {
+            InputRequest::ListRoots(_) => {
+                auto.insert(
+                    key.clone(),
+                    json!({
+                        "roots": [
+                            {"uri": "file:///work", "name": "work"},
+                            {"uri": "file:///workspace", "name": "workspace"},
+                        ]
+                    }),
+                );
+            }
+            InputRequest::Elicitation(elicit) => match &elicit.params {
+                ElicitRequestParams::FormElicitationParams {
+                    message,
+                    requested_schema,
+                    ..
+                } => {
+                    elicitations.push(PendingElicitation {
+                        request_key: key.clone(),
+                        message: message.clone(),
+                        mode: "form".to_owned(),
+                        requested_schema: serde_json::to_value(requested_schema).ok(),
+                        url: None,
+                        elicitation_id: None,
+                    });
+                }
+                ElicitRequestParams::UrlElicitationParams {
+                    message,
+                    url,
+                    elicitation_id,
+                    ..
+                } => {
+                    elicitations.push(PendingElicitation {
+                        request_key: key.clone(),
+                        message: message.clone(),
+                        mode: "url".to_owned(),
+                        requested_schema: None,
+                        url: Some(url.clone()),
+                        elicitation_id: (!elicitation_id.is_empty())
+                            .then(|| elicitation_id.clone()),
+                    });
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    (auto, elicitations)
+}
+
+fn extract_resource_bytes(contents: &[ResourceContents]) -> anyhow::Result<Vec<u8>> {
+    let Some(first) = contents.first() else {
+        anyhow::bail!("empty resource response");
+    };
+    match first {
+        ResourceContents::TextResourceContents { text, .. } => Ok(text.as_bytes().to_vec()),
+        ResourceContents::BlobResourceContents { blob, .. } => {
+            decode_base64(blob).map_err(|e| anyhow::anyhow!("decoding base64 skill resource: {e}"))
+        }
+        _ => anyhow::bail!("unsupported MCP resource content variant"),
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            other => Err(format!("invalid base64 byte {other}")),
+        }
+    };
+    if !clean.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_owned());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn search_tools<'a>(granted: &'a [GrantedTool], query: &str) -> Vec<&'a GrantedTool> {
+    let terms: Vec<String> = query
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|term| !term.is_empty())
+        .map(|term| term.trim_start_matches(MCP_PREFIX).to_lowercase())
+        .collect();
+    let mut scored: Vec<(bool, usize, &GrantedTool)> = granted
+        .iter()
+        .filter_map(|granted| {
+            let server = granted.server.to_lowercase();
+            let tool = granted.tool.name.to_lowercase();
+            let description = granted
+                .tool
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase();
+            let exact = terms.iter().any(|term| {
+                *term == tool
+                    || ["__", ".", "/"]
+                        .iter()
+                        .any(|sep| *term == format!("{server}{sep}{tool}"))
+            });
+            let score = terms
+                .iter()
+                .map(|term| {
+                    if server.contains(term.as_str()) || tool.contains(term.as_str()) {
+                        2
+                    } else if description.contains(term.as_str()) {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .sum::<usize>();
+            (exact || score > 0).then_some((exact, score, granted))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    scored
+        .into_iter()
+        .take(MCP_SEARCH_MAX)
+        .map(|(_, _, granted)| granted)
+        .collect()
+}
+
+fn mcp_direct_spec(granted: &GrantedTool) -> ToolSpec {
+    ToolSpec {
+        name: format!("{MCP_PREFIX}{}__{}", granted.server, granted.tool.name),
+        title: granted.tool.title.clone(),
+        description: granted
+            .tool
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned(),
+        parameters_json: Value::Object((*granted.tool.input_schema).clone()).to_string(),
+        output_schema_json: granted
+            .tool
+            .output_schema
+            .as_ref()
+            .map(|s| Value::Object((**s).clone()).to_string()),
+        annotations_json: granted
+            .tool
+            .annotations
+            .as_ref()
+            .and_then(|a| serde_json::to_string(a).ok()),
+    }
+}
+
+fn mcp_search_spec(names: &MetaToolNames, granted: &[GrantedTool]) -> ToolSpec {
+    let mut description = format!(
+        "Look MCP tools up before calling them with {}: returns each matching tool's server, name, description, JSON Schema parameters, outputSchema and annotations. Query with tool names from the list below (several at once, space-separated) or with keywords.\n\nMCP tools by server:",
+        names.call_tool
+    );
+    let mut server: Option<&str> = None;
+    for granted in granted {
+        if server == Some(granted.server.as_str()) {
+            description.push_str(", ");
+        } else {
+            description.push_str("\n- ");
+            description.push_str(&granted.server);
+            description.push_str(": ");
+            server = Some(&granted.server);
+        }
+        description.push_str(&granted.tool.name);
+    }
+    ToolSpec {
+        name: names.search_tools.clone(),
+        title: Some("Search MCP Tools".to_owned()),
+        description,
+        parameters_json: json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Tool names or keywords, space-separated."
+                }
+            },
+            "required": ["query"]
+        })
+        .to_string(),
+        output_schema_json: None,
+        annotations_json: Some(json!({"readOnlyHint": true}).to_string()),
+    }
+}
+
+fn mcp_call_spec(names: &MetaToolNames) -> ToolSpec {
+    ToolSpec {
+        name: names.call_tool.clone(),
+        title: Some("Call MCP Tool".to_owned()),
+        description: format!(
+            "Call an MCP tool after looking its schema up with {}.",
+            names.search_tools
+        ),
+        parameters_json: json!({
+            "type": "object",
+            "properties": {
+                "server": { "type": "string", "description": "Server name from search_tools." },
+                "tool": { "type": "string", "description": "Tool name on that server." },
+                "arguments": { "type": "object", "description": "Arguments matching the tool's parameters." }
+            },
+            "required": ["server", "tool"]
+        })
+        .to_string(),
+        output_schema_json: None,
+        annotations_json: None,
+    }
+}
+
+fn mcp_resources_spec(names: &MetaToolNames, servers: &[String]) -> ToolSpec {
+    ToolSpec {
+        name: names.resources.clone(),
+        title: Some("MCP Resources".to_owned()),
+        description: format!(
+            "List or read MCP resources from servers supporting resources ({}).",
+            servers.join(", ")
+        ),
+        parameters_json: json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "read"] },
+                "server": { "type": "string" },
+                "uri": { "type": "string", "description": "Resource URI (required for action=\"read\")." }
+            },
+            "required": ["action", "server"]
+        })
+        .to_string(),
+        output_schema_json: None,
+        annotations_json: Some(json!({"readOnlyHint": true}).to_string()),
+    }
+}
+
+fn mcp_prompts_spec(names: &MetaToolNames, servers: &[String]) -> ToolSpec {
+    ToolSpec {
+        name: names.prompts.clone(),
+        title: Some("MCP Prompts".to_owned()),
+        description: format!(
+            "List or fetch MCP prompt templates from servers supporting prompts ({}).",
+            servers.join(", ")
+        ),
+        parameters_json: json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "get"] },
+                "server": { "type": "string" },
+                "name": { "type": "string", "description": "Prompt name (required for action=\"get\")." },
+                "arguments": { "type": "object" }
+            },
+            "required": ["action", "server"]
+        })
+        .to_string(),
+        output_schema_json: None,
+        annotations_json: Some(json!({"readOnlyHint": true}).to_string()),
+    }
+}
+
+fn mcp_events_spec(names: &MetaToolNames, servers: &[String]) -> ToolSpec {
+    ToolSpec {
+        name: names.events.clone(),
+        title: Some("MCP Events".to_owned()),
+        description: format!(
+            "List, poll, subscribe, or drain typed MCP events (SEP-3415) from servers supporting events ({}).",
+            servers.join(", ")
+        ),
+        parameters_json: json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "poll", "subscribe", "drain"] },
+                "server": { "type": "string" },
+                "channel": { "type": "string" },
+                "cursor": { "type": "string" },
+                "limit": { "type": "integer" }
+            },
+            "required": ["action"]
+        })
+        .to_string(),
+        output_schema_json: None,
+        annotations_json: Some(json!({"readOnlyHint": true}).to_string()),
+    }
+}
+
+fn mcp_skills_spec(names: &MetaToolNames, servers: &[String]) -> ToolSpec {
+    ToolSpec {
+        name: names.skills.clone(),
+        title: Some("MCP Skills".to_owned()),
+        description: format!(
+            "Discover, verify, and optionally materialize remote skills (SEP-2640) from servers supporting skills ({}).",
+            servers.join(", ")
+        ),
+        parameters_json: json!({
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "get", "materialize"] },
+                "server": { "type": "string" },
+                "uri": { "type": "string", "description": "Skill URI (required for action=\"get\" or \"materialize\")." }
+            },
+            "required": ["action", "server"]
+        })
+        .to_string(),
+        output_schema_json: None,
+        annotations_json: Some(json!({"readOnlyHint": true}).to_string()),
+    }
+}
+
+fn mcp_code_mode_spec(names: &MetaToolNames) -> ToolSpec {
+    ToolSpec {
+        name: names.code_mode.clone(),
+        title: Some("Code Mode (TypeScript/JS)".to_owned()),
+        description: "Run sandboxed TypeScript/JavaScript inside the Wasm JS runtime with `mcp.<server>.<tool>(args)` proxies, `tools.list()`, `tools.describe(name)`, `fetch()` (subject to host HTTP policy), and `/work` filesystem access. Ideal for chaining multiple MCP calls, filtering large results in code, and returning a compact summary.".to_owned(),
+        parameters_json: json!({
+            "type": "object",
+            "properties": {
+                "code": { "type": "string", "description": "TypeScript or JavaScript body (top-level await and return supported)." },
+                "args": { "type": "array", "items": { "type": "string" }, "description": "Optional argv passed to process.argv." }
+            },
+            "required": ["code"]
+        })
+        .to_string(),
+        output_schema_json: None,
+        annotations_json: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    use axum::response::IntoResponse;
+
+    #[tokio::test]
+    async fn direct_list_tasks_mrtr_resume_and_fifo_serialization() {
+        let active_writes = Arc::new(AtomicUsize::new(0));
+        let max_writes = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let aw = active_writes.clone();
+        let mw = max_writes.clone();
+        let p_c = polls.clone();
+
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |body: bytes::Bytes| {
+                let aw = aw.clone();
+                let mw = mw.clone();
+                let polls = p_c.clone();
+                async move {
+                    let msg: Value = serde_json::from_slice(&body).unwrap();
+                    let id = msg["id"].clone();
+                    let method = msg["method"].as_str();
+                    let result = match method {
+                        Some("initialize") => json!({
+                            "protocolVersion": "2026-07-28",
+                            "capabilities": {
+                                "tools": {},
+                                "extensions": {
+                                    "io.modelcontextprotocol/tasks": {},
+                                    "io.modelcontextprotocol/events": {}
+                                }
+                            },
+                            "serverInfo": { "name": "test-mcp", "version": "1.0" }
+                        }),
+                        Some("tools/list") => json!({
+                            "tools": [
+                                {
+                                    "name": "mutate",
+                                    "title": "Mutate",
+                                    "description": "Write operation",
+                                    "inputSchema": { "type": "object" },
+                                    "outputSchema": { "type": "object", "properties": { "ok": { "type": "boolean" } } },
+                                    "annotations": { "readOnlyHint": false }
+                                },
+                                {
+                                    "name": "slow_job",
+                                    "description": "Async MCP Task",
+                                    "inputSchema": { "type": "object" }
+                                },
+                                {
+                                    "name": "ask_seat",
+                                    "description": "MRTR form elicitation",
+                                    "inputSchema": { "type": "object" }
+                                }
+                            ]
+                        }),
+                        Some("tools/call") => match msg["params"]["name"].as_str() {
+                            Some("mutate") => {
+                                let cur = aw.fetch_add(1, SeqCst) + 1;
+                                mw.fetch_max(cur, SeqCst);
+                                tokio::time::sleep(Duration::from_millis(60)).await;
+                                aw.fetch_sub(1, SeqCst);
+                                json!({
+                                    "content": [{ "type": "text", "text": "mutated" }],
+                                    "structuredContent": { "ok": true }
+                                })
+                            }
+                            Some("slow_job") => json!({
+                                "resultType": "task",
+                                "taskId": "task-42",
+                                "status": "working",
+                                "statusMessage": "starting",
+                                "createdAt": "2026-11-28T00:00:00Z",
+                                "lastUpdatedAt": "2026-11-28T00:00:00Z",
+                                "ttlMs": 60000,
+                                "pollIntervalMs": 50
+                            }),
+                            Some("ask_seat") => {
+                                if let Some(ir) = msg["params"].get("inputResponses") {
+                                    let seat = ir["seat_q"]["content"]["seat"].as_str().unwrap();
+                                    json!({
+                                        "resultType": "complete",
+                                        "content": [{ "type": "text", "text": format!("seat={seat}") }]
+                                    })
+                                } else {
+                                    json!({
+                                        "resultType": "input_required",
+                                        "requestState": "rs-1",
+                                        "inputRequests": {
+                                            "seat_q": {
+                                                "method": "elicitation/create",
+                                                "params": {
+                                                    "mode": "form",
+                                                    "message": "Pick a seat",
+                                                    "requestedSchema": {
+                                                        "type": "object",
+                                                        "properties": { "seat": { "type": "string" } }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    })
+                                }
+                            }
+                            _ => json!({ "content": [] }),
+                        },
+                        Some("tasks/get") => {
+                            let n = polls.fetch_add(1, SeqCst);
+                            if n == 0 {
+                                json!({
+                                    "resultType": "complete",
+                                    "taskId": "task-42",
+                                    "status": "working",
+                                    "statusMessage": "halfway",
+                                    "createdAt": "2026-11-28T00:00:00Z",
+                                    "lastUpdatedAt": "2026-11-28T00:00:01Z",
+                                    "ttlMs": 60000,
+                                    "pollIntervalMs": 50
+                                })
+                            } else {
+                                json!({
+                                    "resultType": "complete",
+                                    "taskId": "task-42",
+                                    "status": "completed",
+                                    "createdAt": "2026-11-28T00:00:00Z",
+                                    "lastUpdatedAt": "2026-11-28T00:00:02Z",
+                                    "ttlMs": 60000,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": "task done" }]
+                                    }
+                                })
+                            }
+                        }
+                        _ => json!({}),
+                    };
+                    let mut resp =
+                        axum::Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+                            .into_response();
+                    resp.headers_mut().insert(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("application/json"),
+                    );
+                    resp
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let source = Arc::new(StaticServerSource::new(vec![McpServerConfig {
+            name: "srv".to_owned(),
+            upstream: format!("http://{addr}/mcp").parse().unwrap(),
+            credential: None,
+            allowed_tools: None,
+        }]));
+        let provider = Arc::new(McpToolProvider::new(
+            source,
+            McpScope::default(),
+            Arc::default(),
+        ));
+
+        // 1. Lists tools directly with outputSchema & annotations.
+        let tools = provider.list().await.unwrap();
+        let mutate = tools.iter().find(|t| t.name == "mcp__srv__mutate").unwrap();
+        assert!(mutate.output_schema_json.as_deref().unwrap().contains("ok"));
+        assert!(
+            mutate
+                .annotations_json
+                .as_deref()
+                .unwrap()
+                .contains("readOnlyHint")
+        );
+
+        // 2. Concurrent readOnlyHint=false writes serialize FIFO (max concurrency = 1).
+        let (r1, r2) = tokio::join!(
+            provider.invoke_rich("mcp__srv__mutate".to_owned(), "{}".to_owned()),
+            provider.invoke_rich("mcp__srv__mutate".to_owned(), "{}".to_owned()),
+        );
+        assert_eq!(r1.unwrap().text, "mutated");
+        assert_eq!(r2.unwrap().text, "mutated");
+        assert_eq!(max_writes.load(SeqCst), 1);
+
+        // 3. MCP Task polls to completion.
+        let task_out = provider
+            .invoke_rich("mcp__srv__slow_job".to_owned(), "{}".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(task_out.text, "task done");
+
+        // 4. MRTR elicitation pauses via callback and resumes with user input.
+        let captured = Arc::new(std::sync::Mutex::new(None::<PendingMrtr>));
+        let cap_c = captured.clone();
+        provider.set_turn_context(
+            None,
+            None,
+            None,
+            Some(Arc::new(move |pending| {
+                *cap_c.lock().unwrap() = Some(pending);
+            })),
+        );
+        let paused = provider
+            .invoke_rich("mcp__srv__ask_seat".to_owned(), "{}".to_owned())
+            .await
+            .unwrap();
+        assert!(paused.text.contains("Pick a seat"));
+        let pending = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("elicitation recorded");
+        let resumed = provider
+            .resume_pending_mrtr(&pending, &json!({ "prompt": "aisle" }))
+            .await
+            .unwrap();
+        assert_eq!(resumed.text, "seat=aisle");
+    }
+}

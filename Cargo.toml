@@ -28,3 +28,29 @@ debug = 0
 [profile.test.package."*"]
 debug = 0
 
+# Compiling large Wasm components (StarlingMonkey js.wasm, coreutils.wasm,
+# python3.wasm) under unoptimized Cranelift takes minutes per component in
+# debug tests. Optimize only the Wasm compiler backend crates in dev/test.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+
+[profile.dev.package.cranelift-native]
+opt-level = 2
+
+[profile.dev.package.regalloc2]
+opt-level = 2
+
+[profile.dev.package.wasmparser]
+opt-level = 2
+
+[profile.dev.package.wasmtime]
+opt-level = 2
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 2
+
+[profile.dev.package.wasmtime-environ]
+opt-level = 2
