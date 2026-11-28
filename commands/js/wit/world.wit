@@ -1,0 +1,6 @@
+package molecule:js;
+
+world js {
+    include molecule:agent/command@0.1.0;
+    import molecule:tools/call@0.1.0;
+}

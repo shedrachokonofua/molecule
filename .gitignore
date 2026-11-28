@@ -15,3 +15,5 @@ spikes/lg2-wasi/build/
 spikes/lg2-wasi/ws/
 spikes/lg2-wasi/home/
 .tools/
+commands/*/.tools/
+commands/*/node_modules/

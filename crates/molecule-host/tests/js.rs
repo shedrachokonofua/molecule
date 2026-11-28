@@ -1,0 +1,585 @@
+//! Integration tests for the StarlingMonkey `js` command component (`js`, `bun`, `node`, `tool`).
+
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use molecule_host::hooks::{
+    ApprovalPayload, CommandCapabilities, Control, ControlSource, PolicyHook, PolicyVerdict,
+    ToolCall, ToolOutput, ToolProvider, ToolSpec,
+};
+use molecule_host::http::{
+    DirectHostRule, HttpEgressPolicy, HttpError, HttpHandler, HttpRequest, HttpResponse,
+    HttpResponseBody, RouteRule,
+};
+use molecule_host::limits::Limits;
+use molecule_host::process::{
+    CommandHostContext, CommandSpec, OUTPUT_CAP_BYTES, run_command, run_command_with_context,
+};
+use molecule_host::registry::Registry;
+use molecule_host::testing::{components_dir, require_component};
+use molecule_host::workspace::{Workspace, WorkspaceMode};
+
+static JS_REGISTRY: LazyLock<Option<Registry>> = LazyLock::new(|| {
+    require_component("js")?;
+    let dir = components_dir()?;
+    Some(Registry::load(&dir).expect("load component registry with js.wasm"))
+});
+
+fn js_caps() -> HashMap<String, CommandCapabilities> {
+    let caps = CommandCapabilities {
+        http_outgoing: true,
+        tools_call: true,
+        ..CommandCapabilities::default()
+    };
+    let mut map = HashMap::new();
+    for name in ["js", "bun", "node", "tool"] {
+        map.insert(name.to_string(), caps);
+    }
+    map
+}
+
+#[tokio::test]
+async fn js_without_capabilities_is_refused_fail_closed() -> anyhow::Result<()> {
+    let Some(registry) = JS_REGISTRY.as_ref() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::new(dir.path().to_path_buf(), WorkspaceMode::ReadWrite);
+    let spec = CommandSpec::new("js", ["-e", "console.log('hi')"]);
+    let err = run_command(registry, &ws, &spec)
+        .await
+        .expect_err("js without CommandCapabilities must fail closed at instantiation");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("molecule:tools") || msg.contains("wasi:http"),
+        "expected missing capability import error, got: {msg}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn js_runs_typescript_node_fs_stdin_lock_and_exit_codes() -> anyhow::Result<()> {
+    let Some(registry) = JS_REGISTRY.as_ref() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::new(dir.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let script = r#"
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+interface Report {
+  stdin: string;
+  lockBlocked: boolean;
+  home: string;
+  main: boolean;
+  count: string;
+}
+
+const stdinText: string = fs.readFileSync(0, 'utf-8').trim();
+const uniTokens = "Café 2026!".toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+if (uniTokens.join(",") !== "café,2026") throw new Error("unicode prop regex failed: " + uniTokens.join(","));
+const lockPath = path.join(os.homedir(), '.cache', 'test.lock');
+fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY);
+let lockBlocked = false;
+try {
+  fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY);
+} catch (e) {
+  lockBlocked = (e as { code?: string }).code === 'EEXIST';
+}
+fs.closeSync(fd);
+fs.unlinkSync(lockPath);
+
+const sab = new SharedArrayBuffer(4);
+Atomics.wait(new Int32Array(sab), 0, 0, 5);
+
+const tmp = '/work/out.tmp';
+const dst = '/work/out.json';
+const report: Report = {
+  stdin: stdinText,
+  lockBlocked,
+  home: os.homedir(),
+  main: Boolean(import.meta.main),
+  count: (12345).toLocaleString('en-US'),
+};
+fs.writeFileSync(tmp, JSON.stringify(report), 'utf-8');
+fs.renameSync(tmp, dst);
+console.log(fs.readFileSync(dst, 'utf-8'));
+"#;
+    std::fs::write(dir.path().join("test.ts"), script)?;
+
+    let mut spec = CommandSpec::new("bun", ["/work/test.ts"]);
+    spec.stdin = b"hello from stdin\n".to_vec();
+    spec.env.push(("HOME".to_string(), "/work".to_string()));
+
+    let ctx = CommandHostContext {
+        command_capabilities: js_caps(),
+        ..CommandHostContext::default()
+    };
+    let out = run_command_with_context(
+        registry,
+        &ws,
+        &spec,
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx.clone(),
+    )
+    .await?;
+    assert_eq!(
+        out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(parsed["stdin"], "hello from stdin");
+    assert_eq!(parsed["lockBlocked"], true);
+    assert_eq!(parsed["home"], "/work");
+    assert_eq!(parsed["main"], true);
+
+    let exit_spec = CommandSpec::new("node", ["-e", "process.exit(2)"]);
+    let exit_out = run_command_with_context(
+        registry,
+        &ws,
+        &exit_spec,
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx,
+    )
+    .await?;
+    assert_eq!(exit_out.code, 2);
+    Ok(())
+}
+
+#[allow(dead_code)]
+struct SeenRequest {
+    method: String,
+    uri: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+struct MockHttpHandler {
+    seen: Arc<Mutex<Vec<SeenRequest>>>,
+}
+
+#[async_trait]
+impl HttpHandler for MockHttpHandler {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let headers: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned()))
+            .collect();
+        self.seen.lock().unwrap().push(SeenRequest {
+            method: req.method.clone(),
+            uri: req.uri.clone(),
+            headers,
+            body: req.body.to_vec(),
+        });
+        if req.uri.contains("blocked.example") {
+            return Err(HttpError::Denied("blocked by policy".to_string()));
+        }
+        if req.uri.ends_with("/progress") {
+            let chunks = vec![
+                Ok(Bytes::from_static(
+                    b"data: {\"phase\":\"running\",\"percent\":50}\n\n",
+                )),
+                Ok(Bytes::from_static(
+                    b"data: {\"phase\":\"complete\",\"result\":{\"downloadUrl\":\"/dl/out.bin\"}}\n\n",
+                )),
+            ];
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("content-type".to_string(), b"text/event-stream".to_vec())],
+                body: HttpResponseBody::Stream(Box::pin(futures::stream::iter(chunks))),
+            });
+        }
+        if req.uri.ends_with("/dl/out.bin") {
+            return Ok(HttpResponse::bytes(
+                200,
+                vec![(
+                    "content-type".to_string(),
+                    b"application/octet-stream".to_vec(),
+                )],
+                b"RESULT-BYTES".as_slice(),
+            ));
+        }
+        Ok(HttpResponse::bytes(
+            200,
+            vec![("content-type".to_string(), b"application/json".to_vec())],
+            r#"{"async":true,"jobId":"j1"}"#,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn js_fetch_supports_formdata_bun_file_sse_stream_bun_write_and_policy_denial()
+-> anyhow::Result<()> {
+    let Some(registry) = JS_REGISTRY.as_ref() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("input.txt"), "upload-payload")?;
+    let ws = Workspace::new(dir.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let script = r#"
+import { mkdir } from 'node:fs/promises';
+import { dirname } from 'node:path';
+
+let denied = false;
+try {
+  await fetch('https://blocked.example/secret');
+} catch {
+  denied = true;
+}
+
+const form = new FormData();
+const f = Bun.file('/work/input.txt');
+if (!(await f.exists())) throw new Error('missing input.txt');
+form.append('file', f, 'input.txt');
+const res = await fetch('http://snapotter.internal/api/v1/tools/pdf/merge', {
+  method: 'POST',
+  body: form,
+  signal: AbortSignal.timeout(10_000),
+});
+const init = await res.json();
+
+const sseRes = await fetch(`http://snapotter.internal/api/v1/jobs/${init.jobId}/progress`);
+const dec = new TextDecoder();
+let buf = '';
+let dlUrl = '';
+for await (const chunk of sseRes.body!) {
+  buf += dec.decode(chunk, { stream: true });
+  let nl: number;
+  while ((nl = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (line.startsWith('data:')) {
+      const frame = JSON.parse(line.slice(5));
+      if (frame.phase === 'complete') dlUrl = frame.result.downloadUrl;
+    }
+  }
+}
+
+const dlRes = await fetch(`http://snapotter.internal${dlUrl}`);
+const outPath = '/work/out/result.bin';
+await mkdir(dirname(outPath), { recursive: true });
+const written = await Bun.write(outPath, dlRes);
+console.log(JSON.stringify({ denied, dlUrl, written }));
+"#;
+    std::fs::write(dir.path().join("flow.ts"), script)?;
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ctx = CommandHostContext {
+        http_handler: Arc::new(MockHttpHandler { seen: seen.clone() }),
+        command_capabilities: js_caps(),
+        ..CommandHostContext::default()
+    };
+    let out = run_command_with_context(
+        registry,
+        &ws,
+        &CommandSpec::new("bun", ["/work/flow.ts"]),
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx,
+    )
+    .await?;
+    assert_eq!(
+        out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(parsed["denied"], true);
+    assert_eq!(parsed["dlUrl"], "/dl/out.bin");
+    assert_eq!(parsed["written"], 12);
+    assert_eq!(
+        std::fs::read(dir.path().join("out/result.bin"))?,
+        b"RESULT-BYTES"
+    );
+    let reqs = seen.lock().unwrap();
+    let upload = reqs
+        .iter()
+        .find(|r| r.uri.contains("/tools/pdf/merge"))
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&upload.body).contains("upload-payload"),
+        "multipart body must contain uploaded file contents"
+    );
+    Ok(())
+}
+
+struct MockTools;
+#[async_trait]
+impl ToolProvider for MockTools {
+    async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+        Ok(vec![
+            ToolSpec {
+                name: "mcp__demo__add".to_string(),
+                title: Some("Add".to_string()),
+                description: "Add two numbers".to_string(),
+                parameters_json: r#"{"type":"object","properties":{"a":{"type":"number"},"b":{"type":"number"}},"required":["a","b"]}"#.to_string(),
+                output_schema_json: Some(r#"{"type":"object","properties":{"sum":{"type":"number"}},"required":["sum"]}"#.to_string()),
+                annotations_json: Some(r#"{"readOnlyHint":true}"#.to_string()),
+            },
+            ToolSpec {
+                name: "mcp__demo__secret_delete".to_string(),
+                title: None,
+                description: "Denied mutating tool".to_string(),
+                parameters_json: r#"{"type":"object"}"#.to_string(),
+                output_schema_json: None,
+                annotations_json: Some(r#"{"readOnlyHint":false}"#.to_string()),
+            },
+            ToolSpec {
+                name: "mcp__demo__needs_approval".to_string(),
+                title: None,
+                description: "Requires approval".to_string(),
+                parameters_json: r#"{"type":"object"}"#.to_string(),
+                output_schema_json: None,
+                annotations_json: None,
+            },
+        ])
+    }
+
+    async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
+        Ok(format!("{name}:{args_json}"))
+    }
+
+    async fn invoke_rich(&self, name: String, args_json: String) -> anyhow::Result<ToolOutput> {
+        if name == "mcp__demo__add" {
+            let v: serde_json::Value = serde_json::from_str(&args_json)?;
+            let sum = v["a"].as_i64().unwrap_or(0) + v["b"].as_i64().unwrap_or(0);
+            let structured = serde_json::json!({ "sum": sum }).to_string();
+            return Ok(ToolOutput {
+                text: structured.clone(),
+                blocks: Vec::new(),
+                structured_json: Some(structured),
+                meta_json: None,
+                is_error: false,
+            });
+        }
+        Ok(ToolOutput {
+            text: format!("ok:{name}"),
+            blocks: Vec::new(),
+            structured_json: None,
+            meta_json: None,
+            is_error: false,
+        })
+    }
+}
+
+struct MockPolicy;
+#[async_trait]
+impl PolicyHook for MockPolicy {
+    async fn check(&self, call: &ToolCall) -> anyhow::Result<PolicyVerdict> {
+        match call.name.as_str() {
+            "mcp__demo__secret_delete" => Ok(PolicyVerdict::Deny("forbidden".to_string())),
+            "mcp__demo__needs_approval" => Ok(PolicyVerdict::Ask("appr-1".to_string())),
+            _ => Ok(PolicyVerdict::Allow),
+        }
+    }
+}
+
+struct AutoApproveControl(Mutex<Vec<Control>>);
+#[async_trait]
+impl ControlSource for AutoApproveControl {
+    async fn poll(&self) -> Vec<Control> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn js_codemode_and_tool_cli_enforce_policy_and_work_through_bash() -> anyhow::Result<()> {
+    let Some(registry) = JS_REGISTRY.as_ref() else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::new(dir.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    let ctx = CommandHostContext {
+        tool_provider: Some(Arc::new(MockTools)),
+        policy_hook: Arc::new(MockPolicy),
+        control_source: Arc::new(AutoApproveControl(Mutex::new(vec![Control::Approval(
+            ApprovalPayload {
+                id: "appr-1".to_string(),
+                approved: true,
+            },
+        )]))),
+        command_capabilities: js_caps(),
+        ..CommandHostContext::default()
+    };
+
+    let list_out = run_command_with_context(
+        registry,
+        &ws,
+        &CommandSpec::new("tool", ["list"]),
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx.clone(),
+    )
+    .await?;
+    assert_eq!(list_out.code, 0);
+    assert!(String::from_utf8_lossy(&list_out.stdout).contains("mcp__demo__add"));
+
+    let desc_out = run_command_with_context(
+        registry,
+        &ws,
+        &CommandSpec::new("tool", ["describe", "mcp__demo__add"]),
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx.clone(),
+    )
+    .await?;
+    assert_eq!(desc_out.code, 0);
+    let desc_json: serde_json::Value = serde_json::from_slice(&desc_out.stdout)?;
+    assert!(
+        desc_json["signature"]
+            .as_str()
+            .unwrap()
+            .contains("sum: number")
+    );
+
+    let code = r#"
+const r1 = await mcp.demo.add({ a: 20, b: 22 });
+let deniedErr = '';
+try {
+  await mcp.demo.secret_delete({});
+} catch (e) {
+  deniedErr = String((e as Error).message || e);
+}
+const approved = await mcp.demo.needs_approval({});
+return { sum: r1.sum, denied: deniedErr.includes('forbidden'), approved };
+"#;
+    let cm_out = run_command_with_context(
+        registry,
+        &ws,
+        &CommandSpec::new("js", ["-e", code]),
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx.clone(),
+    )
+    .await?;
+    assert_eq!(
+        cm_out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&cm_out.stderr)
+    );
+    let cm_json: serde_json::Value = serde_json::from_slice(&cm_out.stdout)?;
+    assert_eq!(cm_json["sum"], 42);
+    assert_eq!(cm_json["denied"], true);
+    assert_eq!(cm_json["approved"], "ok:mcp__demo__needs_approval");
+
+    if registry.get("bash").is_some() {
+        let bash_out = run_command_with_context(
+            registry,
+            &ws,
+            &CommandSpec::new(
+                "bash",
+                ["-c", r#"tool call mcp__demo__add '{"a":3,"b":4}'"#],
+            ),
+            &Limits::default(),
+            None,
+            OUTPUT_CAP_BYTES,
+            ctx,
+        )
+        .await?;
+        assert_eq!(
+            bash_out.code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&bash_out.stderr)
+        );
+        let nested: serde_json::Value = serde_json::from_slice(&bash_out.stdout)?;
+        assert_eq!(nested["sum"], 7);
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let has_secret = req_text.contains("authorization: Bearer top-secret")
+                || req_text.contains("Authorization: Bearer top-secret");
+            let body = format!("{{\"injected\":{has_secret}}}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let policy = HttpEgressPolicy::new()
+        .with_route(RouteRule {
+            virtual_authority: "api.daimyo.internal".to_string(),
+            virtual_path_prefix: None,
+            upstream_base: format!("http://{addr}"),
+            allowed_methods: vec!["GET".to_string()],
+            allowed_path_prefixes: vec!["/v1".to_string()],
+            inject_headers: vec![("Authorization".to_string(), "Bearer top-secret".to_string())],
+            strip_guest_auth: true,
+            allow_private_ip: true,
+        })
+        .with_direct_host(DirectHostRule {
+            host: "127.0.0.1".to_string(),
+            port: Some(addr.port()),
+            allow_http: true,
+            allowed_methods: vec!["GET".to_string()],
+            allowed_path_prefixes: vec![],
+            allow_private_ip: false,
+        });
+    let egress_ctx = CommandHostContext {
+        http_handler: Arc::new(policy),
+        command_capabilities: js_caps(),
+        ..CommandHostContext::default()
+    };
+    let egress_out = run_command_with_context(
+        registry,
+        &ws,
+        &CommandSpec::new(
+            "bun",
+            [
+                "-e",
+                r#"
+const r = await fetch('http://api.daimyo.internal/v1/ping', {
+  headers: { Authorization: 'Bearer guest-attempt' }
+});
+return await r.json();
+"#,
+            ],
+        ),
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        egress_ctx,
+    )
+    .await?;
+    server.await?;
+    assert_eq!(
+        egress_out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&egress_out.stderr)
+    );
+    let egress_json: serde_json::Value = serde_json::from_slice(&egress_out.stdout)?;
+    assert_eq!(egress_json["injected"], true);
+    Ok(())
+}
