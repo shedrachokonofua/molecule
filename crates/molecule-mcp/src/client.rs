@@ -47,7 +47,7 @@ pub const MCP_PREFIX: &str = "mcp__";
 pub const MCP_DIRECT_MAX: usize = 24;
 
 /// Maximum tools returned by one `search_tools` query.
-const MCP_SEARCH_MAX: usize = 12;
+pub const MCP_SEARCH_MAX: usize = 10;
 
 /// Approval-safe timeout for remote MCP `tools/call` (65 minutes).
 pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
@@ -1003,8 +1003,14 @@ impl McpToolProvider {
     }
 
     fn retain_configured(&self, targets: &[McpServerConfig]) {
-        self.slots()
-            .retain(|name, _| targets.iter().any(|t| t.name == *name));
+        let mut slots = self.slots();
+        slots.retain(|name, _| {
+            let keep = targets.iter().any(|t| t.name == *name);
+            if !keep {
+                self.cache.invalidate_server(&self.scope, name);
+            }
+            keep
+        });
     }
 
     async fn tools(&self, target: &McpServerConfig) -> anyhow::Result<Arc<Vec<rmcp::model::Tool>>> {
