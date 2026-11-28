@@ -5,12 +5,14 @@
 
 use std::path::{Path, PathBuf};
 
+use molecule_host::http::{DirectHostRule, HttpEgressPolicy, RouteRule};
+use molecule_host::workspace::{ExtraMount, WorkspaceMode};
 use molecule_mcp::{McpCredential, McpServerConfig};
 
 use crate::git::GitRemotePolicy;
 
 /// Model settings shared by the config file and the flags.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelConfig {
     pub url: Option<String>,
     pub name: Option<String>,
@@ -19,6 +21,10 @@ pub struct ModelConfig {
     /// A shell command whose stdout is the key; used when no `api_key_env`
     /// is set (Claude Code's `apiKeyHelper`, Codex's provider auth command).
     pub api_key_command: Option<String>,
+    /// Optional cost override in USD per 1M input tokens.
+    pub input_cost_per_mtok: Option<f64>,
+    /// Optional cost override in USD per 1M output tokens.
+    pub output_cost_per_mtok: Option<f64>,
 }
 
 /// Subagent limits from the `[subagents]` table: how deep children may nest and
@@ -49,6 +55,139 @@ pub struct GitRemotes {
 #[derive(Debug, Clone, Default)]
 pub struct McpServers {
     pub servers: Vec<McpServerConfig>,
+}
+
+/// Execution confirmation mode (mini-swe-agent style).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunMode {
+    /// Prompt before executing tool calls (unless auto-approved by regex or read-only).
+    Confirm,
+    /// Execute every proposed tool call immediately without asking.
+    #[default]
+    Yolo,
+}
+
+impl std::fmt::Display for RunMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunMode::Confirm => write!(f, "confirm"),
+            RunMode::Yolo => write!(f, "yolo"),
+        }
+    }
+}
+
+impl std::str::FromStr for RunMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "confirm" | "c" => Ok(RunMode::Confirm),
+            "yolo" | "y" => Ok(RunMode::Yolo),
+            other => Err(format!(
+                "unknown mode `{other}` (expected `confirm` or `yolo`)"
+            )),
+        }
+    }
+}
+
+/// `[agent]` settings from the config file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentSettings {
+    pub mode: Option<RunMode>,
+    pub system_prompt: Option<String>,
+    pub system_prompt_file: Option<PathBuf>,
+    pub plan: Option<bool>,
+    pub reasoning_effort: Option<String>,
+    /// Regex patterns auto-approved in `confirm` mode (matched against bash
+    /// command strings or tool names).
+    pub auto_approve: Vec<String>,
+    /// Optional directory where trajectory JSON files are auto-saved.
+    pub trajectory_dir: Option<PathBuf>,
+}
+
+/// `[limits]` settings from the config file (step, deadline, context, cost, memory).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunLimits {
+    pub max_turns: u32,
+    pub deadline_secs: u64,
+    pub context_window: u32,
+    pub cost_limit_usd: Option<f64>,
+    pub memory_mb: u64,
+}
+
+impl Default for RunLimits {
+    fn default() -> Self {
+        Self {
+            max_turns: 40,
+            deadline_secs: 900,
+            context_window: 200_000,
+            cost_limit_usd: None,
+            memory_mb: 1024,
+        }
+    }
+}
+
+/// Resolved `[http]` egress policy (`[[http.direct]]` + `[[http.routes]]`).
+/// Empty by default (all guest HTTP egress denied).
+#[derive(Debug, Clone, Default)]
+pub struct HttpEgressConfig {
+    pub policy: HttpEgressPolicy,
+    /// Human-readable redacted descriptions for `molecule config show`.
+    pub descriptions: Vec<String>,
+}
+
+impl HttpEgressConfig {
+    pub fn is_empty(&self) -> bool {
+        self.policy.routes.is_empty() && self.policy.direct_hosts.is_empty()
+    }
+}
+
+/// One extra host mount (`[[mounts]]` or `--mount HOST:GUEST[:ro|rw]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountSpec {
+    pub host: PathBuf,
+    pub guest: String,
+    pub mode: WorkspaceMode,
+}
+
+impl MountSpec {
+    /// Parses `HOST:GUEST` (default read-only) or `HOST:GUEST:ro|rw`.
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        let parts: Vec<&str> = raw.split(':').collect();
+        let (host_str, guest_str, mode_str) = match parts.as_slice() {
+            [h, g] => (*h, *g, "ro"),
+            [h, g, m] => (*h, *g, *m),
+            _ => anyhow::bail!("invalid mount `{raw}`: expected HOST:GUEST or HOST:GUEST:ro|rw"),
+        };
+        anyhow::ensure!(!host_str.is_empty(), "mount `{raw}` has empty host path");
+        anyhow::ensure!(
+            guest_str.starts_with('/') && guest_str.len() > 1,
+            "mount `{raw}` guest path must be an absolute path like `/data`"
+        );
+        let mode = match mode_str.to_ascii_lowercase().as_str() {
+            "ro" | "readonly" | "read-only" => WorkspaceMode::ReadOnly,
+            "rw" | "readwrite" | "read-write" => WorkspaceMode::ReadWrite,
+            other => {
+                anyhow::bail!("invalid mount mode `{other}` in `{raw}` (expected `ro` or `rw`)")
+            }
+        };
+        Ok(Self {
+            host: crate::paths::expand_home(Path::new(host_str)),
+            guest: guest_str.to_owned(),
+            mode,
+        })
+    }
+
+    pub fn to_extra_mount(&self) -> anyhow::Result<ExtraMount> {
+        ExtraMount::new(self.guest.clone(), self.host.clone(), self.mode)
+    }
+}
+
+/// Resolved `[[mounts]]` list from the config file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtraMounts {
+    pub mounts: Vec<MountSpec>,
 }
 
 /// The model dialect spoken at `url`.
@@ -86,13 +225,15 @@ impl std::str::FromStr for Api {
 }
 
 /// The `[model]` table of the config file; every field optional.
-#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
 struct ModelFile {
     url: Option<String>,
     name: Option<String>,
     api: Option<Api>,
     api_key_env: Option<String>,
     api_key_command: Option<String>,
+    input_cost_per_mtok: Option<f64>,
+    output_cost_per_mtok: Option<f64>,
 }
 
 /// The `[subagents]` table of the config file; every field optional.
@@ -136,16 +277,96 @@ struct McpServerFile {
     tools: Option<Vec<String>>,
 }
 
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+struct AgentFile {
+    mode: Option<RunMode>,
+    system_prompt: Option<String>,
+    system_prompt_file: Option<PathBuf>,
+    plan: Option<bool>,
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    auto_approve: Vec<String>,
+    trajectory_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
+struct LimitsFile {
+    max_turns: Option<u32>,
+    deadline_secs: Option<u64>,
+    context_window: Option<u32>,
+    cost_limit_usd: Option<f64>,
+    memory_mb: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+struct HttpDirectFile {
+    host: String,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    allow_http: bool,
+    #[serde(default)]
+    methods: Vec<String>,
+    #[serde(default)]
+    path_prefixes: Vec<String>,
+    #[serde(default)]
+    allow_private_ip: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+struct HttpRouteFile {
+    virtual_authority: String,
+    #[serde(default)]
+    virtual_path_prefix: Option<String>,
+    upstream_base: String,
+    #[serde(default)]
+    methods: Vec<String>,
+    #[serde(default)]
+    path_prefixes: Vec<String>,
+    #[serde(default)]
+    token_env: Option<String>,
+    #[serde(default)]
+    header: Option<String>,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    allow_private_ip: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+struct HttpFile {
+    #[serde(default)]
+    direct: Vec<HttpDirectFile>,
+    #[serde(default)]
+    routes: Vec<HttpRouteFile>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+struct MountFile {
+    host: PathBuf,
+    guest: String,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
 /// The whole config file. `components` and `action_space` sit at the top
 /// level: they are about the run, not the model.
-#[derive(Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
 struct ConfigFile {
     #[serde(default)]
     model: ModelFile,
     #[serde(default)]
+    agent: AgentFile,
+    #[serde(default)]
+    limits: LimitsFile,
+    #[serde(default)]
     subagents: SubagentsFile,
     #[serde(default)]
     git: GitFile,
+    #[serde(default)]
+    http: HttpFile,
+    #[serde(default)]
+    mounts: Vec<MountFile>,
     #[serde(default)]
     mcp: Vec<McpServerFile>,
     components: Option<PathBuf>,
@@ -186,6 +407,8 @@ impl ModelConfig {
                 api: file.model.api,
                 api_key_env: file.model.api_key_env,
                 api_key_command: file.model.api_key_command,
+                input_cost_per_mtok: file.model.input_cost_per_mtok,
+                output_cost_per_mtok: file.model.output_cost_per_mtok,
             })
             .unwrap_or_default())
     }
@@ -363,6 +586,268 @@ impl McpServers {
         }
         Ok(Self { servers })
     }
+}
+
+impl AgentSettings {
+    /// Loads `[agent]` settings from `path` (or the default config file).
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        let Some(file) = read_file(path)? else {
+            return Ok(Self::default());
+        };
+        Ok(Self {
+            mode: file.agent.mode,
+            system_prompt: file.agent.system_prompt,
+            system_prompt_file: file
+                .agent
+                .system_prompt_file
+                .as_deref()
+                .map(crate::paths::expand_home),
+            plan: file.agent.plan,
+            reasoning_effort: file.agent.reasoning_effort,
+            auto_approve: file.agent.auto_approve,
+            trajectory_dir: file
+                .agent
+                .trajectory_dir
+                .as_deref()
+                .map(crate::paths::expand_home),
+        })
+    }
+
+    /// Resolves the effective system prompt: CLI `--system-prompt`, then CLI
+    /// `--system-prompt-file`, then config `system_prompt`, then config
+    /// `system_prompt_file`, else `default`.
+    pub fn resolve_system_prompt(
+        &self,
+        cli_prompt: Option<&str>,
+        cli_prompt_file: Option<&Path>,
+        default: &str,
+    ) -> anyhow::Result<String> {
+        if let Some(text) = cli_prompt {
+            return Ok(text.to_owned());
+        }
+        if let Some(path) = cli_prompt_file {
+            return std::fs::read_to_string(path).map_err(|e| {
+                anyhow::anyhow!("cannot read system prompt file {}: {e}", path.display())
+            });
+        }
+        if let Some(text) = &self.system_prompt {
+            return Ok(text.clone());
+        }
+        if let Some(path) = &self.system_prompt_file {
+            return std::fs::read_to_string(path).map_err(|e| {
+                anyhow::anyhow!("cannot read system prompt file {}: {e}", path.display())
+            });
+        }
+        Ok(default.to_owned())
+    }
+}
+
+impl RunLimits {
+    /// Loads `[limits]` settings from `path` (or the default config file).
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        let mut limits = Self::default();
+        if let Some(file) = read_file(path)? {
+            if let Some(v) = file.limits.max_turns {
+                limits.max_turns = v;
+            }
+            if let Some(v) = file.limits.deadline_secs {
+                limits.deadline_secs = v;
+            }
+            if let Some(v) = file.limits.context_window {
+                limits.context_window = v;
+            }
+            if let Some(v) = file.limits.cost_limit_usd {
+                limits.cost_limit_usd = Some(v);
+            }
+            if let Some(v) = file.limits.memory_mb {
+                limits.memory_mb = v;
+            }
+        }
+        Ok(limits)
+    }
+
+    /// Applies present CLI flags over config-file limits.
+    pub fn override_with(
+        &mut self,
+        max_turns: Option<u32>,
+        deadline_secs: Option<u64>,
+        context_window: Option<u32>,
+        cost_limit_usd: Option<f64>,
+    ) {
+        if let Some(v) = max_turns {
+            self.max_turns = v;
+        }
+        if let Some(v) = deadline_secs {
+            self.deadline_secs = v;
+        }
+        if let Some(v) = context_window {
+            self.context_window = v;
+        }
+        if let Some(v) = cost_limit_usd {
+            self.cost_limit_usd = Some(v);
+        }
+    }
+}
+
+impl HttpEgressConfig {
+    /// Loads `[http]` (`[[http.direct]]` and `[[http.routes]]`) into a
+    /// fail-closed [`HttpEgressPolicy`]. A route `token_env` that is unset is
+    /// an error rather than silently forwarding unauthenticated requests.
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        let Some(file) = read_file(path)? else {
+            return Ok(Self::default());
+        };
+        let mut policy = HttpEgressPolicy::new();
+        let mut descriptions = Vec::new();
+        for d in file.http.direct {
+            anyhow::ensure!(!d.host.is_empty(), "http.direct host must not be empty");
+            let desc = format!(
+                "direct {}{}{}",
+                if d.allow_http {
+                    "http(s)://"
+                } else {
+                    "https://"
+                },
+                d.host,
+                d.port.map(|p| format!(":{p}")).unwrap_or_default()
+            );
+            descriptions.push(desc);
+            policy = policy.with_direct_host(DirectHostRule {
+                host: d.host,
+                port: d.port,
+                allow_http: d.allow_http,
+                allowed_methods: d
+                    .methods
+                    .into_iter()
+                    .map(|m| m.to_ascii_uppercase())
+                    .collect(),
+                allowed_path_prefixes: d.path_prefixes,
+                allow_private_ip: d.allow_private_ip,
+            });
+        }
+        for r in file.http.routes {
+            anyhow::ensure!(
+                !r.virtual_authority.is_empty(),
+                "http.routes virtual_authority must not be empty"
+            );
+            let parsed_up = url::Url::parse(&r.upstream_base).map_err(|e| {
+                anyhow::anyhow!(
+                    "http.routes {:?} upstream_base {:?}: {e}",
+                    r.virtual_authority,
+                    r.upstream_base
+                )
+            })?;
+            anyhow::ensure!(
+                matches!(parsed_up.scheme(), "http" | "https"),
+                "http.routes {:?} upstream_base must use http or https",
+                r.virtual_authority
+            );
+            let mut inject_headers = Vec::new();
+            let auth_desc = if let Some(var) = &r.token_env {
+                let value = std::env::var(var).map_err(|e| {
+                    anyhow::anyhow!("http.routes {:?} token_env {var}: {e}", r.virtual_authority)
+                })?;
+                let header = r.header.unwrap_or_else(|| "Authorization".to_owned());
+                let prefix = match r.prefix {
+                    Some(p) => p,
+                    None if header.eq_ignore_ascii_case("authorization") => "Bearer ".to_owned(),
+                    None => String::new(),
+                };
+                inject_headers.push((header.clone(), format!("{prefix}{value}")));
+                format!(" [auth: {header} via ${var}]")
+            } else {
+                String::new()
+            };
+            descriptions.push(format!(
+                "route {}{} -> {}{}",
+                r.virtual_authority,
+                r.virtual_path_prefix.as_deref().unwrap_or(""),
+                r.upstream_base,
+                auth_desc
+            ));
+            policy = policy.with_route(RouteRule {
+                virtual_authority: r.virtual_authority,
+                virtual_path_prefix: r.virtual_path_prefix,
+                upstream_base: r.upstream_base,
+                allowed_methods: r
+                    .methods
+                    .into_iter()
+                    .map(|m| m.to_ascii_uppercase())
+                    .collect(),
+                allowed_path_prefixes: r.path_prefixes,
+                strip_guest_auth: !inject_headers.is_empty(),
+                inject_headers,
+                allow_private_ip: r.allow_private_ip,
+            });
+        }
+        Ok(Self {
+            policy,
+            descriptions,
+        })
+    }
+}
+
+impl ExtraMounts {
+    /// Loads `[[mounts]]` entries from `path` (or the default config file).
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        let Some(file) = read_file(path)? else {
+            return Ok(Self::default());
+        };
+        let mut mounts = Vec::with_capacity(file.mounts.len());
+        for entry in file.mounts {
+            anyhow::ensure!(
+                entry.guest.starts_with('/') && entry.guest.len() > 1,
+                "mount guest path {:?} must be absolute (e.g. `/data`)",
+                entry.guest
+            );
+            let mode = match entry
+                .mode
+                .as_deref()
+                .unwrap_or("ro")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "ro" | "readonly" | "read-only" => WorkspaceMode::ReadOnly,
+                "rw" | "readwrite" | "read-write" => WorkspaceMode::ReadWrite,
+                other => anyhow::bail!(
+                    "mount {:?} invalid mode `{other}` (expected `ro` or `rw`)",
+                    entry.guest
+                ),
+            };
+            mounts.push(MountSpec {
+                host: crate::paths::expand_home(&entry.host),
+                guest: entry.guest,
+                mode,
+            });
+        }
+        Ok(Self { mounts })
+    }
+}
+
+/// Returns `(input_usd_per_mtok, output_usd_per_mtok)` for cost estimation.
+/// Explicit config overrides take precedence; otherwise falls back to standard
+/// list prices for well-known model families (or `(0.0, 0.0)` when unknown).
+pub fn pricing_for_model(
+    model_name: Option<&str>,
+    input_override: Option<f64>,
+    output_override: Option<f64>,
+) -> (f64, f64) {
+    let default = match model_name.map(str::to_ascii_lowercase).as_deref() {
+        Some(m) if m.contains("claude") && m.contains("opus") => (15.0, 75.0),
+        Some(m) if m.contains("claude") && m.contains("sonnet") => (3.0, 15.0),
+        Some(m) if m.contains("claude") && m.contains("haiku") => (0.8, 4.0),
+        Some(m) if m.contains("gpt-5") => (1.25, 10.0),
+        Some(m) if m.contains("gpt-4.1-mini") || m.contains("gpt-4o-mini") => (0.15, 0.6),
+        Some(m) if m.contains("gpt-4.1") || m.contains("gpt-4o") => (2.5, 10.0),
+        Some(m) if m.contains("o3-mini") || m.contains("o4-mini") => (1.1, 4.4),
+        Some(m) if m.contains("gemini") && m.contains("flash") => (0.15, 0.6),
+        Some(m) if m.contains("gemini") && m.contains("pro") => (1.25, 10.0),
+        _ => (0.0, 0.0),
+    };
+    (
+        input_override.unwrap_or(default.0),
+        output_override.unwrap_or(default.1),
+    )
 }
 
 fn read_file(path: Option<&Path>) -> anyhow::Result<Option<ConfigFile>> {
@@ -635,6 +1120,96 @@ tools = ["search_*", "get_doc"]
         let cred = s.credential.as_ref().expect("credential");
         assert_eq!(cred.header, "Authorization");
         assert_eq!(cred.value, "Bearer secret-tok");
+        unsafe { std::env::remove_var(var) };
+    }
+
+    #[test]
+    fn test_agent_limits_http_and_mounts_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let var = "MOLECULE_TEST_HTTP_ROUTE_KEY";
+        // SAFETY: unique test env var not read by other tests.
+        unsafe { std::env::set_var(var, "route-secret") };
+        let path = write_config(
+            dir.path(),
+            r#"
+[model]
+name = "claude-sonnet-4-5"
+input_cost_per_mtok = 3.5
+
+[agent]
+mode = "confirm"
+system_prompt = "Be brief."
+plan = true
+reasoning_effort = "high"
+auto_approve = ["^git status", "^ls"]
+
+[limits]
+max_turns = 12
+deadline_secs = 120
+context_window = 64000
+cost_limit_usd = 1.5
+memory_mb = 512
+
+[[http.direct]]
+host = "api.github.com"
+methods = ["get"]
+path_prefixes = ["/repos/"]
+
+[[http.routes]]
+virtual_authority = "internal.api"
+upstream_base = "https://upstream.example.com/v1"
+token_env = "MOLECULE_TEST_HTTP_ROUTE_KEY"
+
+[[mounts]]
+host = "/tmp"
+guest = "/data"
+mode = "ro"
+"#,
+        );
+        let model = ModelConfig::load(Some(&path)).unwrap();
+        assert_eq!(
+            pricing_for_model(
+                model.name.as_deref(),
+                model.input_cost_per_mtok,
+                model.output_cost_per_mtok
+            ),
+            (3.5, 15.0)
+        );
+
+        let agent = AgentSettings::load(Some(&path)).unwrap();
+        assert_eq!(agent.mode, Some(RunMode::Confirm));
+        assert_eq!(agent.system_prompt.as_deref(), Some("Be brief."));
+        assert_eq!(agent.plan, Some(true));
+        assert_eq!(agent.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(agent.auto_approve, vec!["^git status", "^ls"]);
+
+        let limits = RunLimits::load(Some(&path)).unwrap();
+        assert_eq!(limits.max_turns, 12);
+        assert_eq!(limits.deadline_secs, 120);
+        assert_eq!(limits.context_window, 64_000);
+        assert_eq!(limits.cost_limit_usd, Some(1.5));
+        assert_eq!(limits.memory_mb, 512);
+
+        let http = HttpEgressConfig::load(Some(&path)).unwrap();
+        assert!(!http.is_empty());
+        assert_eq!(http.policy.direct_hosts.len(), 1);
+        assert_eq!(http.policy.routes.len(), 1);
+        assert!(
+            http.descriptions
+                .iter()
+                .all(|d| !d.contains("route-secret"))
+        );
+
+        let mounts = ExtraMounts::load(Some(&path)).unwrap();
+        assert_eq!(mounts.mounts.len(), 1);
+        assert_eq!(mounts.mounts[0].guest, "/data");
+        assert_eq!(mounts.mounts[0].mode, WorkspaceMode::ReadOnly);
+
+        let parsed = MountSpec::parse("/tmp:/mnt/tmp:rw").unwrap();
+        assert_eq!(parsed.guest, "/mnt/tmp");
+        assert_eq!(parsed.mode, WorkspaceMode::ReadWrite);
+        assert!(MountSpec::parse("bad-spec").is_err());
+
         unsafe { std::env::remove_var(var) };
     }
 }

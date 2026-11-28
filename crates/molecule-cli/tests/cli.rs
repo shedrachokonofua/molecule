@@ -813,3 +813,350 @@ async fn subagent_policy_from_config_reaches_the_model_tool_list() {
         "the default max_depth = 2 must offer task: {defaulted:?}"
     );
 }
+
+#[test]
+fn new_mini_swe_flags_parse_and_exclude_conflicting_modes() {
+    let args = parse_run([
+        "molecule",
+        "-y",
+        "--max-turns",
+        "12",
+        "--timeout",
+        "120",
+        "--context-window",
+        "64000",
+        "--cost-limit",
+        "2.5",
+        "--system-prompt",
+        "custom",
+        "--plan",
+        "--reasoning-effort",
+        "high",
+        "--mount",
+        "/tmp:/data:ro",
+        "-o",
+        "/tmp/out.traj.json",
+        "--json",
+        "fix it",
+    ])
+    .expect("new flags parse");
+    assert!(args.yolo);
+    assert_eq!(args.max_turns, Some(12));
+    assert_eq!(args.timeout, Some(120));
+    assert_eq!(args.context_window, Some(64_000));
+    assert_eq!(args.cost_limit, Some(2.5));
+    assert_eq!(args.system_prompt.as_deref(), Some("custom"));
+    assert!(args.plan);
+    assert_eq!(args.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(args.mounts, vec!["/tmp:/data:ro"]);
+    assert_eq!(args.output, Some(PathBuf::from("/tmp/out.traj.json")));
+    assert!(args.json);
+
+    // Conflicts are rejected.
+    for clash in [
+        &["molecule", "-y", "--confirm", "t"][..],
+        &["molecule", "-y", "--mode", "confirm", "t"],
+        &["molecule", "--json", "-q", "t"],
+        &[
+            "molecule",
+            "--system-prompt",
+            "a",
+            "--system-prompt-file",
+            "/tmp/p",
+            "t",
+        ],
+    ] {
+        assert!(parse_run(clash.iter().copied()).is_err(), "{clash:?}");
+    }
+
+    // `molecule chat` takes an optional task; `molecule config show` parses cleanly.
+    let chat = Cli::try_parse_from(["molecule", "chat", "-y"]).unwrap();
+    assert!(matches!(chat.command, Subcommand::Chat(ref c) if c.task.is_none() && c.yolo));
+    let cfg = Cli::try_parse_from(["molecule", "config", "show"]).unwrap();
+    assert!(matches!(cfg.command, Subcommand::Config(_)));
+}
+
+#[test]
+fn config_show_redacts_secrets_and_displays_sections() {
+    let home = TempDir::new().unwrap();
+    let cfg_path = home.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[model]
+url = "https://api.example.com/v1"
+name = "claude-sonnet-4-5"
+api_key_env = "MOL_SHOW_MODEL_KEY"
+
+[agent]
+mode = "confirm"
+plan = true
+auto_approve = ["^git status$"]
+
+[limits]
+max_turns = 25
+cost_limit_usd = 3.0
+
+[[http.routes]]
+virtual_authority = "api.internal"
+upstream_base = "https://upstream.example.com/v1"
+token_env = "MOL_SHOW_HTTP_KEY"
+
+[[mcp]]
+name = "docs"
+url = "https://mcp.example.com/mcp"
+token_env = "MOL_SHOW_MCP_KEY"
+tools = ["search_*"]
+"#,
+    )
+    .unwrap();
+
+    let out = molecule(home.path())
+        .env("MOL_SHOW_MODEL_KEY", "SUPER-SECRET-MODEL")
+        .env("MOL_SHOW_HTTP_KEY", "SUPER-SECRET-HTTP")
+        .env("MOL_SHOW_MCP_KEY", "SUPER-SECRET-MCP")
+        .args(["config", "show", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("claude-sonnet-4-5"), "{text}");
+    assert!(text.contains("mode=confirm"), "{text}");
+    assert!(text.contains("cost_limit=$3.0000"), "{text}");
+    assert!(text.contains("api.internal"), "{text}");
+    assert!(text.contains("docs"), "{text}");
+    for secret in [
+        "SUPER-SECRET-MODEL",
+        "SUPER-SECRET-HTTP",
+        "SUPER-SECRET-MCP",
+    ] {
+        assert!(!text.contains(secret), "secret leaked in stdout: {text}");
+        assert!(
+            !stderr(&out).contains(secret),
+            "secret leaked in stderr: {}",
+            stderr(&out)
+        );
+    }
+}
+
+#[tokio::test]
+async fn run_with_json_trajectory_plan_and_custom_system_prompt() {
+    if require_component("molecule-agent").is_none() {
+        return;
+    }
+    let components = components_dir().expect("components directory");
+    let (server, requests) = openai_script(vec![openai_text_reply("all good")]).await;
+    let url = format!("{}/v1", server.uri());
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let extra = TempDir::new().unwrap();
+    std::fs::write(extra.path().join("note.txt"), "hello extra").unwrap();
+    let traj = home.path().join("out/run.traj.json");
+
+    let out = tokio::task::spawn_blocking({
+        let home = home.path().to_path_buf();
+        let ws = ws.path().to_path_buf();
+        let extra = extra.path().to_path_buf();
+        let traj = traj.clone();
+        let components = components.clone();
+        let url = url.clone();
+        move || {
+            molecule(&home)
+                .env(KEY_VAR, KEY)
+                .args(["run", "--model", &url, "--api-key-env", KEY_VAR])
+                .arg("--components")
+                .arg(&components)
+                .arg("--workspace")
+                .arg(&ws)
+                .args([
+                    "--system-prompt",
+                    "Custom persona prompt",
+                    "--plan",
+                    "--max-turns",
+                    "5",
+                    "--json",
+                    "--mount",
+                ])
+                .arg(format!("{}:/extra:ro", extra.display()))
+                .arg("-o")
+                .arg(&traj)
+                .arg("say ok")
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    // Stdout is structured JSON summary.
+    let summary: Value = serde_json::from_str(&stdout(&out)).expect("stdout is JSON");
+    assert_eq!(summary["status"], "completed");
+    assert_eq!(summary["answer"], "all good");
+
+    // Trajectory file written atomically.
+    let traj_val: Value =
+        serde_json::from_str(&std::fs::read_to_string(&traj).unwrap()).expect("traj JSON");
+    assert_eq!(traj_val["schema_version"], 1);
+    assert_eq!(traj_val["status"], "completed");
+    assert_eq!(traj_val["answer"], "all good");
+    assert!(!traj_val["events"].as_array().unwrap().is_empty());
+
+    // Request carried custom system prompt and update_plan tool.
+    let body: Value = serde_json::from_slice(&requests.lock().unwrap()[0].body).expect("req JSON");
+    let sys = body["messages"][0]["content"].as_str().unwrap_or_default();
+    assert!(sys.contains("Custom persona prompt"), "sys={sys}");
+    let tool_names: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"update_plan"), "{tool_names:?}");
+}
+
+#[tokio::test]
+async fn confirm_mode_rejects_with_feedback_then_switches_to_yolo() {
+    if require_component("molecule-agent").is_none() {
+        return;
+    }
+    let components = components_dir().expect("components directory");
+    let (server, requests) = openai_script(vec![
+        openai_bash_call("call_1", "echo first-try"),
+        openai_bash_call("call_2", "echo second-try > /work/confirmed.txt"),
+        openai_text_reply("done after confirm"),
+    ])
+    .await;
+    let url = format!("{}/v1", server.uri());
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+
+    let out = tokio::task::spawn_blocking({
+        let home = home.path().to_path_buf();
+        let ws = ws.path().to_path_buf();
+        let components = components.clone();
+        let url = url.clone();
+        move || {
+            use std::io::Write as _;
+            use std::process::Stdio;
+            let mut child = molecule(&home)
+                .env(KEY_VAR, KEY)
+                .args([
+                    "run",
+                    "--confirm",
+                    "--model",
+                    &url,
+                    "--api-key-env",
+                    KEY_VAR,
+                ])
+                .arg("--components")
+                .arg(&components)
+                .arg("--workspace")
+                .arg(&ws)
+                .arg("write confirmed file")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                let mut stdin = child.stdin.take().unwrap();
+                writeln!(stdin, "please write to /work/confirmed.txt instead").unwrap();
+                writeln!(stdin, "/y").unwrap();
+            }
+            child.wait_with_output().unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "done after confirm");
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("confirmed.txt"))
+            .unwrap()
+            .trim(),
+        "second-try"
+    );
+    // Second model request received the user's rejection feedback.
+    let req2 = String::from_utf8_lossy(&requests.lock().unwrap()[1].body).into_owned();
+    assert!(
+        req2.contains("please write to /work/confirmed.txt instead"),
+        "{req2}"
+    );
+}
+
+#[tokio::test]
+async fn chat_repl_runs_human_sandbox_slash_commands_and_multi_turn_session() {
+    if require_component("molecule-agent").is_none() {
+        return;
+    }
+    let components = components_dir().expect("components directory");
+    if require_component("bash").is_none() {
+        return;
+    }
+    let (server, requests) = openai_script(vec![
+        openai_text_reply("reply one"),
+        openai_text_reply("reply two"),
+    ])
+    .await;
+    let url = format!("{}/v1", server.uri());
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let traj = home.path().join("chat.traj.json");
+
+    let out = tokio::task::spawn_blocking({
+        let home = home.path().to_path_buf();
+        let ws = ws.path().to_path_buf();
+        let traj = traj.clone();
+        let components = components.clone();
+        let url = url.clone();
+        move || {
+            use std::io::Write as _;
+            use std::process::Stdio;
+            let mut child = molecule(&home)
+                .env(KEY_VAR, KEY)
+                .args(["chat", "-y", "--model", &url, "--api-key-env", KEY_VAR])
+                .arg("--components")
+                .arg(&components)
+                .arg("--workspace")
+                .arg(&ws)
+                .arg("-o")
+                .arg(&traj)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                let mut stdin = child.stdin.take().unwrap();
+                writeln!(stdin, "/mode").unwrap();
+                writeln!(stdin, "!echo from-human > /work/human.txt").unwrap();
+                writeln!(stdin, "turn one").unwrap();
+                writeln!(stdin, "/usage").unwrap();
+                writeln!(stdin, "turn two").unwrap();
+                writeln!(stdin, "/exit").unwrap();
+            }
+            child.wait_with_output().unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out_text = stdout(&out);
+    assert!(out_text.contains("reply one"), "{out_text}");
+    assert!(out_text.contains("reply two"), "{out_text}");
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("human.txt"))
+            .unwrap()
+            .trim(),
+        "from-human"
+    );
+    // Second model request includes turn one's conversation history.
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let req2 = String::from_utf8_lossy(&reqs[1].body);
+    assert!(req2.contains("turn one"), "{req2}");
+    assert!(req2.contains("reply one"), "{req2}");
+    assert!(traj.exists(), "chat trajectory should be saved on exit");
+}

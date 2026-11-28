@@ -58,8 +58,9 @@ fresh stores with separate memory and workspace limits. A queued child does
 not compile or instantiate before it acquires an execution slot.
 
 ```sh
-cd repo && molecule run "find why the parser test fails and fix it"
-molecule run -c "now add a regression test"
+cd repo && molecule chat                              # interactive REPL (confirm/yolo/human modes)
+molecule run "find why the parser test fails and fix it"
+molecule run -c -o run.traj.json "now add a regression test"
 ```
 
 ## How it works
@@ -248,15 +249,42 @@ cargo install --path crates/molecule-cli
 agent into `target/components/`; point runs at it with `--components`,
 `MOLECULE_COMPONENTS` or the config file's `components`.
 
-## Run
+## Run & Interactive Chat
+
+**Single-shot (`molecule run`):**
 
 ```sh
 molecule run "find why the parser test fails and fix it"
+molecule run --confirm --cost-limit 2.0 -o run.traj.json "refactor the lexer"
+molecule run --json "summarize open TODOs"
 ```
 
+**Interactive REPL (`molecule chat`):**
+
+```sh
+molecule chat                          # starts in confirm mode on a TTY
+molecule chat -y "audit auth routes"   # start directly in YOLO mode with an initial task
+molecule config show                   # inspect resolved config (secrets redacted)
+```
+
+Modeled after `mini-swe-agent`, `molecule chat` runs a persistent multi-turn
+session with session-owned background jobs, interactive MCP MRTR elicitation
+prompts, and live mode switching:
+
+- **Confirm mode (`/c`, default on a TTY):** read-only tools and `[agent] auto_approve`
+  regexes run automatically; mutating calls pause for approval — press **Enter/`y`**
+  to approve, **`/y`** to switch to YOLO, **`/u`** to drop into the sandboxed
+  Wasm `bash` shell, **`/q`** to cancel, or type **any text** to reject with
+  feedback delivered straight back to the model.
+- **YOLO mode (`/y`, `-y` / `--yolo`):** execute every proposed tool call immediately.
+- **Human mode (`/u` or `!<cmd>`):** run shell commands directly inside
+  Molecule's sandboxed `bash.wasm` over `/work` (sharing mounts, HTTP egress
+  policy, and MCP bridge — never touching the raw host shell).
+- **REPL commands:** `/c`, `/y`, `/u`, `!<cmd>`, `/mode`, `/usage` (`/cost`),
+  `/save [FILE]`, `/clear`, `/help`, `/exit`.
+
 The agent works in the current directory, mounted at `/work`; `-C DIR`
-(`--workspace`) picks another. The model comes from the config file or the
-flags. Further flags:
+(`--workspace`) picks another. Flags shared across `run` and `chat`:
 
 | Flag | Purpose |
 |---|---|
@@ -269,6 +297,16 @@ flags. Further flags:
 | `--api openai\|anthropic` | the dialect the endpoint speaks |
 | `--api-key-env VAR` | environment variable holding the API key |
 | `--action-space tools\|bash` | file tools plus bash, or bash only (default `bash`) |
+| `--mode confirm\|yolo`, `-y`/`--yolo`, `--confirm` | execution confirmation mode |
+| `--max-turns N`, `--timeout SECS`, `--context-window N` | turn, deadline, and context bounds |
+| `--cost-limit USD` | cancel the run once estimated token spend reaches USD |
+| `--system-prompt TEXT`, `--system-prompt-file FILE` | custom system prompt |
+| `--plan` | enable the `update_plan` tool |
+| `--reasoning-effort LEVEL` | forward reasoning effort hint (`low`, `medium`, `high`) |
+| `--mount HOST:GUEST[:ro\|rw]` | attach extra host directory mounts (repeatable; default `ro`) |
+| `-o`, `--output FILE` | write structured JSON trajectory (`events`, `usage`, `cost_usd`, `answer`) |
+| `--json` (`run` only) | stream NDJSON events to stderr and structured JSON summary to stdout |
+| `-q`, `--quiet` | suppress stderr trace; print only the final answer |
 | `--skills DIR` | skills directory, mounted read-only at `/skills` |
 | `--components DIR` | components directory |
 | `--config FILE` | config file |
@@ -276,7 +314,8 @@ flags. Further flags:
 **Config.** Settings that stay the same across runs live in a TOML file,
 `--config` or `$XDG_CONFIG_HOME/molecule/config.toml` (default
 `~/.config/molecule/config.toml`) when it exists. A flag that is present wins
-over the file.
+over the file. Run `molecule config show` to inspect the resolved settings with
+all secrets redacted.
 
 ```toml
 components = "~/.local/share/molecule/components"
@@ -284,11 +323,27 @@ action_space = "tools"
 
 [model]
 url = "https://api.example.com/v1"
-name = "example-model"
-api = "openai"
+name = "claude-sonnet-4-5"
+api = "anthropic"
 # The key: an environment variable, or a command that prints it.
 api_key_env = "MODEL_API_KEY"
 # api_key_command = "cat ~/.config/molecule/api-key"
+# Optional cost rate overrides (USD per 1M tokens)
+# input_cost_per_mtok = 3.0
+# output_cost_per_mtok = 15.0
+
+[agent]
+mode = "confirm"
+plan = true
+auto_approve = ["^git (status|diff|log)", "^ls\\b"]
+# trajectory_dir = "~/.local/state/molecule/trajectories"
+
+[limits]
+max_turns = 40
+deadline_secs = 900
+context_window = 200000
+cost_limit_usd = 3.0
+memory_mb = 1024
 
 [subagents]
 max_depth = 2
@@ -297,6 +352,27 @@ max_concurrency = 4
 [[git.remotes]]
 url = "https://git.example/org/"
 token_env = "GIT_TOKEN"
+
+# Optional host-mediated HTTP egress for js.wasm (default: deny all)
+[[http.direct]]
+host = "api.github.com"
+methods = ["GET"]
+path_prefixes = ["/repos/"]
+
+[[http.routes]]
+virtual_authority = "internal.api"
+upstream_base = "https://upstream.example.com/v1"
+token_env = "INTERNAL_API_TOKEN"
+
+[[mounts]]
+host = "~/docs"
+guest = "/docs"
+mode = "ro"
+
+[[mcp]]
+name = "docs"
+url = "https://mcp.example.com/mcp"
+token_env = "DOCS_MCP_TOKEN"
 ```
 
 **API key.** `api_key_env` names the variable holding the key. Without it,

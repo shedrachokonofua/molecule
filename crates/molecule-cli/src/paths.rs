@@ -26,6 +26,11 @@ pub fn sessions_dir() -> Option<PathBuf> {
     base("XDG_STATE_HOME", ".local/state").map(|dir| dir.join(APP).join("sessions"))
 }
 
+/// `$XDG_STATE_HOME/molecule/trajectories`: saved run trajectory JSON files.
+pub fn trajectories_dir() -> Option<PathBuf> {
+    base("XDG_STATE_HOME", ".local/state").map(|dir| dir.join(APP).join("trajectories"))
+}
+
 /// `$XDG_CACHE_HOME/molecule/compiled`: precompiled components.
 pub fn compiled_cache_dir() -> Option<PathBuf> {
     base("XDG_CACHE_HOME", ".cache").map(|dir| dir.join(APP).join("compiled"))
