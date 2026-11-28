@@ -1,0 +1,20 @@
+[package]
+name = "bash-command"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone workspace: the root workspace excludes commands/, and this empty
+# [workspace] keeps cargo from searching upward into it.
+[workspace]
+
+
+[dependencies]
+molecule = { path = "../../crates/molecule" }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+wit-bindgen = "=0.57.1"
+wasi = "0.14"
+
+[lib]
+crate-type = ["cdylib"]

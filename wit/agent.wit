@@ -105,6 +105,142 @@ interface types {
         workspace: option<workspace-mode>,
         subpath: option<string>,
     }
+
+    /// How a retained session job runs. `foreground` ends with the spawning
+    /// reply. `background` belongs to the session and survives that reply.
+    enum job-disposition {
+        foreground,
+        background,
+    }
+
+    /// What a command job is. A `finite` command reports its exit once. A
+    /// `service` is a named long-running command whose readiness, a stdout
+    /// line matching `ready-log`, is distinct from its exit: a ready service
+    /// keeps running, and its eventual exit is still reported.
+    enum job-mode {
+        finite,
+        service,
+    }
+
+    record job-launch {
+        disposition: job-disposition,
+        /// Tool call that launched the job, retained as its origin.
+        tool-call-id: string,
+        /// Short display name. Empty uses the command or task description.
+        label: string,
+        /// `finite` for agents and ordinary commands. `service` only for a
+        /// named command with a readiness pattern.
+        mode: job-mode,
+        /// Service name the launching call returns readiness for. Empty for
+        /// finite jobs.
+        name: string,
+        /// Regex matched against the service retained stdout. The first
+        /// match makes the job ready; it never ends the job. Empty means the
+        /// service has no log readiness and never reports ready.
+        ready-log: string,
+    }
+
+    enum job-kind {
+        agent,
+        command,
+    }
+
+    enum job-state {
+        running,
+        stopping,
+        succeeded,
+        failed,
+        canceled,
+        lost,
+    }
+
+    /// Native snapshot of one session job. `native-id` is this runtime's id.
+    record job-snapshot {
+        native-id: string,
+        kind: job-kind,
+        state: job-state,
+        label: string,
+        parent-tool-call-id: string,
+        parent-native-id: option<string>,
+        command: option<string>,
+        cwd: option<string>,
+        exit-code: option<s32>,
+        summary: option<string>,
+        result-json: option<string>,
+        output-cursor: u64,
+        /// Bounded retained output tail, the snapshot's only output field.
+        /// A job with no output yet omits it.
+        output-snapshot: option<job-output-snapshot>,
+        /// `service` for a named long-running command, else `finite`.
+        mode: job-mode,
+        /// The service name, for a service. Empty otherwise.
+        name: string,
+        /// A service whose readiness pattern matched its retained stdout.
+        /// Always false for finite jobs and for readiness that never matched.
+        ready: bool,
+    }
+
+    /// Retained output tail carried by one snapshot.
+    ///
+    /// `base-cursor` is the absolute byte offset of `text`'s first byte, so a
+    /// nonzero value means earlier output exists outside this tail. `text` is
+    /// UTF-8 and at most 64 KiB. `eof` is monotone: false while the job runs,
+    /// true once it ended and no further output can arrive.
+    record job-output-snapshot {
+        base-cursor: u64,
+        text: string,
+        eof: bool,
+    }
+
+    record job-output {
+        text: string,
+        cursor: u64,
+        next-cursor: u64,
+        eof: bool,
+        gap-from: option<u64>,
+        gap-to: option<u64>,
+    }
+
+    /// One completion the admitted turn asked the runtime to consume.
+    record job-delivery {
+        id: string,
+        native-id: string,
+    }
+
+}
+
+interface jobs {
+    use types.{job-delivery, job-launch, job-output, job-snapshot, spawn-request};
+
+    /// A session-owned handle. Dropping it does not stop a background job.
+    resource job {
+        native-id: func() -> string;
+        snapshot: func() -> job-snapshot;
+        output: func(cursor: u64, limit: u64) -> job-output;
+        /// Stop this job only. A foreground reply cancel does not call this.
+        stop: func() -> job-snapshot;
+        /// Block until the job is terminal. A foreground cancel aborts the
+        /// wait and leaves a background job running.
+        wait: func() -> result<job-snapshot, string>;
+        /// Block until a service reports ready or ends. Readiness is not an
+        /// exit: a ready service keeps running. A foreground cancel aborts
+        /// the wait and leaves the service running.
+        wait-ready: func() -> result<job-snapshot, string>;
+    }
+
+    /// Whether this runtime enables session background jobs at all. When
+    /// false the agent neither advertises nor accepts `run_in_background`,
+    /// and the start functions are refused.
+    enabled: func() -> bool;
+    /// Run one whole bash script as its own job.
+    start-command: func(script: string, cwd: string, launch: job-launch) -> result<job, string>;
+    /// Start a subagent as its own job.
+    start-agent: func(req: spawn-request, launch: job-launch) -> result<job, string>;
+    /// Re-acquire a retained job in a later turn of the same session.
+    lookup: func(native-id: string) -> result<job, string>;
+    %list: func() -> list<job-snapshot>;
+    /// Acknowledge deliveries the admitted turn put into model context.
+    deliver: func(deliveries: list<job-delivery>, task-id: string) -> result<list<string>, string>;
 }
 
 interface run {

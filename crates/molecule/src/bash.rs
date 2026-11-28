@@ -64,6 +64,225 @@ pub struct SpawnOutput {
     pub exit_code: i32,
 }
 
+/// Whether a bash script ends with the spawning reply or belongs to the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScriptDisposition {
+    #[default]
+    Foreground,
+    Background,
+}
+
+/// A script the session should run as its own job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundScript {
+    pub script: String,
+    pub cwd: String,
+    pub tool_call_id: String,
+    pub label: String,
+    pub disposition: ScriptDisposition,
+    /// A named long-running service, when `name` is set. Readiness is the
+    /// first retained stdout line matching `ready_log`; it never ends the
+    /// job. `None` is a finite command that reports its exit once.
+    pub service: Option<ServiceSpec>,
+}
+
+/// A named service: readiness distinct from exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSpec {
+    pub name: String,
+    /// Regex matched against retained stdout lines. Empty never matches.
+    pub ready_log: String,
+}
+
+/// Starts a whole script outside the foreground shell. The SDK does not run it.
+pub trait BackgroundJobs: Send + Sync {
+    fn start<'a>(
+        &'a self,
+        script: &'a BackgroundScript,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+
+    /// Jobs retained by this session, including jobs from earlier replies.
+    fn list<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<JobSnapshot>, String>> + Send + 'a>>;
+
+    /// One retained job, re-acquired by its native id.
+    fn snapshot<'a>(
+        &'a self,
+        native_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<JobSnapshot, String>> + Send + 'a>>;
+
+    /// Retained output for one job from `cursor`.
+    fn output<'a>(
+        &'a self,
+        native_id: &'a str,
+        cursor: u64,
+        limit: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<JobOutput, String>> + Send + 'a>>;
+
+    /// Stop one retained job without stopping any other job.
+    fn stop<'a>(
+        &'a self,
+        native_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<JobSnapshot, String>> + Send + 'a>>;
+
+    /// Wait for one retained job. A foreground reply cancel aborts the wait
+    /// and leaves a background job running.
+    fn wait<'a>(
+        &'a self,
+        native_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<JobSnapshot, String>> + Send + 'a>>;
+
+    /// Wait until a service is ready or ends. Readiness is not an exit: a
+    /// ready service keeps running and its snapshot stays `running`.
+    fn wait_ready<'a>(
+        &'a self,
+        native_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<JobSnapshot, String>> + Send + 'a>>;
+}
+
+/// Native state of a retained job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobState {
+    Running,
+    Stopping,
+    Succeeded,
+    Failed,
+    Canceled,
+    Lost,
+}
+
+impl JobState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Canceled => "canceled",
+            Self::Lost => "lost",
+        }
+    }
+}
+
+/// Native kind of a retained job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    Agent,
+    Command,
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Command => "command",
+        }
+    }
+}
+
+/// Whether a command job is finite or a named service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobMode {
+    Finite,
+    Service,
+}
+
+impl JobMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Finite => "finite",
+            Self::Service => "service",
+        }
+    }
+}
+
+/// Snapshot of one session job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobSnapshot {
+    pub native_id: String,
+    pub kind: JobKind,
+    pub state: JobState,
+    pub label: String,
+    pub parent_tool_call_id: String,
+    pub parent_native_id: Option<String>,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub exit_code: Option<i32>,
+    pub summary: Option<String>,
+    pub result_json: Option<String>,
+    pub output_cursor: u64,
+    pub mode: JobMode,
+    /// The service name, for a service. Empty otherwise.
+    pub name: String,
+    /// A service whose readiness pattern matched its retained stdout.
+    pub ready: bool,
+}
+
+/// One retained output read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobOutput {
+    pub text: String,
+    pub cursor: u64,
+    pub next_cursor: u64,
+    pub eof: bool,
+    pub gap_from: Option<u64>,
+    pub gap_to: Option<u64>,
+}
+
+/// Render one job snapshot for a model observation.
+pub fn render_job(snapshot: &JobSnapshot) -> String {
+    let mut text = format!(
+        "job {} kind={} state={} label={:?} outputCursor={}",
+        snapshot.native_id,
+        snapshot.kind.as_str(),
+        snapshot.state.as_str(),
+        snapshot.label,
+        snapshot.output_cursor
+    );
+    if let Some(parent) = &snapshot.parent_native_id {
+        text.push_str(&format!(" parent={parent}"));
+    }
+    if !snapshot.parent_tool_call_id.is_empty() {
+        text.push_str(&format!(" toolCall={}", snapshot.parent_tool_call_id));
+    }
+    if let Some(command) = &snapshot.command {
+        text.push_str(&format!(" command={command:?}"));
+    }
+    if let Some(cwd) = &snapshot.cwd {
+        text.push_str(&format!(" cwd={cwd}"));
+    }
+    if let Some(code) = snapshot.exit_code {
+        text.push_str(&format!(" exitCode={code}"));
+    }
+    if let Some(summary) = &snapshot.summary {
+        text.push_str(&format!(" summary={summary:?}"));
+    }
+    if let Some(result) = &snapshot.result_json {
+        text.push_str(&format!(" result={result}"));
+    }
+    if snapshot.mode == JobMode::Service {
+        text.push_str(&format!(
+            " mode=service name={:?} ready={}",
+            snapshot.name, snapshot.ready
+        ));
+    }
+    text
+}
+
+/// Render one retained output read for a model observation.
+pub fn render_job_output(output: &JobOutput) -> String {
+    let gap = match (output.gap_from, output.gap_to) {
+        (Some(from), Some(to)) => format!(" gap={from}..{to}"),
+        _ => String::new(),
+    };
+    format!(
+        "cursor={} nextCursor={} eof={}{}
+{}",
+        output.cursor, output.next_cursor, output.eof, gap, output.text
+    )
+}
+
 /// Result of running one script in a shell session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptOutput {
@@ -181,22 +400,76 @@ impl BashSession {
 
     /// Run `script` (bash semantics) and capture its stdout and stderr.
     pub async fn run(&mut self, script: &str) -> Result<ScriptOutput, String> {
+        self.execute(script, None).await
+    }
+
+    /// Run `script`, forwarding every byte it writes to stdout and stderr to
+    /// this component's own stdout and stderr while it runs. A session job
+    /// therefore sees output, and a service's ready line, without waiting for
+    /// the script to exit. The returned streams keep the last
+    /// [`STREAM_CAPTURE_LIMIT`] bytes: the host owns the durable job output,
+    /// and a long-lived service must not grow the guest's memory without end.
+    pub async fn run_streamed(&mut self, script: &str) -> Result<ScriptOutput, String> {
+        self.execute(script, Some(STREAM_CAPTURE_LIMIT)).await
+    }
+
+    /// `forward` is the per-stream capture bound: `None` captures everything
+    /// and writes nothing out, `Some(limit)` also forwards live and keeps a
+    /// bounded tail.
+    async fn execute(
+        &mut self,
+        script: &str,
+        forward: Option<usize>,
+    ) -> Result<ScriptOutput, String> {
+        #[cfg(not(target_family = "wasm"))]
         let dir = self.shell.working_dir().to_path_buf();
-        let stdout = Capture::new(&dir);
-        let stderr = Capture::new(&dir);
-        let mut params = ExecutionParameters::default();
-        params.set_fd(
-            brush_core::openfiles::OpenFiles::STDIN_FD,
-            empty_stdin(&dir)?,
+        #[cfg(target_family = "wasm")]
+        let (stdout, stderr) = (
+            Sink::capture(SinkKind::Stdout, forward),
+            Sink::capture(SinkKind::Stderr, forward),
         );
-        params.set_fd(brush_core::openfiles::OpenFiles::STDOUT_FD, stdout.open()?);
-        params.set_fd(brush_core::openfiles::OpenFiles::STDERR_FD, stderr.open()?);
+        #[cfg(not(target_family = "wasm"))]
+        let (stdout, stderr) = (
+            NativeCapture::new(&dir, "stdout"),
+            NativeCapture::new(&dir, "stderr"),
+        );
+        let mut params = ExecutionParameters::default();
+        #[cfg(target_family = "wasm")]
+        {
+            params.set_fd(brush_core::openfiles::OpenFiles::STDIN_FD, null_stdin());
+            params.set_fd(
+                brush_core::openfiles::OpenFiles::STDOUT_FD,
+                brush_core::openfiles::OpenFile::Stream(Box::new(stdout.clone())),
+            );
+            params.set_fd(
+                brush_core::openfiles::OpenFiles::STDERR_FD,
+                brush_core::openfiles::OpenFile::Stream(Box::new(stderr.clone())),
+            );
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let _ = forward;
+            let stdin = NativeCapture::new(&dir, "stdin");
+            params.set_fd(
+                brush_core::openfiles::OpenFiles::STDIN_FD,
+                stdin.open()?.into(),
+            );
+            params.set_fd(
+                brush_core::openfiles::OpenFiles::STDOUT_FD,
+                stdout.open()?.into(),
+            );
+            params.set_fd(
+                brush_core::openfiles::OpenFiles::STDERR_FD,
+                stderr.open()?.into(),
+            );
+        }
 
         ACTIVE_HOST.with(|h| *h.borrow_mut() = Some(self.host.clone()));
         let _guard = ActiveHostGuard;
+        let source = SourceInfo::default();
         let result = self
             .shell
-            .run_string(script.to_string(), &SourceInfo::default(), &params)
+            .run_string(script.to_string(), &source, &params)
             .await;
         drop(_guard);
 
@@ -204,10 +477,16 @@ impl BashSession {
             Ok(r) => (u8::from(r.exit_code), String::new()),
             Err(e) => (1, format!("{e}\n")),
         };
+        // A failed script's reason is part of what a job must show.
+        if !stderr_extra.is_empty() && forward.is_some() {
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(stderr_extra.as_bytes());
+            let _ = std::io::stderr().flush();
+        }
         Ok(ScriptOutput {
             exit_code,
-            stdout: stdout.read()?,
-            stderr: format!("{}{stderr_extra}", stderr.read()?),
+            stdout: stdout.text(),
+            stderr: format!("{}{stderr_extra}", stderr.text()),
         })
     }
 
@@ -216,22 +495,21 @@ impl BashSession {
     }
 }
 
-/// Stdin for scripts: an empty file. Without it a forwarded command inherits
-/// the host process's stdin and blocks on it. `/dev/null` is not reachable from
-/// the guest, which sees only its preopened workspace.
-fn empty_stdin(dir: &Path) -> Result<brush_core::openfiles::OpenFile, String> {
-    let path = dir.join(format!(".molecule-stdin-{}", next_capture_id()));
-    let file = std::fs::File::create(&path).map_err(|e| format!("stdin: {e}"))?;
-    drop(file);
-    let file = std::fs::File::open(&path).map_err(|e| format!("stdin: {e}"))?;
-    std::fs::remove_file(&path).map_err(|e| format!("stdin: {e}"))?;
-    Ok(file.into())
+/// Stdin for scripts: an immediate end-of-file. Without a replacement a
+/// forwarded command inherits the host process's stdin and may block on it;
+/// `/dev/null` is not reachable from the guest, which sees only its preopened
+/// workspace. Native uses an empty capture file instead.
+#[cfg(target_family = "wasm")]
+fn null_stdin() -> brush_core::openfiles::OpenFile {
+    brush_core::openfiles::OpenFile::Stream(Box::new(Sink::null()))
 }
 
 /// Names brush itself owns; a host command with one of these names must not
-/// shadow shell syntax or special builtins.
+/// shadow shell syntax. `bash` and `sh` are not syntax: the runtime registers
+/// the shell component under `bash`, so a script may forward `bash -c ...` to
+/// another shell instance instead of failing as an unknown command.
 fn is_reserved(name: &str) -> bool {
-    matches!(name, "bash" | "sh" | "source" | ".")
+    matches!(name, "source" | ".")
 }
 
 fn forwarding_registration() -> Registration<ShellExt> {
@@ -294,104 +572,186 @@ fn read_all(mut reader: impl std::io::Read) -> Vec<u8> {
     buf
 }
 
-/// Where a script's stdout or stderr goes until the script finishes.
-///
-/// Every command a script runs writes through its own clone of the target.
-/// brush's WASI file clones each keep their own seek position, so with a
-/// capture file each command overwrote the output of the ones before it. The
-/// guest keeps the bytes in memory instead. Native commands need a real file
-/// descriptor, so native keeps the temp file.
-#[cfg(target_family = "wasm")]
-#[derive(Clone, Default)]
-struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+/// Bound on the tail `run_streamed` returns per stream. The host owns the
+/// durable job output, so the guest keeps only a recent window: a long-lived
+/// service must never grow the wasm instance's memory without end.
+const STREAM_CAPTURE_LIMIT: usize = 64 * 1024;
 
 #[cfg(target_family = "wasm")]
-impl Capture {
-    fn new(_dir: &Path) -> Self {
-        Self::default()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SinkKind {
+    Stdout,
+    Stderr,
+}
+
+/// What one stream retained. `limit` bounds the tail; exceeding it drops the
+/// oldest bytes, which are already forwarded to the host in streaming mode.
+#[cfg(target_family = "wasm")]
+struct Captured {
+    bytes: Vec<u8>,
+    limit: Option<usize>,
+}
+
+#[cfg(target_family = "wasm")]
+impl Captured {
+    fn push(&mut self, data: &[u8]) {
+        self.bytes.extend_from_slice(data);
+        if let Some(limit) = self.limit {
+            if self.bytes.len() > limit {
+                let excess = self.bytes.len() - limit;
+                self.bytes.drain(..excess);
+            }
+        }
+    }
+}
+
+/// A brush stream over an in-memory capture. This is the guest's stream: WASI
+/// has no descriptor to hand a spawned process, so the shell reads the child's
+/// pipes and writes the bytes here. With `forwarded` set, every write is also
+/// written straight to this component's own stdout or stderr as the script
+/// produces it, so a host session job sees output and a service's ready line
+/// without waiting for the script to exit. Without it, output is captured only
+/// and the capture is unbounded, matching [`BashSession::run`].
+#[cfg(target_family = "wasm")]
+#[derive(Clone)]
+struct Sink {
+    forwarded: Option<SinkKind>,
+    captured: Arc<std::sync::Mutex<Captured>>,
+}
+
+#[cfg(target_family = "wasm")]
+impl Sink {
+    fn capture(kind: SinkKind, limit: Option<usize>) -> Self {
+        Self {
+            forwarded: limit.map(|_| kind),
+            captured: Arc::new(std::sync::Mutex::new(Captured {
+                bytes: Vec::new(),
+                limit,
+            })),
+        }
     }
 
-    fn open(&self) -> Result<brush_core::openfiles::OpenFile, String> {
-        Ok(brush_core::openfiles::OpenFile::Stream(Box::new(
-            self.clone(),
-        )))
+    /// A stream that is always at end-of-file and discards writes.
+    fn null() -> Self {
+        Self {
+            forwarded: None,
+            captured: Arc::new(std::sync::Mutex::new(Captured {
+                bytes: Vec::new(),
+                limit: Some(0),
+            })),
+        }
     }
 
-    fn read(&self) -> Result<String, String> {
-        let bytes = self
-            .0
+    fn text(&self) -> String {
+        let captured = self
+            .captured
             .lock()
-            .map_err(|_| "capture: a writer panicked".to_string())?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        String::from_utf8_lossy(&captured.bytes).into_owned()
     }
 }
 
 #[cfg(target_family = "wasm")]
-impl std::io::Read for Capture {
+impl brush_core::openfiles::Stream for Sink {
+    fn clone_box(&self) -> Box<dyn brush_core::openfiles::Stream> {
+        Box::new(self.clone())
+    }
+
+    #[cfg(unix)]
+    fn try_clone_to_owned(&self) -> Result<std::os::fd::OwnedFd, Error> {
+        Err(ErrorKind::CannotConvertToNativeFd.into())
+    }
+
+    #[cfg(unix)]
+    fn try_borrow_as_fd(&self) -> Result<std::os::fd::BorrowedFd<'_>, Error> {
+        Err(ErrorKind::CannotConvertToNativeFd.into())
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl std::io::Read for Sink {
     fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
         Ok(0)
     }
 }
 
 #[cfg(target_family = "wasm")]
-impl std::io::Write for Capture {
+impl std::io::Write for Sink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
+        self.captured
             .lock()
-            .map_err(|_| std::io::Error::other("capture: a writer panicked"))?
-            .extend_from_slice(buf);
-        Ok(buf.len())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(buf);
+        match self.forwarded {
+            Some(kind) => {
+                let forwarded = match kind {
+                    SinkKind::Stdout => {
+                        let mut out = std::io::stdout().lock();
+                        out.write_all(buf).and_then(|()| out.flush())
+                    }
+                    SinkKind::Stderr => {
+                        let mut err = std::io::stderr().lock();
+                        err.write_all(buf).and_then(|()| err.flush())
+                    }
+                };
+                forwarded.map(|()| buf.len())
+            }
+            None => Ok(buf.len()),
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        match self.forwarded {
+            Some(SinkKind::Stdout) => std::io::stdout().flush(),
+            Some(SinkKind::Stderr) => std::io::stderr().flush(),
+            None => Ok(()),
+        }
     }
 }
 
-#[cfg(target_family = "wasm")]
-impl brush_core::openfiles::Stream for Capture {
-    fn clone_box(&self) -> Box<dyn brush_core::openfiles::Stream> {
-        Box::new(self.clone())
-    }
-}
-
+/// A native capture file: brush hands a spawned process the descriptor, so
+/// the shell's output only reaches the file. Native is the trusted development
+/// path, not the shipped guest; it cannot forward bytes live.
 #[cfg(not(target_family = "wasm"))]
-type Capture = CaptureFile;
-
-/// A brush-writable capture target backed by a temp file, read back after the
-/// script finishes.
-#[cfg(not(target_family = "wasm"))]
-struct CaptureFile {
+struct NativeCapture {
     path: PathBuf,
 }
 
 #[cfg(not(target_family = "wasm"))]
-impl CaptureFile {
-    /// Lives under `dir` (the shell's working dir).
-    fn new(dir: &Path) -> Self {
-        let path = dir.join(format!(".molecule-capture-{}", next_capture_id()));
-        Self { path }
+impl NativeCapture {
+    fn new(dir: &Path, what: &str) -> Self {
+        Self {
+            path: dir.join(format!(".molecule-{what}-{}", next_capture_id())),
+        }
     }
 
-    fn open(&self) -> Result<brush_core::openfiles::OpenFile, String> {
-        std::fs::File::create(&self.path)
-            .map(Into::into)
-            .map_err(|e| format!("capture file: {e}"))
+    /// The open file brush and its children write to. Every call truncates,
+    /// so the descriptor one stream uses is the only one.
+    fn open(&self) -> Result<std::fs::File, String> {
+        std::fs::File::create(&self.path).map_err(|e| format!("capture file: {e}"))
     }
 
-    fn read(&self) -> Result<String, String> {
+    fn text(&self) -> String {
         let bytes = std::fs::read(&self.path).unwrap_or_default();
-        let _ = std::fs::remove_file(&self.path);
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+impl Drop for NativeCapture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Names the native capture files; WASI has no process id and the guest-local
+/// counter alone keeps them distinct.
+#[cfg(not(target_family = "wasm"))]
 fn next_capture_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

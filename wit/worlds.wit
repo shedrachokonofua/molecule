@@ -4,6 +4,7 @@ world agent {
     import control;
     import events;
     import spawn;
+    import jobs;
     import molecule:model/chat@0.1.0;
     import molecule:process/spawn@0.1.0;
     import molecule:tools/call@0.1.0;
@@ -69,4 +70,12 @@ world command {
 world git-command {
     include command;
     import molecule:git/remote@0.1.0;
+}
+
+/// The background `bash` component: a command that runs other command
+/// components. A whole script is one session job; every non-builtin name it
+/// calls is another wasm component, never an OS process.
+world bash {
+    include command;
+    import molecule:process/spawn@0.1.0;
 }

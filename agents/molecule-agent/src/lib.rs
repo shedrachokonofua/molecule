@@ -31,6 +31,7 @@ mod component {
     };
     use ::molecule::session::SessionState;
     use serde_json::Value;
+    use std::future::Future;
 
     struct Agent;
     export!(Agent);
@@ -44,6 +45,7 @@ mod component {
                 None => None,
             };
             let system = system_prompt_with_skills(&req.config.system_prompt);
+            let has_jobs = self::molecule::agent::jobs::enabled();
             // One `molecule:tools/call.list` per run: it is a host round trip
             // (for MCP, one per server), so both the model's tool specs and the
             // embedder name set below derive from this single result.
@@ -53,6 +55,7 @@ mod component {
                 req.config.action_space,
                 req.config.plan,
                 req.config.limits.spawn_depth_remaining,
+                has_jobs,
                 embedder_specs,
             );
             let fixed_overhead_tokens = fixed_overhead_tokens(&system, &tools);
@@ -68,18 +71,23 @@ mod component {
             };
 
             let mut model = WitModel { system, tools };
+            let builtins = if matches!(req.config.action_space, ActionSpace::Bash) {
+                ::molecule::tools::Builtins::bash_only(workspace(), std::sync::Arc::new(WitHost))
+            } else {
+                ::molecule::tools::Builtins::new(workspace(), std::sync::Arc::new(WitHost))
+            };
+            let builtins = if has_jobs {
+                builtins.with_jobs(std::sync::Arc::new(WitJobs))
+            } else {
+                builtins
+            };
             let mut tools = WitTools {
-                builtins: if matches!(req.config.action_space, ActionSpace::Bash) {
-                    ::molecule::tools::Builtins::bash_only(
-                        workspace(),
-                        std::sync::Arc::new(WitHost),
-                    )
-                } else {
-                    ::molecule::tools::Builtins::new(workspace(), std::sync::Arc::new(WitHost))
-                },
+                builtins,
                 embedder,
                 spawn_depth_remaining: req.config.limits.spawn_depth_remaining,
+                has_jobs,
             };
+
             let mut policy = WitPolicy;
             let mut sink = WitSink;
             let mut clock = MonotonicClock::default();
@@ -312,14 +320,18 @@ mod component {
         action_space: ActionSpace,
         plan_enabled: bool,
         spawn_depth_remaining: u32,
+        has_jobs: bool,
         embedder_specs: Vec<model_types::ToolSpec>,
     ) -> Vec<model_types::ToolSpec> {
         let bash_only = matches!(action_space, ActionSpace::Bash);
         let mut names = ::molecule::tools::advertised_names(bash_only, spawn_depth_remaining);
+        if has_jobs {
+            names.push(::molecule::tools::JOBS);
+        }
         if plan_enabled {
             names.push(::molecule::tools::UPDATE_PLAN);
         }
-        let task = ::molecule::task::task_tool_spec(spawn_depth_remaining);
+        let task = ::molecule::task::task_tool_spec_with_jobs(spawn_depth_remaining, has_jobs);
         let mut specs: Vec<model_types::ToolSpec> = names
             .into_iter()
             .map(|name| {
@@ -327,7 +339,10 @@ mod component {
                     Some((task_name, description, parameters)) if name == task_name => {
                         (description, parameters)
                     }
-                    _ => (builtin_description(name), builtin_parameters(name)),
+                    _ => (
+                        builtin_description(name, has_jobs),
+                        builtin_parameters(name, has_jobs),
+                    ),
                 };
                 model_types::ToolSpec {
                     name: name.to_string(),
@@ -340,9 +355,17 @@ mod component {
         specs
     }
 
-    fn builtin_description(name: &str) -> &'static str {
+    fn builtin_description(name: &str, has_jobs: bool) -> &'static str {
         match name {
-            "bash" => "Run a bash command in the workspace.",
+            "bash" if has_jobs => {
+                "Run a bash command in the workspace. Set run_in_background to keep the whole script running after this reply and return its job id. Give a background command a `name` plus `ready.log` (a stdout regex) to start a named service: the call returns when the service is ready, and the service keeps running under its job id."
+            }
+            "bash" => {
+                "Run a bash command in the workspace. The command must finish before this reply ends; this runtime has no session background jobs."
+            }
+            "jobs" => {
+                "Inspect or control session background jobs started by bash or task with run_in_background. Actions: list, status, output, wait, stop. Job ids survive across replies in this session."
+            }
             "read_file" => "Read a file in the workspace.",
             "write_file" => "Create or overwrite a file in the workspace.",
             "edit_file" => "Replace exact text in a file. The old text must match once.",
@@ -355,10 +378,16 @@ mod component {
         }
     }
 
-    fn builtin_parameters(name: &str) -> &'static str {
+    fn builtin_parameters(name: &str, has_jobs: bool) -> &'static str {
         match name {
+            "bash" if has_jobs => {
+                r#"{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"run_in_background":{"type":"boolean"},"name":{"type":"string"},"ready":{"type":"object","properties":{"log":{"type":"string"}}}},"required":["command"]}"#
+            }
             "bash" => {
-                r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#
+                r#"{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"}},"required":["command"]}"#
+            }
+            "jobs" => {
+                r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","status","output","wait","stop"]},"job_id":{"type":"string"},"cursor":{"type":"integer"},"limit":{"type":"integer"}},"required":["action"]}"#
             }
             "read_file" => {
                 r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#
@@ -432,22 +461,192 @@ mod component {
         }
     }
 
+    /// Starts one whole bash script as a session job. The host keeps it after
+    /// this reply; this adapter only returns the native id.
+    struct WitJobs;
+
+    fn to_sdk_snapshot(
+        snapshot: &self::molecule::agent::types::JobSnapshot,
+    ) -> ::molecule::bash::JobSnapshot {
+        use self::molecule::agent::types::{JobKind as WitKind, JobState as WitState};
+        ::molecule::bash::JobSnapshot {
+            native_id: snapshot.native_id.clone(),
+            kind: match snapshot.kind {
+                WitKind::Agent => ::molecule::bash::JobKind::Agent,
+                WitKind::Command => ::molecule::bash::JobKind::Command,
+            },
+            state: match snapshot.state {
+                WitState::Running => ::molecule::bash::JobState::Running,
+                WitState::Stopping => ::molecule::bash::JobState::Stopping,
+                WitState::Succeeded => ::molecule::bash::JobState::Succeeded,
+                WitState::Failed => ::molecule::bash::JobState::Failed,
+                WitState::Canceled => ::molecule::bash::JobState::Canceled,
+                WitState::Lost => ::molecule::bash::JobState::Lost,
+            },
+            label: snapshot.label.clone(),
+            parent_tool_call_id: snapshot.parent_tool_call_id.clone(),
+            parent_native_id: snapshot.parent_native_id.clone(),
+            command: snapshot.command.clone(),
+            cwd: snapshot.cwd.clone(),
+            exit_code: snapshot.exit_code,
+            summary: snapshot.summary.clone(),
+            result_json: snapshot.result_json.clone(),
+            output_cursor: snapshot.output_cursor,
+            mode: match snapshot.mode {
+                self::molecule::agent::types::JobMode::Service => {
+                    ::molecule::bash::JobMode::Service
+                }
+                self::molecule::agent::types::JobMode::Finite => ::molecule::bash::JobMode::Finite,
+            },
+            name: snapshot.name.clone(),
+            ready: snapshot.ready,
+        }
+    }
+
+    impl ::molecule::bash::BackgroundJobs for WitJobs {
+        fn start<'a>(
+            &'a self,
+            script: &'a ::molecule::bash::BackgroundScript,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async move {
+                let job = self::molecule::agent::jobs::start_command(
+                    &script.script,
+                    &script.cwd,
+                    &self::molecule::agent::types::JobLaunch {
+                        disposition: match script.disposition {
+                            ::molecule::bash::ScriptDisposition::Foreground => {
+                                self::molecule::agent::types::JobDisposition::Foreground
+                            }
+                            ::molecule::bash::ScriptDisposition::Background => {
+                                self::molecule::agent::types::JobDisposition::Background
+                            }
+                        },
+                        tool_call_id: script.tool_call_id.clone(),
+                        label: script.label.clone(),
+                        mode: match &script.service {
+                            Some(_) => self::molecule::agent::types::JobMode::Service,
+                            None => self::molecule::agent::types::JobMode::Finite,
+                        },
+                        name: script
+                            .service
+                            .as_ref()
+                            .map(|service| service.name.clone())
+                            .unwrap_or_default(),
+                        ready_log: script
+                            .service
+                            .as_ref()
+                            .map(|service| service.ready_log.clone())
+                            .unwrap_or_default(),
+                    },
+                )?;
+                Ok(job.native_id())
+            })
+        }
+
+        fn list<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<Output = Result<Vec<::molecule::bash::JobSnapshot>, String>> + Send + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(self::molecule::agent::jobs::list()
+                    .iter()
+                    .map(to_sdk_snapshot)
+                    .collect())
+            })
+        }
+
+        fn snapshot<'a>(
+            &'a self,
+            native_id: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<::molecule::bash::JobSnapshot, String>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let job = self::molecule::agent::jobs::lookup(native_id)?;
+                Ok(to_sdk_snapshot(&job.snapshot()))
+            })
+        }
+
+        fn output<'a>(
+            &'a self,
+            native_id: &'a str,
+            cursor: u64,
+            limit: u64,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<::molecule::bash::JobOutput, String>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let job = self::molecule::agent::jobs::lookup(native_id)?;
+                let output = job.output(cursor, limit);
+                Ok(::molecule::bash::JobOutput {
+                    text: output.text,
+                    cursor: output.cursor,
+                    next_cursor: output.next_cursor,
+                    eof: output.eof,
+                    gap_from: output.gap_from,
+                    gap_to: output.gap_to,
+                })
+            })
+        }
+
+        fn stop<'a>(
+            &'a self,
+            native_id: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<::molecule::bash::JobSnapshot, String>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let job = self::molecule::agent::jobs::lookup(native_id)?;
+                Ok(to_sdk_snapshot(&job.stop()))
+            })
+        }
+
+        fn wait<'a>(
+            &'a self,
+            native_id: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<::molecule::bash::JobSnapshot, String>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let job = self::molecule::agent::jobs::lookup(native_id)?;
+                Ok(to_sdk_snapshot(&job.wait()?))
+            })
+        }
+
+        fn wait_ready<'a>(
+            &'a self,
+            native_id: &'a str,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<::molecule::bash::JobSnapshot, String>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                let job = self::molecule::agent::jobs::lookup(native_id)?;
+                Ok(to_sdk_snapshot(&job.wait_ready()?))
+            })
+        }
+    }
+
     /// Built-in tools run in the SDK; every other name is an embedder tool and
     /// goes to `molecule:tools/call`.
     struct WitTools {
         builtins: ::molecule::tools::Builtins,
         embedder: Vec<String>,
         spawn_depth_remaining: u32,
+        has_jobs: bool,
     }
 
     impl ToolHost for WitTools {
         /// Every name the loop may run, which is wider than the advertised set in
         /// the bash space: a `read_file` or `grep` call there is accepted too.
         fn specs(&self) -> Vec<String> {
-            let mut names: Vec<String> = ::molecule::tools::accepted_names(self.bash_only())
-                .iter()
-                .map(|n| n.to_string())
-                .collect();
+            let mut names: Vec<String> =
+                ::molecule::tools::accepted_names_with_jobs(self.bash_only(), self.has_jobs)
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect();
             if self.spawn_depth_remaining > 0 {
                 names.push(::molecule::task::TASK.to_string());
             }
@@ -460,8 +659,13 @@ mod component {
         }
 
         fn invoke(&mut self, call: &ToolCall) -> Result<String, String> {
+            self.invoke_as(&call.id, call)
+        }
+
+        fn invoke_as(&mut self, tool_call_id: &str, call: &ToolCall) -> Result<String, String> {
             if self.builtins.handles(&call.name) {
-                self.builtins.invoke(&call.name, &call.args_json)
+                self.builtins
+                    .invoke_as(tool_call_id, &call.name, &call.args_json)
             } else {
                 tool_call::invoke(&call.name, &call.args_json)
             }
@@ -483,6 +687,8 @@ mod component {
 
     struct WitChild(self::molecule::agent::spawn::Subagent);
 
+    struct WitJobChild(String);
+
     impl ::molecule::task::ChildRun for WitChild {
         fn wait(&mut self) -> Result<::molecule::task::SubagentOutcome, String> {
             let outcome = self.0.wait()?;
@@ -502,23 +708,48 @@ mod component {
         }
     }
 
+    impl ::molecule::task::ChildRun for WitJobChild {
+        fn wait(&mut self) -> Result<::molecule::task::SubagentOutcome, String> {
+            Err("a background task is not waited by the spawning reply".to_string())
+        }
+
+        fn native_id(&self) -> Option<&str> {
+            Some(&self.0)
+        }
+    }
+
     impl ::molecule::task::SubagentHost for WitSubagents {
         fn spawn(
             &mut self,
             request: &::molecule::task::TaskRequest,
+            tool_call_id: &str,
         ) -> Result<Box<dyn ::molecule::task::ChildRun>, String> {
-            let child =
-                self::molecule::agent::spawn::spawn(&self::molecule::agent::types::SpawnRequest {
-                    description: request.description.clone(),
-                    prompt: request.prompt.clone(),
-                    agent: request.agent.clone(),
-                    workspace: request.workspace.map(|kind| match kind {
-                        ::molecule::task::WorkspaceKind::Shared => WitWorkspaceMode::Shared,
-                        ::molecule::task::WorkspaceKind::ReadOnly => WitWorkspaceMode::ReadOnly,
-                        ::molecule::task::WorkspaceKind::Scratch => WitWorkspaceMode::Scratch,
-                    }),
-                    subpath: request.subpath.clone(),
-                })?;
+            let spawn = self::molecule::agent::types::SpawnRequest {
+                description: request.description.clone(),
+                prompt: request.prompt.clone(),
+                agent: request.agent.clone(),
+                workspace: request.workspace.map(|kind| match kind {
+                    ::molecule::task::WorkspaceKind::Shared => WitWorkspaceMode::Shared,
+                    ::molecule::task::WorkspaceKind::ReadOnly => WitWorkspaceMode::ReadOnly,
+                    ::molecule::task::WorkspaceKind::Scratch => WitWorkspaceMode::Scratch,
+                }),
+                subpath: request.subpath.clone(),
+            };
+            if request.run_in_background {
+                let job = self::molecule::agent::jobs::start_agent(
+                    &spawn,
+                    &self::molecule::agent::types::JobLaunch {
+                        disposition: self::molecule::agent::types::JobDisposition::Background,
+                        tool_call_id: tool_call_id.to_string(),
+                        label: request.description.clone(),
+                        mode: self::molecule::agent::types::JobMode::Finite,
+                        name: String::new(),
+                        ready_log: String::new(),
+                    },
+                )?;
+                return Ok(Box::new(WitJobChild(job.native_id())));
+            }
+            let child = self::molecule::agent::spawn::spawn(&spawn)?;
             Ok(Box::new(WitChild(child)))
         }
     }

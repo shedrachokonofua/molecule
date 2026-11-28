@@ -11,8 +11,8 @@ use wasmtime_wasi::random::WasiRandom;
 use crate::bindings;
 use crate::hooks::{
     ControlSource, DefaultGitRemote, DefaultPolicyHook, EmptyControlSource, EventSink, GitRemote,
-    HostConfig, MemorySessionStore, ModelCompletionStream, ModelProvider, NoopEventSink,
-    PolicyHook, SessionStore, SpawnPolicy, ToolProvider,
+    HostConfig, JobIdentity, MemorySessionStore, ModelCompletionStream, ModelProvider,
+    NoopEventSink, PolicyHook, SessionStore, SpawnPolicy, ToolProvider,
 };
 use crate::limits::Limits;
 use crate::process::{ChildProcess, CommandSpec};
@@ -32,6 +32,7 @@ struct RunResources {
     children: HashMap<u32, Arc<tokio::sync::Mutex<ChildProcess>>>,
     streams: HashMap<u32, Arc<tokio::sync::Mutex<Box<dyn ModelCompletionStream>>>>,
     subagents: HashMap<u32, crate::spawn::ChildHandle>,
+    jobs: HashMap<u32, String>,
 }
 
 impl RunResources {
@@ -71,7 +72,7 @@ pub struct RunState {
     pub concurrency: Arc<tokio::sync::Semaphore>,
     /// Model usage from this run and every descendant, charged as completions finish.
     pub usage: Arc<std::sync::Mutex<crate::hooks::Usage>>,
-    usage_ancestors: Vec<Arc<std::sync::Mutex<crate::hooks::Usage>>>,
+    pub(crate) usage_ancestors: Vec<Arc<std::sync::Mutex<crate::hooks::Usage>>>,
     /// Fires when this run is canceled, so a blocked subagent wait can wake at once.
     pub run_cancel: Arc<tokio::sync::Notify>,
     /// Set once the run has been canceled; a wait that starts later still sees it.
@@ -83,6 +84,18 @@ pub struct RunState {
     /// Environment the agent instance starts with (`HostConfig::agent_env`);
     /// its shell exports it to every command it spawns. Children inherit it.
     pub agent_env: Arc<[(String, String)]>,
+    /// Session jobs. Absent on a task run: background launch is refused.
+    pub jobs: Option<crate::jobs::SessionJobs>,
+    /// Native id of the job that owns this run, when this run is itself a job.
+    pub parent_native_id: Option<String>,
+    /// Engine launch generation for this session's jobs, when the embedder
+    /// supplied one. Paired with `parent_native_id` in policy checks.
+    pub job_generation: Option<String>,
+    /// This reply's cancel flag. It stops foreground jobs only.
+    pub foreground_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Absolute deadline of this run's session jobs. A background child is
+    /// bounded by this, not by `deadline_at`, which is this reply's budget.
+    pub job_deadline: Option<std::time::Instant>,
     resources: tokio::sync::Mutex<RunResources>,
 }
 
@@ -122,6 +135,11 @@ impl RunState {
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             child_deadlines: Arc::new(std::sync::Mutex::new(Vec::new())),
             agent_env: Arc::from(Vec::new()),
+            jobs: None,
+            parent_native_id: None,
+            job_generation: None,
+            foreground_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            job_deadline: None,
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
@@ -170,6 +188,11 @@ impl RunState {
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             child_deadlines: Arc::new(std::sync::Mutex::new(Vec::new())),
             agent_env: Arc::from(config.agent_env.clone()),
+            jobs: config.jobs.clone(),
+            parent_native_id: config.parent_native_id.clone(),
+            job_generation: config.job_generation.clone(),
+            foreground_cancel: config.foreground_cancel.clone(),
+            job_deadline: config.job_deadline,
             max_children,
             max_streams: DEFAULT_MAX_STREAMS,
             resources: tokio::sync::Mutex::new(RunResources::default()),
@@ -214,6 +237,10 @@ impl RunState {
         child.cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         child.child_deadlines = Arc::new(std::sync::Mutex::new(Vec::new()));
         child.agent_env = self.agent_env.clone();
+        child.jobs = self.jobs.clone();
+        child.parent_native_id = self.parent_native_id.clone();
+        child.job_generation = self.job_generation.clone();
+        child.job_deadline = self.job_deadline;
         child
     }
 
@@ -257,7 +284,14 @@ impl HasData for RunStateData {
 // ---------------------------------------------------------------------------
 impl bindings::molecule::agent::control::Host for Arc<RunState> {
     async fn poll(&mut self) -> Vec<bindings::molecule::agent::control::ControlMsg> {
-        let mut messages = self.control_source.poll().await;
+        let job = match (&self.job_generation, &self.parent_native_id) {
+            (Some(generation), Some(native_id)) => Some(JobIdentity {
+                generation: generation.clone(),
+                native_id: native_id.clone(),
+            }),
+            _ => None,
+        };
+        let mut messages = self.control_source.poll_for_job(job).await;
         if self.cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
             && !messages
                 .iter()
@@ -276,8 +310,30 @@ impl bindings::molecule::agent::control::Host for Arc<RunState> {
 // ---------------------------------------------------------------------------
 impl bindings::molecule::agent::events::Host for Arc<RunState> {
     async fn emit(&mut self, e: bindings::molecule::agent::events::Event) {
+        // A run executing as a job narrates into that job's output. Its text
+        // is the job's, never the parent reply's: forwarding it would render
+        // child progress as the parent's assistant text.
+        if let Some(native_id) = self.parent_native_id.clone() {
+            if let (Some(jobs), Some(text)) = (&self.jobs, job_progress_text(&e)) {
+                jobs.append_output(&native_id, &text).await;
+            }
+            return;
+        }
         self.event_sink.emit(&self.event_path, e).await;
     }
+}
+
+/// The readable part of a job's own event, or `None` when it narrates nothing.
+fn job_progress_text(e: &bindings::molecule::agent::events::Event) -> Option<String> {
+    use bindings::molecule::agent::events::Event;
+    let text = match e {
+        Event::Text(t) => t.text.clone(),
+        Event::Reasoning(t) => t.text.clone(),
+        Event::Delta(d) => d.text.clone(),
+        Event::ToolResult(r) => format!("{}\n", r.output),
+        Event::ToolCall(_) | Event::Plan(_) | Event::Usage(_) => return None,
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +391,340 @@ impl bindings::molecule::agent::spawn::Host for Arc<RunState> {
         let id = guard.alloc_id();
         guard.subagents.insert(id, handle);
         Ok(Resource::new_own(id))
+    }
+}
+
+impl bindings::molecule::agent::jobs::HostJob for Arc<RunState> {
+    async fn native_id(&mut self, self_: Resource<bindings::molecule::agent::jobs::Job>) -> String {
+        self.resources
+            .lock()
+            .await
+            .jobs
+            .get(&self_.rep())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    async fn snapshot(
+        &mut self,
+        self_: Resource<bindings::molecule::agent::jobs::Job>,
+    ) -> bindings::molecule::agent::types::JobSnapshot {
+        let id = self.native_id(self_).await;
+        match self.jobs.as_ref() {
+            Some(jobs) => jobs.get(&id).await.unwrap_or_else(|| missing_snapshot(&id)),
+            None => missing_snapshot(&id),
+        }
+    }
+
+    async fn output(
+        &mut self,
+        self_: Resource<bindings::molecule::agent::jobs::Job>,
+        cursor: u64,
+        limit: u64,
+    ) -> bindings::molecule::agent::types::JobOutput {
+        let id = self.native_id(self_).await;
+        if let Some(jobs) = &self.jobs
+            && let Some(output) = jobs.output(&id, cursor, limit).await
+        {
+            return output;
+        }
+        bindings::molecule::agent::types::JobOutput {
+            text: String::new(),
+            cursor,
+            next_cursor: cursor,
+            eof: true,
+            gap_from: None,
+            gap_to: None,
+        }
+    }
+
+    async fn stop(
+        &mut self,
+        self_: Resource<bindings::molecule::agent::jobs::Job>,
+    ) -> bindings::molecule::agent::types::JobSnapshot {
+        let id = self.native_id(self_).await;
+        match self.jobs.as_ref() {
+            Some(jobs) => jobs
+                .stop(&id)
+                .await
+                .unwrap_or_else(|| missing_snapshot(&id)),
+            None => missing_snapshot(&id),
+        }
+    }
+
+    async fn wait(
+        &mut self,
+        self_: Resource<bindings::molecule::agent::jobs::Job>,
+    ) -> Result<bindings::molecule::agent::types::JobSnapshot, String> {
+        let id = self.native_id(self_).await;
+        let Some(jobs) = &self.jobs else {
+            return Err("session jobs are not enabled".to_string());
+        };
+        match jobs
+            .wait_with_cancel(&id, Some(self.foreground_cancel.as_ref()))
+            .await
+        {
+            Ok(snapshot) => Ok(snapshot),
+            Err(crate::jobs::WaitAbort::ForegroundCanceled) => {
+                Err("foreground reply canceled".to_string())
+            }
+            Err(crate::jobs::WaitAbort::Stopped) => Err("job stopped".to_string()),
+        }
+    }
+
+    async fn wait_ready(
+        &mut self,
+        self_: Resource<bindings::molecule::agent::jobs::Job>,
+    ) -> Result<bindings::molecule::agent::types::JobSnapshot, String> {
+        let id = self.native_id(self_).await;
+        let Some(jobs) = &self.jobs else {
+            return Err("session jobs are not enabled".to_string());
+        };
+        match jobs
+            .wait_ready_with_cancel(&id, Some(self.foreground_cancel.as_ref()))
+            .await
+        {
+            Ok(snapshot) => Ok(snapshot),
+            Err(crate::jobs::WaitAbort::ForegroundCanceled) => {
+                Err("foreground reply canceled".to_string())
+            }
+            Err(crate::jobs::WaitAbort::Stopped) => Err("job stopped".to_string()),
+        }
+    }
+
+    async fn drop(
+        &mut self,
+        _rep: Resource<bindings::molecule::agent::jobs::Job>,
+    ) -> wasmtime::Result<()> {
+        Ok(())
+    }
+}
+
+fn missing_snapshot(native_id: &str) -> bindings::molecule::agent::types::JobSnapshot {
+    use bindings::molecule::agent::types::{JobKind, JobSnapshot, JobState};
+    JobSnapshot {
+        native_id: native_id.to_string(),
+        kind: JobKind::Command,
+        state: JobState::Lost,
+        label: String::new(),
+        parent_tool_call_id: String::new(),
+        parent_native_id: None,
+        command: None,
+        cwd: None,
+        exit_code: None,
+        summary: Some("job is not registered".to_string()),
+        result_json: None,
+        output_cursor: 0,
+        output_snapshot: None,
+        mode: bindings::molecule::agent::types::JobMode::Finite,
+        name: String::new(),
+        ready: false,
+    }
+}
+
+impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
+    async fn enabled(&mut self) -> bool {
+        self.jobs.is_some()
+    }
+
+    async fn start_command(
+        &mut self,
+        script: String,
+        cwd: String,
+        launch: bindings::molecule::agent::types::JobLaunch,
+    ) -> Result<Resource<bindings::molecule::agent::jobs::Job>, String> {
+        let jobs = self
+            .jobs
+            .clone()
+            .ok_or_else(|| "session jobs are not enabled".to_string())?;
+        if self.cancel_called.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("parent run canceled".to_string());
+        }
+        let resolved = resolve_job_cwd(&self.workspace, &cwd)?;
+        // A job's store outlives this reply, so its epoch budget is what
+        // remains of the session, not what remains of the reply.
+        let job_limits = crate::limits::Limits {
+            epoch_deadline: self.job_budget(),
+            ..self.limits
+        };
+        let child = crate::process::prepare_command_with_git_remote(
+            &self.registry,
+            &self.workspace,
+            &crate::jobs::bash_script_spec(&script, &resolved, self.agent_env.to_vec()),
+            &job_limits,
+            self.workspace.skills_dir(),
+            self.git_remote.clone(),
+        );
+        let label = if launch.label.is_empty() {
+            script.chars().take(80).collect()
+        } else {
+            launch.label.clone()
+        };
+        let native_id = jobs.allocate();
+        let native_id = jobs
+            .insert_command_id(
+                native_id,
+                crate::jobs::CommandJob {
+                    launch,
+                    label,
+                    command: script,
+                    cwd: resolved,
+                    parent_native_id: self.parent_native_id.clone(),
+                },
+                child,
+            )
+            .await?;
+        self.track_job(native_id).await
+    }
+
+    async fn start_agent(
+        &mut self,
+        req: bindings::molecule::agent::spawn::SpawnRequest,
+        launch: bindings::molecule::agent::types::JobLaunch,
+    ) -> Result<Resource<bindings::molecule::agent::jobs::Job>, String> {
+        let jobs = self
+            .jobs
+            .clone()
+            .ok_or_else(|| "session jobs are not enabled".to_string())?;
+        if self.depth_remaining == 0 {
+            return Err("spawn depth exhausted: this run may not start subagents".to_string());
+        }
+        if self.cancel_called.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("parent run canceled".to_string());
+        }
+        let child_index = {
+            let mut guard = self.resources.lock().await;
+            let index = guard.next_child;
+            guard.next_child = guard.next_child.saturating_add(1);
+            index
+        };
+        let native_id = jobs.allocate();
+        let handle = crate::spawn::spawn_child_at(
+            self,
+            req,
+            self.job_deadline.unwrap_or(self.deadline_at),
+            child_index,
+            Some(format!("{}/{}", self.event_path, native_id)),
+            Some(native_id.clone()),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let label = if launch.label.is_empty() {
+            "subagent".to_string()
+        } else {
+            launch.label.clone()
+        };
+        let native_id = jobs
+            .insert_agent_id(
+                native_id,
+                launch,
+                label,
+                self.parent_native_id.clone(),
+                handle,
+            )
+            .await?;
+        let id = native_id.clone();
+        let jobs_for_finish = jobs.clone();
+        tokio::spawn(async move {
+            finish_agent_job(jobs_for_finish, id).await;
+        });
+        self.track_job(native_id).await
+    }
+
+    async fn lookup(
+        &mut self,
+        native_id: String,
+    ) -> Result<Resource<bindings::molecule::agent::jobs::Job>, String> {
+        let Some(jobs) = &self.jobs else {
+            return Err("session jobs are not enabled".to_string());
+        };
+        if jobs.get(&native_id).await.is_none() {
+            return Err(format!("job {native_id} is not registered"));
+        }
+        self.track_job(native_id).await
+    }
+
+    async fn list(&mut self) -> Vec<bindings::molecule::agent::types::JobSnapshot> {
+        match &self.jobs {
+            Some(jobs) => jobs.list().await,
+            None => Vec::new(),
+        }
+    }
+
+    async fn deliver(
+        &mut self,
+        deliveries: Vec<bindings::molecule::agent::types::JobDelivery>,
+        task_id: String,
+    ) -> Result<Vec<String>, String> {
+        let Some(jobs) = &self.jobs else {
+            return Err("session jobs are not enabled".to_string());
+        };
+        jobs.deliver(&deliveries, &task_id).await
+    }
+}
+
+impl RunState {
+    async fn track_job(
+        &self,
+        native_id: String,
+    ) -> Result<Resource<bindings::molecule::agent::jobs::Job>, String> {
+        let mut guard = self.resources.lock().await;
+        let id = guard.alloc_id();
+        guard.jobs.insert(id, native_id);
+        Ok(Resource::new_own(id))
+    }
+
+    /// Time a job started by this run may execute: the session remainder when
+    /// the embedder set one, otherwise this reply's budget.
+    fn job_budget(&self) -> std::time::Duration {
+        match self.job_deadline {
+            Some(deadline) => deadline.saturating_duration_since(std::time::Instant::now()),
+            None => self.limits.epoch_deadline,
+        }
+    }
+}
+
+fn resolve_job_cwd(workspace: &Workspace, cwd: &str) -> Result<String, String> {
+    let trimmed = cwd.trim_end_matches('/');
+    if trimmed == "/work" || trimmed.is_empty() || trimmed == "." {
+        return Ok("/work".to_string());
+    }
+    let rel = trimmed.strip_prefix("/work/").unwrap_or(trimmed);
+    workspace.subdir(rel).map_err(|error| error.to_string())?;
+    Ok(format!("/work/{rel}"))
+}
+
+async fn finish_agent_job(jobs: crate::jobs::SessionJobs, native_id: String) {
+    use bindings::molecule::agent::types::{JobState, Status};
+    let outcome = jobs.wait_agent(&native_id).await;
+    match outcome {
+        Ok(outcome) => {
+            let state = match outcome.status {
+                Status::Completed => JobState::Succeeded,
+                Status::Canceled => JobState::Canceled,
+                Status::Failed | Status::Stuck => JobState::Failed,
+            };
+            let result = serde_json::json!({
+                "status": match outcome.status {
+                    Status::Completed => "completed",
+                    Status::Canceled => "canceled",
+                    Status::Failed => "failed",
+                    Status::Stuck => "stuck",
+                },
+                "answer": outcome.answer,
+            });
+            jobs.finish_agent(
+                &native_id,
+                state,
+                Some(outcome.answer),
+                Some(result.to_string()),
+            )
+            .await;
+        }
+        Err(message) => {
+            jobs.finish_agent(&native_id, JobState::Failed, Some(message), None)
+                .await;
+        }
     }
 }
 
@@ -554,8 +944,15 @@ impl bindings::molecule::policy::check::Host for Arc<RunState> {
         &mut self,
         call: bindings::molecule::policy::check::ToolCall,
     ) -> bindings::molecule::policy::check::Verdict {
+        let job = match (&self.job_generation, &self.parent_native_id) {
+            (Some(generation), Some(native_id)) => Some(JobIdentity {
+                generation: generation.clone(),
+                native_id: native_id.clone(),
+            }),
+            _ => None,
+        };
         self.policy_hook
-            .check(&call)
+            .check_for_job(&call, job)
             .await
             .map(Into::into)
             .unwrap_or_else(|e| bindings::molecule::policy::check::Verdict::Deny(e.to_string()))
@@ -574,6 +971,7 @@ pub fn add_to_linker<T: Send + 'static>(
     bindings::molecule::agent::control::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::agent::events::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::agent::spawn::add_to_linker::<T, RunStateData>(linker, get)?;
+    bindings::molecule::agent::jobs::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::model::chat::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::process::spawn::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::tools::call::add_to_linker::<T, RunStateData>(linker, get)?;

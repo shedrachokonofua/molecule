@@ -137,6 +137,12 @@ pub trait ToolHost {
     fn is_read_only(&self, name: &str) -> bool;
     fn invoke(&mut self, call: &ToolCall) -> Result<String, String>;
 
+    /// Invoke `call` knowing its tool-call id, so a background launch records
+    /// the real origin. The default ignores the id.
+    fn invoke_as(&mut self, _tool_call_id: &str, call: &ToolCall) -> Result<String, String> {
+        self.invoke(call)
+    }
+
     /// Whether `name` is a tool whose calls run as one concurrent group (for
     /// example `task`, whose children the host runs in parallel). Such calls
     /// are batched like read-only ones but run through `invoke_group`.
@@ -834,7 +840,7 @@ fn run_one(
         *gate.plan = Some(text.clone());
         return (tools::cap_result(&text), false);
     }
-    match gate.tools.invoke(call) {
+    match gate.tools.invoke_as(&call.id, call) {
         Ok(out) => {
             emit_tool_output(gate.sink, call, &out);
             (tools::cap_result(&out), false)

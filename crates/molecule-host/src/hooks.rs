@@ -37,6 +37,15 @@ pub trait ToolProvider: Send + Sync {
     async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String>;
 }
 
+/// A background job's engine identity at the time one of its tool calls runs.
+/// The host supplies it only when the call executes inside a session job, so
+/// policy can park or audit work under the job that owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobIdentity {
+    pub generation: String,
+    pub native_id: String,
+}
+
 /// Policy hook verdict enum or WIT Verdict re-use.
 /// Spec: `PolicyHook (Allow | Deny(String) | Ask(String), default allow)`
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -63,6 +72,18 @@ pub trait PolicyHook: Send + Sync {
         let _ = call;
         Ok(PolicyVerdict::Allow)
     }
+
+    /// Check a tool call with the owning background job, when there is one.
+    /// A hook that does not distinguish background work keeps its `check`
+    /// behavior.
+    async fn check_for_job(
+        &self,
+        call: &ToolCall,
+        job: Option<JobIdentity>,
+    ) -> anyhow::Result<PolicyVerdict> {
+        let _ = job;
+        self.check(call).await
+    }
 }
 
 /// Default policy hook that allows everything.
@@ -74,6 +95,14 @@ impl PolicyHook for DefaultPolicyHook {}
 #[async_trait]
 pub trait ControlSource: Send + Sync {
     async fn poll(&self) -> Vec<Control>;
+
+    /// Poll only controls addressed to this session job, or the root reply
+    /// when `job` is absent. Hosts with approval queues override this so one
+    /// concurrent run cannot consume another run's approval.
+    async fn poll_for_job(&self, job: Option<JobIdentity>) -> Vec<Control> {
+        let _ = job;
+        self.poll().await
+    }
 }
 
 /// Default control source returning empty vector.
@@ -191,6 +220,20 @@ pub struct HostConfig {
     /// attribution (`GIT_AUTHOR_NAME`, …) without the guest choosing it.
     /// Never put a credential here: the guest can read it.
     pub agent_env: Vec<(String, String)>,
+    /// Session job registry. `None` refuses a background launch.
+    pub jobs: Option<crate::jobs::SessionJobs>,
+    /// Native id of the job executing this run, when it is itself a job.
+    pub parent_native_id: Option<String>,
+    /// Engine launch generation for this session's jobs. Paired with
+    /// `parent_native_id` for the policy hook; `None` when the embedder has no
+    /// engine identity to report.
+    pub job_generation: Option<String>,
+    /// Cancel flag of the foreground reply. Background jobs ignore it.
+    pub foreground_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Absolute deadline of session jobs. A background child is bounded by
+    /// the session, never by the reply that launched it: with no separate
+    /// deadline it would inherit the turn's and could not outlive it.
+    pub job_deadline: Option<std::time::Instant>,
 }
 
 impl HostConfig {
@@ -208,6 +251,11 @@ impl HostConfig {
             spawn_policy: SpawnPolicy::default(),
             session_store: Arc::new(MemorySessionStore::default()),
             agent_env: Vec::new(),
+            jobs: None,
+            parent_native_id: None,
+            job_generation: None,
+            foreground_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            job_deadline: None,
         }
     }
 
@@ -277,6 +325,38 @@ impl HostConfig {
     /// `RunState` but not read by current linker implementations.
     pub fn session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
         self.session_store = store;
+        self
+    }
+
+    /// Session jobs this run may start. The same registry outlives the turn.
+    pub fn jobs(mut self, jobs: crate::jobs::SessionJobs) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
+    /// Names the job executing this run, so children record it as their parent.
+    pub fn parent_native_id(mut self, native_id: impl Into<String>) -> Self {
+        self.parent_native_id = Some(native_id.into());
+        self
+    }
+
+    /// The engine generation this session's jobs are reported under. Policy
+    /// receives it with the owning native id for a background tool call.
+    pub fn job_generation(mut self, generation: impl Into<String>) -> Self {
+        self.job_generation = Some(generation.into());
+        self
+    }
+
+    /// The reply cancel flag. It ends foreground jobs and foreground waits only.
+    pub fn foreground_cancel(mut self, cancel: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.foreground_cancel = cancel;
+        self
+    }
+
+    /// The absolute deadline session jobs are bounded by. A background child
+    /// must use this, not the reply deadline in [`HostConfig::limits`].
+    pub fn job_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.job_deadline = Some(deadline);
         self
     }
 }

@@ -13,6 +13,7 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+regex = { workspace = true }
 async-trait = { workspace = true }
 cap-primitives = "=4.0.3"
 sha2 = "0.10"

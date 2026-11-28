@@ -21,6 +21,7 @@ pub const EDIT_FILE: &str = "edit_file";
 pub const GLOB: &str = "glob";
 pub const GREP: &str = "grep";
 pub const UPDATE_PLAN: &str = "update_plan";
+pub const JOBS: &str = "jobs";
 
 /// Command the host may list so that `grep` runs it instead of the in-process walk.
 const RG: &str = "rg";
@@ -73,6 +74,16 @@ pub fn accepted_names(bash_only: bool) -> &'static [&'static str] {
     } else {
         TOOLS_ACTION_SPACE
     }
+}
+
+/// Every built-in name the dispatcher accepts, including `jobs` when the run
+/// has session jobs. `jobs` is never accepted without a job host.
+pub fn accepted_names_with_jobs(bash_only: bool, has_jobs: bool) -> Vec<&'static str> {
+    let mut names = accepted_names(bash_only).to_vec();
+    if has_jobs {
+        names.push(JOBS);
+    }
+    names
 }
 
 /// Whether a built-in tool only reads. Read-only calls may run in parallel;
@@ -659,6 +670,7 @@ mod tests {
 pub struct Builtins {
     files: Workspace,
     host: std::sync::Arc<dyn crate::bash::CommandHost>,
+    jobs: Option<std::sync::Arc<dyn crate::bash::BackgroundJobs>>,
     shell: Option<crate::bash::BashSession>,
     runtime: tokio::runtime::Runtime,
     bash_only: bool,
@@ -688,6 +700,7 @@ impl Builtins {
         Self {
             files,
             host,
+            jobs: None,
             shell: None,
             runtime,
             bash_only,
@@ -698,14 +711,35 @@ impl Builtins {
         self.bash_only
     }
 
+    /// Whole-script jobs. Absent means `run_in_background` is refused.
+    pub fn with_jobs(mut self, jobs: std::sync::Arc<dyn crate::bash::BackgroundJobs>) -> Self {
+        self.jobs = Some(jobs);
+        self
+    }
+
     /// Whether `name` is a built-in tool this dispatcher runs.
     pub fn handles(&self, name: &str) -> bool {
+        if name == JOBS {
+            return self.jobs.is_some();
+        }
         accepted_names(self.bash_only).contains(&name)
     }
 
-    /// Runs built-in `name` with JSON `args_json`. The `Ok` text is the
-    /// observation; `Err` is an error observation the caller reports to the model.
+    /// Invoke without a tool-call id (unit tests, embedder shims). Launches
+    /// record an empty origin and are refused where an origin is required.
     pub fn invoke(&mut self, name: &str, args_json: &str) -> Result<String, String> {
+        self.invoke_as("", name, args_json)
+    }
+
+    /// Runs built-in `name` with JSON `args_json`, launched by tool call
+    /// `tool_call_id`. The `Ok` text is the observation; `Err` is an error
+    /// observation the caller reports to the model.
+    pub fn invoke_as(
+        &mut self,
+        tool_call_id: &str,
+        name: &str,
+        args_json: &str,
+    ) -> Result<String, String> {
         if !self.handles(name) {
             return Err(format!("{name}: not a built-in tool in this action space"));
         }
@@ -718,7 +752,8 @@ impl Builtins {
                 .ok_or_else(|| format!("{name}: missing string argument `{key}`"))
         };
         match name {
-            BASH => self.run_bash(&arg("command")?),
+            JOBS => self.run_jobs_call(&args),
+            BASH => self.run_bash_call(&args, tool_call_id),
             READ_FILE => {
                 let path = arg("path")?;
                 if self.bash_only && self.host.commands().iter().any(|c| c == CAT) {
@@ -838,6 +873,167 @@ impl Builtins {
             Ok(text)
         } else {
             Err(format!("exit code {}\n{text}", out.exit_code))
+        }
+    }
+
+    /// Inspect or control retained session jobs. This is how a later reply
+    /// reaches a job an earlier reply started: the ids are session-scoped.
+    fn run_jobs_call(&mut self, args: &serde_json::Value) -> Result<String, String> {
+        let Some(jobs) = self.jobs.clone() else {
+            return Err("jobs: session jobs are not supported by this runtime".to_string());
+        };
+        let action = args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("list");
+        let native_id = args
+            .get("job_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let need_id = |action: &str| -> Result<&str, String> {
+            if native_id.is_empty() {
+                Err(format!("jobs: `{action}` needs a string argument `job_id`"))
+            } else {
+                Ok(native_id.as_str())
+            }
+        };
+        match action {
+            "list" => {
+                let snapshots = self.runtime.block_on(jobs.list())?;
+                if snapshots.is_empty() {
+                    return Ok("no session jobs".to_string());
+                }
+                Ok(snapshots
+                    .iter()
+                    .map(crate::bash::render_job)
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+            "status" => {
+                let id = need_id(action)?;
+                let snapshot = self.runtime.block_on(jobs.snapshot(id))?;
+                Ok(crate::bash::render_job(&snapshot))
+            }
+            "output" => {
+                let id = need_id(action)?;
+                let cursor = args
+                    .get("cursor")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let limit = args
+                    .get("limit")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(64 * 1024);
+                let output = self.runtime.block_on(jobs.output(id, cursor, limit))?;
+                Ok(crate::bash::render_job_output(&output))
+            }
+            "wait" => {
+                let id = need_id(action)?;
+                let snapshot = self.runtime.block_on(jobs.wait(id))?;
+                Ok(crate::bash::render_job(&snapshot))
+            }
+            "stop" => {
+                let id = need_id(action)?;
+                let snapshot = self.runtime.block_on(jobs.stop(id))?;
+                Ok(crate::bash::render_job(&snapshot))
+            }
+            other => Err(format!(
+                "jobs: unknown action `{other}`: expected list, status, output, wait, or stop"
+            )),
+        }
+    }
+
+    fn run_bash_call(
+        &mut self,
+        args: &serde_json::Value,
+        tool_call_id: &str,
+    ) -> Result<String, String> {
+        let command = args
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "bash: missing string argument `command`".to_string())?;
+        let background = args
+            .get("run_in_background")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !background {
+            return self.run_bash(command);
+        }
+        let Some(jobs) = self.jobs.clone() else {
+            return Err("bash: run_in_background is not supported by this runtime".to_string());
+        };
+        let cwd = self
+            .shell
+            .as_ref()
+            .map(|session| session.working_dir())
+            .unwrap_or_else(|| self.files.root().to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let label = args
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        // A named service: readiness distinct from exit. `name` without a
+        // `ready.log` pattern is refused rather than guessed at: the host
+        // cannot invent what ready means for an arbitrary command.
+        let name = args
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let ready_log = args
+            .get("ready")
+            .and_then(|ready| ready.get("log"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let service = if name.is_empty() {
+            if !ready_log.is_empty() {
+                return Err("bash: `ready.log` needs a service `name`".to_string());
+            }
+            None
+        } else {
+            if ready_log.is_empty() {
+                return Err(
+                    "bash: a named service needs `ready.log`, the stdout pattern that means ready"
+                        .to_string(),
+                );
+            }
+            Some(crate::bash::ServiceSpec {
+                name: name.clone(),
+                ready_log,
+            })
+        };
+        let native_id = self
+            .runtime
+            .block_on(jobs.start(&crate::bash::BackgroundScript {
+                script: command.to_string(),
+                cwd,
+                tool_call_id: tool_call_id.to_string(),
+                label,
+                disposition: crate::bash::ScriptDisposition::Background,
+                service: service.clone(),
+            }))?;
+        let Some(service) = service else {
+            return Ok(format!("background job {native_id} started"));
+        };
+        // The launching call returns readiness, not a fake completion: a
+        // ready service keeps running under its job id.
+        let snapshot = self.runtime.block_on(jobs.wait_ready(&native_id))?;
+        if snapshot.ready {
+            Ok(format!(
+                "service {} ready (job {native_id}, still running)",
+                service.name
+            ))
+        } else {
+            Err(format!(
+                "service {} exited before readiness: {}",
+                service.name,
+                crate::bash::render_job(&snapshot)
+            ))
         }
     }
 }

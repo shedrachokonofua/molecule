@@ -11,7 +11,24 @@ use crate::tools::cap_result;
 /// Whether a `task` tool is available at all: only when the run may still spawn.
 /// The tool-list builder adds the spec only when this returns `Some`.
 pub fn task_tool_spec(depth_remaining: u32) -> Option<(&'static str, &'static str, &'static str)> {
-    (depth_remaining > 0).then_some((TASK, TASK_DESCRIPTION, TASK_PARAMETERS))
+    task_tool_spec_with_jobs(depth_remaining, true)
+}
+
+/// The `task` tool spec, narrowed to what the runtime can actually do: without
+/// session jobs the background parameter is neither described nor accepted.
+pub fn task_tool_spec_with_jobs(
+    depth_remaining: u32,
+    has_jobs: bool,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    (depth_remaining > 0).then_some(if has_jobs {
+        (TASK, TASK_DESCRIPTION, TASK_PARAMETERS)
+    } else {
+        (
+            TASK,
+            TASK_DESCRIPTION_FOREGROUND,
+            TASK_PARAMETERS_FOREGROUND,
+        )
+    })
 }
 
 /// The `task` tool name.
@@ -24,10 +41,24 @@ Use several `task` calls in one turn to run children in parallel. \
 `workspace` (optional) is `shared`, `read-only`, or `scratch`; it defaults to \
 `read-only` when several tasks run in one turn and `shared` otherwise. \
 `subpath` (optional) narrows the child's workspace to a directory inside it; \
-a path that escapes the workspace is refused.";
+a path that escapes the workspace is refused. \
+`run_in_background` (optional) starts the child as a session job and returns its id; \
+the child keeps running after this reply. It is refused when the runtime has no session jobs.";
 
 /// The `task` tool parameter schema.
-pub const TASK_PARAMETERS: &str = r#"{"type":"object","properties":{"description":{"type":"string"},"prompt":{"type":"string"},"agent":{"type":"string"},"workspace":{"type":"string"},"subpath":{"type":"string"}},"required":["description","prompt"]}"#;
+pub const TASK_PARAMETERS: &str = r#"{"type":"object","properties":{"description":{"type":"string"},"prompt":{"type":"string"},"agent":{"type":"string"},"workspace":{"type":"string"},"subpath":{"type":"string"},"run_in_background":{"type":"boolean"}},"required":["description","prompt"]}"#;
+
+/// The `task` tool description when the runtime has no session jobs.
+pub const TASK_DESCRIPTION_FOREGROUND: &str = "Run a subagent with `prompt` and return only its final answer and token usage. \
+Use several `task` calls in one turn to run children in parallel. \
+`agent` (optional) names a registered agent to run; it defaults to this agent. \
+`workspace` (optional) is `shared`, `read-only`, or `scratch`; it defaults to \
+`read-only` when several tasks run in one turn and `shared` otherwise. \
+`subpath` (optional) narrows the child's workspace to a directory inside it; \
+a path that escapes the workspace is refused.";
+
+/// The `task` tool parameter schema without the background parameter.
+pub const TASK_PARAMETERS_FOREGROUND: &str = r#"{"type":"object","properties":{"description":{"type":"string"},"prompt":{"type":"string"},"agent":{"type":"string"},"workspace":{"type":"string"},"subpath":{"type":"string"}},"required":["description","prompt"]}"#;
 
 /// The workspace a child gets. `Shared` is the single-task default and
 /// `ReadOnly` is the parallel default, chosen by `fan_out`.
@@ -101,6 +132,8 @@ pub struct TaskRequest {
     pub workspace: Option<WorkspaceKind>,
     /// A directory inside `workspace` the child is confined to, when set.
     pub subpath: Option<String>,
+    /// Start the child as a session job and return without waiting.
+    pub run_in_background: bool,
 }
 
 /// Parse a `task` tool call's arguments.
@@ -135,12 +168,19 @@ pub fn parse_task_args(args_json: &str) -> Result<TaskRequest, String> {
         .get("subpath")
         .and_then(|v| v.as_str())
         .map(String::from);
+    let run_in_background = match object.get("run_in_background") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| "task `run_in_background` must be a boolean".to_string())?,
+    };
     Ok(TaskRequest {
         description: description.to_string(),
         prompt: prompt.to_string(),
         agent,
         workspace,
         subpath,
+        run_in_background,
     })
 }
 
@@ -149,6 +189,10 @@ pub fn parse_task_args(args_json: &str) -> Result<TaskRequest, String> {
 pub trait ChildRun {
     /// Wait until the child run ends.
     fn wait(&mut self) -> Result<SubagentOutcome, String>;
+    /// The session job id when this child was started in the background.
+    fn native_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// The seam between the loop and whatever starts child runs. For the WIT agent
@@ -157,7 +201,15 @@ pub trait SubagentHost {
     /// Start the child run described by `request`. Spawning returns as soon as
     /// the host accepted the child; only `wait` reports the run's result, so a
     /// batch of spawns starts all children before any wait blocks.
-    fn spawn(&mut self, request: &TaskRequest) -> Result<Box<dyn ChildRun>, String>;
+    ///
+    /// `tool_call_id` is the `task` call that asked for this child: a
+    /// background child keeps it as its job origin, so the completion can be
+    /// attributed to the call that launched it.
+    fn spawn(
+        &mut self,
+        request: &TaskRequest,
+        tool_call_id: &str,
+    ) -> Result<Box<dyn ChildRun>, String>;
 }
 
 /// Render a child's outcome as the `task` observation the model sees: the
@@ -201,7 +253,7 @@ pub fn fan_out(seam: &mut dyn SubagentHost, calls: &[ToolCall]) -> Vec<(String, 
     let mut children: Vec<(usize, Box<dyn ChildRun>)> = Vec::with_capacity(parsed.len());
     let mut failed: Vec<(usize, String)> = Vec::new();
     for (index, request) in &parsed {
-        match seam.spawn(request) {
+        match seam.spawn(request, &calls[*index].id) {
             Ok(child) => children.push((*index, child)),
             Err(e) => failed.push((*index, e)),
         }
@@ -210,6 +262,19 @@ pub fn fan_out(seam: &mut dyn SubagentHost, calls: &[ToolCall]) -> Vec<(String, 
         results[index] = (error, true);
     }
     for (index, mut child) in children {
+        let background = parsed
+            .iter()
+            .any(|(i, request)| *i == index && request.run_in_background);
+        if background {
+            results[index] = match child.native_id() {
+                Some(id) => (format!("background job {id} started"), false),
+                None => (
+                    "task: run_in_background is not supported by this runtime".to_string(),
+                    true,
+                ),
+            };
+            continue;
+        }
         results[index] = match child.wait() {
             Ok(outcome) => observation(&outcome),
             Err(e) => (e, true),
@@ -241,6 +306,25 @@ mod tests {
         assert_eq!(name, "task");
         assert!(description.contains("subagent"));
         assert!(serde_json::from_str::<serde_json::Value>(parameters).is_ok());
+    }
+
+    #[test]
+    fn test_task_spec_omits_background_without_session_jobs() {
+        let (_, description, parameters) =
+            task_tool_spec_with_jobs(1, false).expect("depth 1 must offer the task tool");
+        assert!(!description.contains("run_in_background"));
+        let schema: serde_json::Value =
+            serde_json::from_str(parameters).expect("the foreground schema parses");
+        assert!(
+            schema["properties"].get("run_in_background").is_none(),
+            "a runtime without session jobs must not advertise the parameter"
+        );
+        let (_, description, parameters) =
+            task_tool_spec_with_jobs(1, true).expect("depth 1 must offer the task tool");
+        assert!(description.contains("run_in_background"));
+        let schema: serde_json::Value =
+            serde_json::from_str(parameters).expect("the background schema parses");
+        assert!(schema["properties"].get("run_in_background").is_some());
     }
 
     #[test]
@@ -327,9 +411,13 @@ mod tests {
     }
 
     impl SubagentHost for FakeSeam {
-        fn spawn(&mut self, request: &TaskRequest) -> Result<Box<dyn ChildRun>, String> {
+        fn spawn(
+            &mut self,
+            request: &TaskRequest,
+            tool_call_id: &str,
+        ) -> Result<Box<dyn ChildRun>, String> {
             self.events.borrow_mut().push(format!(
-                "spawn {} {}",
+                "spawn {} {} {tool_call_id}",
                 request.prompt,
                 workspace_label(request.workspace)
             ));
@@ -377,7 +465,12 @@ mod tests {
 
         assert_eq!(
             events.borrow().clone(),
-            vec!["spawn a shared", "spawn b read-only", "wait 1", "wait 2"],
+            vec![
+                format!("spawn a shared {}", calls[0].id),
+                format!("spawn b read-only {}", calls[1].id),
+                "wait 1".to_string(),
+                "wait 2".to_string(),
+            ],
             "all spawns precede the waits; an omitted workspace turns read-only in a fan-out"
         );
         assert!(results.iter().all(|(_, is_error)| !*is_error));
@@ -406,10 +499,13 @@ mod tests {
 
         assert_eq!(
             events.borrow()[0],
-            "spawn a scratch",
+            format!("spawn a scratch {}", calls[0].id),
             "an explicit workspace argument is never overridden"
         );
-        assert_eq!(events.borrow()[1], "spawn b read-only");
+        assert_eq!(
+            events.borrow()[1],
+            format!("spawn b read-only {}", calls[1].id)
+        );
     }
 
     #[test]
@@ -452,7 +548,10 @@ mod tests {
 
         assert_eq!(
             events.borrow().clone(),
-            vec!["spawn a default", "wait 1"],
+            vec![
+                format!("spawn a default {}", calls[0].id),
+                "wait 1".to_string(),
+            ],
             "a single child leaves the workspace to the host's shared default"
         );
         assert!(!results[0].1);

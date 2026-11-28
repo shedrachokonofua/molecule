@@ -9,7 +9,8 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::bindings;
 use crate::hooks::{
-    ApprovalPayload, Control, ControlSource, Event, EventSink, HostConfig, Outcome, RunRequest,
+    ApprovalPayload, Control, ControlSource, Event, EventSink, HostConfig, JobIdentity, Outcome,
+    RunRequest,
 };
 use crate::limits::{Limits, MemoryLimiter};
 use crate::linker::{RunState, add_to_linker, add_wasi_to_linker};
@@ -135,6 +136,16 @@ impl ControlSource for CombinedControlSource {
         }
         items
     }
+
+    async fn poll_for_job(&self, job: Option<JobIdentity>) -> Vec<Control> {
+        let Some(job) = job else {
+            return self.poll().await;
+        };
+        match &self.external {
+            Some(external) => external.poll_for_job(Some(job)).await,
+            None => Vec::new(),
+        }
+    }
 }
 
 /// Race a run's whole execution against its hard-kill signal and absolute deadline.
@@ -184,6 +195,23 @@ impl RunHandle {
     pub fn events(&self) -> EventStream {
         EventStream {
             receiver: self.event_rx.clone(),
+        }
+    }
+
+    /// Wait for this run's execution and foreground cleanup to finish.
+    /// Unlike event-stream closure, this does not wait for detached session
+    /// jobs that retain an event sink. The outcome remains available to `join`.
+    pub async fn finished(&self) {
+        loop {
+            let notified = self.cancel_notify.notified();
+            tokio::pin!(notified);
+            // Register before checking: notify_waiters does not retain a
+            // permit for a future that has not subscribed yet.
+            notified.as_mut().enable();
+            if self.finished.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -483,7 +511,7 @@ impl Host {
                 });
 
             cleanup_state.shutdown_children().await;
-            finished_inner.store(true, Ordering::Relaxed);
+            finished_inner.store(true, Ordering::Release);
             cancel_notify_inner.notify_waiters();
             res
         });
@@ -526,6 +554,53 @@ mod tests {
     use crate::workspace::WorkspaceMode;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Mutex;
+
+    #[tokio::test]
+    async fn test_finished_does_not_wait_for_retained_event_sink() {
+        let (_retained_sink, receiver) = event_channel(Arc::new(NoopEventSink));
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (kill_tx, _kill_rx) = watch::channel(false);
+        let handle = RunHandle {
+            control_tx,
+            control_rx: Arc::new(Mutex::new(control_rx)),
+            event_rx: Arc::new(Mutex::new(receiver)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            cancel_called: Arc::new(AtomicBool::new(false)),
+            child_deadlines: Arc::new(std::sync::Mutex::new(Vec::new())),
+            finished: Arc::new(AtomicBool::new(false)),
+            grace_period: Duration::from_secs(2),
+            cancel_notify: Arc::new(Notify::new()),
+            run_cancel: Arc::new(Notify::new()),
+            kill_tx,
+            join_handle: None,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let mut events = handle.events();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), handle.finished())
+                .await
+                .is_err()
+        );
+        let completion = handle.finished();
+        tokio::pin!(completion);
+        tokio::select! {
+            _ = &mut completion => panic!("unfinished run reported completion"),
+            _ = tokio::task::yield_now() => {}
+        }
+        handle.finished.store(true, Ordering::Release);
+        handle.cancel_notify.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(1), &mut completion)
+            .await
+            .expect("completion wakes an already subscribed waiter");
+        tokio::time::timeout(Duration::from_secs(1), handle.finished())
+            .await
+            .expect("completion before subscription is remembered");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), events.recv())
+                .await
+                .is_err()
+        );
+    }
 
     struct DropSentinel(Arc<AtomicUsize>);
 
@@ -600,6 +675,82 @@ mod tests {
             rx,
             external: Some(host.effective_control(control)),
         }
+    }
+
+    #[tokio::test]
+    async fn test_combined_control_keeps_job_approvals_and_root_queue_separate() {
+        struct AddressedControl {
+            queues: Mutex<std::collections::BTreeMap<String, Vec<Control>>>,
+        }
+        #[async_trait::async_trait]
+        impl ControlSource for AddressedControl {
+            async fn poll(&self) -> Vec<Control> {
+                self.queues.lock().await.remove("root").unwrap_or_default()
+            }
+            async fn poll_for_job(&self, job: Option<JobIdentity>) -> Vec<Control> {
+                let Some(job) = job else {
+                    return self.poll().await;
+                };
+                assert_eq!(job.generation, "generation");
+                self.queues
+                    .lock()
+                    .await
+                    .remove(&job.native_id)
+                    .unwrap_or_default()
+            }
+        }
+        let approval = |id: &str| {
+            Control::Approval(ApprovalPayload {
+                id: id.into(),
+                approved: true,
+            })
+        };
+        let external = Arc::new(AddressedControl {
+            queues: Mutex::new(std::collections::BTreeMap::from([
+                ("child-a".into(), vec![approval("approval-a")]),
+                ("child-b".into(), vec![approval("approval-b")]),
+                ("root".into(), vec![approval("external-root")]),
+            ])),
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(approval("internal-root"))
+            .expect("queue root approval");
+        let combined = CombinedControlSource {
+            rx: Arc::new(Mutex::new(rx)),
+            external: Some(external),
+        };
+        for (native_id, approval_id) in [("child-a", "approval-a"), ("child-b", "approval-b")] {
+            let job = JobIdentity {
+                generation: "generation".into(),
+                native_id: native_id.into(),
+            };
+            assert_control_sequence(
+                &combined.poll_for_job(Some(job.clone())).await,
+                &[approval(approval_id)],
+            );
+            assert!(combined.poll_for_job(Some(job)).await.is_empty());
+        }
+        assert_control_sequence(
+            &combined.poll_for_job(None).await,
+            &[approval("external-root"), approval("internal-root")],
+        );
+        assert!(combined.poll().await.is_empty());
+        let isolated = CombinedControlSource {
+            rx: combined.rx.clone(),
+            external: None,
+        };
+        tx.send(approval("root-only"))
+            .expect("queue root-only approval");
+        assert!(
+            isolated
+                .poll_for_job(Some(JobIdentity {
+                    generation: "generation".into(),
+                    native_id: "child-a".into(),
+                }))
+                .await
+                .is_empty()
+        );
+        assert_control_sequence(&isolated.poll_for_job(None).await, &[approval("root-only")]);
     }
 
     #[tokio::test]

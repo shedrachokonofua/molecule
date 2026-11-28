@@ -1,11 +1,12 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Instant;
 use tokio::io::AsyncWrite;
 use wasmtime::Store;
-use wasmtime::component::{Linker, ResourceTable};
+use wasmtime::component::{Linker, Resource, ResourceTable};
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::p2::pipe::MemoryInputPipe;
 use wasmtime_wasi::{I32Exit, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -25,6 +26,33 @@ mod git_bindings {
         },
     });
 }
+
+/// A command component importing `molecule:process/spawn` runs its child
+/// commands the same way the host runs it: another instance of the same
+/// registry, never an OS process. The background `bash` component uses this
+/// to run every non-builtin name a script calls.
+mod spawn_bindings {
+    wasmtime::component::bindgen!({
+        path: "../../wit",
+        inline: "package molecule:command-host-spawn; world spawn-imports { import molecule:process/spawn@0.1.0; }",
+        world: "spawn-imports",
+        imports: { default: async },
+        with: {
+            "molecule:process/spawn.child": super::CommandChild,
+        },
+    });
+}
+
+/// One child command a command component started.
+pub struct CommandChild {
+    child: Arc<tokio::sync::Mutex<ChildProcess>>,
+}
+
+/// Most child commands one command component may hold at once.
+const MAX_NESTED_CHILDREN: usize = 32;
+/// Deepest nesting of command components. A script that runs itself is a
+/// fork bomb without this; the session deadline alone does not bound it.
+const MAX_NESTED_DEPTH: u32 = 8;
 
 pub struct GitConnectionResource(Box<dyn crate::hooks::GitConnection>);
 
@@ -109,6 +137,9 @@ fn add_command_imports(linker: &mut Linker<CommandStoreState>) -> anyhow::Result
     crate::linker::add_wasi_to_linker(linker)?;
     // The git command imports its resource even when executing local porcelain.
     git_bindings::molecule::git::remote::add_to_linker::<_, CommandStoreState>(linker, |s| s)?;
+    // A command component may run other commands; the same store data serves
+    // the child resource, so a script's non-builtins stay wasm components.
+    spawn_bindings::molecule::process::spawn::add_to_linker::<_, CommandStoreState>(linker, |s| s)?;
     Ok(())
 }
 
@@ -156,6 +187,17 @@ struct CommandStoreState {
     table: ResourceTable,
     limiter: MemoryLimiter,
     git_remote: Arc<dyn crate::hooks::GitRemote>,
+    /// Where a child command comes from: the same registry, workspace and
+    /// skills preopen this command was given.
+    registry: Registry,
+    workspace: Workspace,
+    skills_dir: Option<PathBuf>,
+    /// This command's absolute deadline. Children share it, so a child can
+    /// never outlive the command that started it.
+    deadline_at: Instant,
+    depth: u32,
+    /// Child commands this component currently holds a handle to.
+    children: usize,
 }
 
 /// Trap a command once its absolute deadline passes, yielding to the executor at
@@ -182,6 +224,94 @@ impl WasiView for CommandStoreState {
             ctx: &mut self.ctx,
             table: &mut self.table,
         }
+    }
+}
+
+impl spawn_bindings::molecule::process::spawn::Host for CommandStoreState {
+    async fn spawn(
+        &mut self,
+        req: spawn_bindings::molecule::process::spawn::SpawnRequest,
+    ) -> Result<Resource<CommandChild>, String> {
+        if self.depth >= MAX_NESTED_DEPTH {
+            return Err(format!(
+                "nested command depth {MAX_NESTED_DEPTH} exceeded: a command may not start itself"
+            ));
+        }
+        if self.children >= MAX_NESTED_CHILDREN {
+            return Err(format!(
+                "maximum concurrent child commands ({MAX_NESTED_CHILDREN}) exceeded"
+            ));
+        }
+        let remaining = self.deadline_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("command deadline exceeded".to_string());
+        }
+        let spec = CommandSpec {
+            name: req.name,
+            args: req.args,
+            env: req.env,
+            cwd: normalize_guest_cwd(&req.cwd),
+            stdin: req.stdin,
+        };
+        let limits = Limits {
+            epoch_deadline: remaining,
+            memory_bytes: self.limiter.max_bytes,
+        };
+        let child = spawn_command_at_depth(
+            &self.registry,
+            &self.workspace,
+            &spec,
+            &limits,
+            self.skills_dir.as_deref(),
+            self.git_remote.clone(),
+            self.depth + 1,
+        );
+        let resource = self
+            .table
+            .push(CommandChild {
+                child: Arc::new(tokio::sync::Mutex::new(child)),
+            })
+            .map_err(|error| error.to_string())?;
+        self.children += 1;
+        Ok(resource)
+    }
+
+    async fn commands(&mut self) -> Vec<String> {
+        self.registry.names()
+    }
+}
+
+impl spawn_bindings::molecule::process::spawn::HostChild for CommandStoreState {
+    async fn read(
+        &mut self,
+        self_: Resource<CommandChild>,
+    ) -> Option<spawn_bindings::molecule::process::spawn::OutputChunk> {
+        let child = self.table.get(&self_).ok()?.child.clone();
+        // The nested world generates its own `OutputChunk`; the shapes match.
+        child.lock().await.read().await.map(|chunk| match chunk {
+            OutputChunk::Stdout(bytes) => {
+                spawn_bindings::molecule::process::spawn::OutputChunk::Stdout(bytes)
+            }
+            OutputChunk::Stderr(bytes) => {
+                spawn_bindings::molecule::process::spawn::OutputChunk::Stderr(bytes)
+            }
+        })
+    }
+
+    async fn wait(&mut self, self_: Resource<CommandChild>) -> i32 {
+        let child = match self.table.get(&self_) {
+            Ok(child) => child.child.clone(),
+            Err(_) => return -1,
+        };
+        child.lock().await.wait().await
+    }
+
+    async fn drop(&mut self, rep: Resource<CommandChild>) -> wasmtime::Result<()> {
+        if let Ok(child) = self.table.delete(rep) {
+            self.children = self.children.saturating_sub(1);
+            child.child.lock().await.terminate().await;
+        }
+        Ok(())
     }
 }
 
@@ -321,6 +451,12 @@ pub async fn run_command_with_git_remote(
         table: ResourceTable::new(),
         limiter: MemoryLimiter::new(limits.memory_bytes),
         git_remote,
+        registry: registry.clone(),
+        workspace: effective_ws.clone(),
+        skills_dir: effective_skills.map(Path::to_path_buf),
+        deadline_at: Instant::now() + limits.epoch_deadline,
+        depth: 0,
+        children: 0,
     };
 
     let mut store = Store::new(registry.engine(), state);
@@ -508,6 +644,12 @@ pub struct ChildProcess {
     receiver: tokio::sync::mpsc::Receiver<OutputChunk>,
     join_handle: Option<tokio::task::JoinHandle<i32>>,
     exit_code: Option<i32>,
+    /// The command task creates its store only after this notification. The
+    /// session job host starts it once registration is accepted.
+    start: Arc<tokio::sync::Notify>,
+    /// Set once the child has been handed to the session job registry. Drop
+    /// then leaves the task running; an explicit terminate still stops it.
+    detach: bool,
 }
 
 impl ChildProcess {
@@ -531,7 +673,20 @@ impl ChildProcess {
         }
         self.exit_code.unwrap_or(0)
     }
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code.unwrap_or(-1)
+    }
 
+    /// Allow the prepared command task to build its store and execute.
+    pub fn start(&mut self) {
+        self.start.notify_one();
+    }
+
+    /// Hand the child to a session job. Later drops of this handle do not
+    /// abort the task. `terminate` still does.
+    pub fn detach(&mut self) {
+        self.detach = true;
+    }
     /// Stop the command and wait until its task has ended.
     ///
     /// Termination stops further guest execution and new WASI calls. It cannot retract
@@ -546,15 +701,61 @@ impl ChildProcess {
         self.exit_code = self.exit_code.or(Some(-1));
         self.receiver.close();
     }
+    /// A child that has already ended. Tests use it where no wasm command is loaded.
+    pub fn finished(code: i32) -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        drop(sender);
+        Self {
+            receiver,
+            join_handle: None,
+            exit_code: Some(code),
+            start: Arc::new(tokio::sync::Notify::new()),
+            detach: false,
+        }
+    }
+
+    /// A child that never reports exit and never produces output. Tests use
+    /// it to hold a session job running without loading a command component.
+    #[cfg(test)]
+    pub(crate) fn still_running() -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        Self {
+            receiver,
+            join_handle: Some(tokio::spawn(async move {
+                // The sender lives with the task so the job's reader parks
+                // instead of reaching end-of-input and reporting an exit.
+                let _keep_open = sender;
+                std::future::pending::<i32>().await
+            })),
+            exit_code: None,
+            start: Arc::new(tokio::sync::Notify::new()),
+            detach: false,
+        }
+    }
 }
 
 // Dropping a Tokio JoinHandle detaches the task, which would keep the command writing
 // to its preopened workspace after the owning run has released it.
 impl Drop for ChildProcess {
     fn drop(&mut self) {
+        if self.detach {
+            return;
+        }
         if let Some(handle) = &self.join_handle {
             handle.abort();
         }
+    }
+}
+
+/// A command component names its child's working directory the way it sees
+/// it: an absolute guest path (`/work/...`) or a path relative to `/work`.
+/// Both forms normalize here and `preopen_cwd` still validates the result
+/// against the held workspace, so neither can leave it.
+fn normalize_guest_cwd(cwd: &str) -> String {
+    match cwd {
+        "" | "." => "/work".to_string(),
+        path if path.starts_with('/') => path.to_string(),
+        path => format!("/work/{path}"),
     }
 }
 
@@ -620,8 +821,55 @@ pub fn spawn_command_with_git_remote(
     skills_dir: Option<&Path>,
     git_remote: Arc<dyn crate::hooks::GitRemote>,
 ) -> ChildProcess {
+    spawn_command_at_depth(registry, workspace, spec, limits, skills_dir, git_remote, 0)
+}
+
+/// Prepare a command without executing it until `ChildProcess::start`.
+pub fn prepare_command_with_git_remote(
+    registry: &Registry,
+    workspace: &Workspace,
+    spec: &CommandSpec,
+    limits: &Limits,
+    skills_dir: Option<&Path>,
+    git_remote: Arc<dyn crate::hooks::GitRemote>,
+) -> ChildProcess {
+    prepare_command_at_depth(registry, workspace, spec, limits, skills_dir, git_remote, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_command_at_depth(
+    registry: &Registry,
+    workspace: &Workspace,
+    spec: &CommandSpec,
+    limits: &Limits,
+    skills_dir: Option<&Path>,
+    git_remote: Arc<dyn crate::hooks::GitRemote>,
+    depth: u32,
+) -> ChildProcess {
+    let mut child = prepare_command_at_depth(
+        registry, workspace, spec, limits, skills_dir, git_remote, depth,
+    );
+    child.start();
+    child
+}
+
+/// `depth` counts the command components above this one. A command that runs
+/// other commands passes its own depth plus one, so a self-recursive script
+/// stops at [`MAX_NESTED_DEPTH`] instead of consuming the runtime.
+#[allow(clippy::too_many_arguments)]
+fn prepare_command_at_depth(
+    registry: &Registry,
+    workspace: &Workspace,
+    spec: &CommandSpec,
+    limits: &Limits,
+    skills_dir: Option<&Path>,
+    git_remote: Arc<dyn crate::hooks::GitRemote>,
+    depth: u32,
+) -> ChildProcess {
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
     let output_failed = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(tokio::sync::Notify::new());
+    let start_task = start.clone();
 
     let component = match registry.get(&spec.name) {
         Some(c) => c.clone(),
@@ -636,11 +884,14 @@ pub fn spawn_command_with_git_remote(
                 receiver,
                 join_handle: None,
                 exit_code: Some(127),
+                start,
+                detach: false,
             };
         }
     };
 
     let engine = registry.engine().clone();
+    let registry = registry.clone();
     let spec = spec.clone();
     let limits = *limits;
     let workspace = workspace.clone();
@@ -648,6 +899,7 @@ pub fn spawn_command_with_git_remote(
     let task_output_failed = output_failed.clone();
 
     let join_handle = tokio::spawn(async move {
+        start_task.notified().await;
         let mut builder = WasiCtxBuilder::new();
 
         let mut argv = vec![spec.name.clone()];
@@ -668,8 +920,9 @@ pub fn spawn_command_with_git_remote(
             output_failed: task_output_failed.clone(),
         });
 
-        let effective_skills = skills_dir.or_else(|| workspace.skills_dir().map(Path::to_path_buf));
-        let effective_ws = workspace.with_skills_dir(effective_skills);
+        let effective_skills_dir =
+            skills_dir.or_else(|| workspace.skills_dir().map(Path::to_path_buf));
+        let effective_ws = workspace.with_skills_dir(effective_skills_dir.clone());
         if let Err(e) = effective_ws
             .apply_to_wasi(&mut builder)
             .and_then(|_| preopen_cwd(&effective_ws, &spec.cwd, &mut builder))
@@ -688,6 +941,12 @@ pub fn spawn_command_with_git_remote(
             table: ResourceTable::new(),
             limiter: MemoryLimiter::new(limits.memory_bytes),
             git_remote,
+            registry: registry.clone(),
+            workspace: effective_ws.clone(),
+            skills_dir: effective_skills_dir,
+            deadline_at: Instant::now() + limits.epoch_deadline,
+            depth,
+            children: 0,
         };
 
         let mut store = Store::new(&engine, state);
@@ -748,6 +1007,8 @@ pub fn spawn_command_with_git_remote(
         receiver,
         join_handle: Some(join_handle),
         exit_code: None,
+        start,
+        detach: false,
     }
 }
 

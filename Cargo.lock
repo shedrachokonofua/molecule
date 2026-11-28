@@ -2556,6 +2556,7 @@ dependencies = [
  "cap-primitives",
  "criterion",
  "libc",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",

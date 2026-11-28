@@ -75,6 +75,7 @@ fn test_wit_contract() {
         ("molecule", "agent", "control"),
         ("molecule", "agent", "events"),
         ("molecule", "agent", "spawn"),
+        ("molecule", "agent", "jobs"),
     ];
 
     for (ns, pkg_name, iface_name) in required_interfaces {
@@ -94,7 +95,7 @@ fn test_wit_contract() {
     }
 
     // 3. Assert required worlds exist in molecule:agent
-    let required_worlds = ["agent", "command", "git-command"];
+    let required_worlds = ["agent", "command", "git-command", "bash"];
     for world_name in required_worlds {
         assert!(
             root_pkg.worlds.contains_key(world_name),

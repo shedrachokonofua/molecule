@@ -25,9 +25,27 @@ pub struct ChildHandle {
     child_canceled: Arc<std::sync::atomic::AtomicBool>,
     /// The flag the child's store traps on, set before its task is dropped.
     child_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// The child waits for this notification before taking a concurrency slot
+    /// or executing. The session job host starts it only after registration is
+    /// accepted, so a refused spawn never runs and is not charged.
+    start: Arc<tokio::sync::Notify>,
+    /// Set once the child belongs to a session job. Drop then leaves the task
+    /// running; `abort` still stops it.
+    detach: bool,
 }
 
-impl ChildHandle {
+/// A cloneable stop handle for a detached or waiting child task. It carries the
+/// child's own cancel signals and task handle, so a session registry can abort
+/// the work even while `wait_agent` owns the [`ChildHandle`].
+#[derive(Clone)]
+pub struct ChildAbort {
+    join: tokio::task::AbortHandle,
+    child_cancel: Arc<tokio::sync::Notify>,
+    child_canceled: Arc<std::sync::atomic::AtomicBool>,
+    child_flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ChildAbort {
     /// Stop the child and the children it spawned. Dropping its task drops the
     /// child's store with it.
     pub fn abort(&self) {
@@ -37,6 +55,71 @@ impl ChildHandle {
         self.child_flag
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.join.abort();
+    }
+}
+
+impl ChildHandle {
+    /// Stop the child and the children it spawned. Dropping its task drops the
+    /// child's store with it.
+    pub fn abort(&self) {
+        self.abort_handle().abort();
+    }
+
+    /// A cloneable stop handle retained by the session registry.
+    pub fn abort_handle(&self) -> ChildAbort {
+        ChildAbort {
+            join: self.join.abort_handle(),
+            child_cancel: self.child_cancel.clone(),
+            child_canceled: self.child_canceled.clone(),
+            child_flag: self.child_flag.clone(),
+        }
+    }
+
+    /// Allow the child task to take its concurrency slot and execute. Called
+    /// once, after the session registry accepted the child's registration.
+    pub fn start(&mut self) {
+        self.start.notify_one();
+    }
+
+    /// Hand the child to a session job. A later drop does not abort it.
+    pub fn detach(&mut self) {
+        self.detach = true;
+    }
+
+    /// The child's own stop signal. A session job uses this instead of the
+    /// spawning reply's cancel.
+    pub fn child_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.child_cancel.notified()
+    }
+
+    /// Wait for the child task without also watching the spawning reply.
+    /// The caller has detached the handle, so this does not abort on drop of
+    /// a different owner.
+    pub async fn wait_detached(mut self) -> Result<Outcome, String> {
+        self.detach();
+        match (&mut self.join).await {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(error) => Err(format!("subagent task failed: {error}")),
+        }
+    }
+    /// Wait while the handle stays owned by a session job registry waiter.
+    /// The job's own stop signal aborts it; no parent reply signal is read.
+    pub async fn wait_job(&mut self) -> Result<Outcome, String> {
+        let cancel = self.child_cancel.notified();
+        tokio::pin!(cancel);
+        tokio::select! {
+            biased;
+            _ = &mut cancel => {
+                self.abort();
+                Err("job stopped".to_string())
+            }
+            result = &mut self.join => match result {
+                Ok(Ok(outcome)) => Ok(outcome),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(format!("subagent task failed: {error}")),
+            },
+        }
     }
 
     pub async fn wait(mut self) -> Result<Outcome, String> {
@@ -68,6 +151,9 @@ impl ChildHandle {
 
 impl Drop for ChildHandle {
     fn drop(&mut self) {
+        if self.detach {
+            return;
+        }
         self.abort();
     }
 }
@@ -143,6 +229,22 @@ pub async fn spawn_child(
     parent_deadline: std::time::Instant,
     child_index: u32,
 ) -> anyhow::Result<ChildHandle> {
+    let mut child = spawn_child_at(parent, req, parent_deadline, child_index, None, None).await?;
+    child.start();
+    Ok(child)
+}
+
+/// `event_path`, when set, replaces `parent/child-N` so a session job can
+/// recognize its own progress. `job` names the session job the child
+/// executes as: its events are that job's output, never the parent reply's.
+pub async fn spawn_child_at(
+    parent: &Arc<RunState>,
+    req: SpawnRequest,
+    parent_deadline: std::time::Instant,
+    child_index: u32,
+    event_path: Option<String>,
+    job: Option<String>,
+) -> anyhow::Result<ChildHandle> {
     let (workspace, scratch) = child_workspace(
         &parent.workspace,
         req.workspace.unwrap_or(WitWorkspaceMode::Shared),
@@ -187,10 +289,16 @@ pub async fn spawn_child(
         parent.spawn_policy.max_concurrency,
         deadline_ms,
     );
-    let child_path = format!("{}/child-{child_index}", parent.event_path);
+    let child_path =
+        event_path.unwrap_or_else(|| format!("{}/child-{child_index}", parent.event_path));
     let child_deadline = parent_deadline;
     let mut child_state = parent.child_state(workspace.clone(), depth_remaining, child_path);
     child_state.deadline_at = child_deadline;
+    let is_job = job.is_some();
+    if let Some(job) = job {
+        child_state.parent_native_id = Some(job);
+        child_state.usage_ancestors.clear();
+    }
     let child_state = Arc::new(child_state);
     let child_cancel = child_state.run_cancel.clone();
     let child_canceled = child_state.cancel_called.clone();
@@ -200,9 +308,14 @@ pub async fn spawn_child(
     let limits = parent.limits;
     let engine = parent.registry.engine().clone();
     let child_usage = child_state.usage.clone();
+    let start_gate = Arc::new(tokio::sync::Notify::new());
+    let child_start = start_gate.clone();
     let concurrency = parent.concurrency.clone();
-    let parent_cancel_for_gate = parent.run_cancel.clone();
-    let parent_canceled_for_gate = parent.cancel_called.clone();
+    let (parent_cancel_for_gate, parent_canceled_for_gate) = if is_job {
+        (child_cancel.clone(), child_canceled.clone())
+    } else {
+        (parent.run_cancel.clone(), parent.cancel_called.clone())
+    };
 
     let join = tokio::spawn(async move {
         if parent_canceled_for_gate.load(std::sync::atomic::Ordering::SeqCst) {
@@ -210,6 +323,18 @@ pub async fn spawn_child(
         }
         let canceled = parent_cancel_for_gate.notified();
         tokio::pin!(canceled);
+        let started = child_start.notified();
+        tokio::pin!(started);
+        tokio::select! {
+            biased;
+            _ = &mut canceled => {
+                return Err(anyhow::anyhow!("parent run canceled"));
+            }
+            _ = &mut started => {}
+        }
+        if parent_canceled_for_gate.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("parent run canceled"));
+        }
         let permit = tokio::select! {
             biased;
             _ = &mut canceled => {
@@ -255,6 +380,8 @@ pub async fn spawn_child(
         child_cancel,
         child_canceled,
         child_flag: handle_flag,
+        start: start_gate,
+        detach: false,
     })
 }
 

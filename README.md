@@ -104,6 +104,28 @@ carry paths such as `root/child-1`. Embedders set the same limits through
 `HostConfig::spawn_policy`; cloned registries reuse compiled agent binaries,
 but every execution keeps its own store and workspace.
 
+### Session-owned jobs
+
+Embedders can attach a `molecule_host::jobs::SessionJobs` registry through
+`HostConfig` to retain whole Bash commands and subagents outside a reply's
+Wasmtime store. The registry owns execution and output; dropping a guest job
+resource does not stop it. `end_reply` stops foreground jobs only, whereas
+`stop_session` stops all jobs. Configure the session job deadline separately
+from the reply deadline. Commands remain wasm components, not host OS shells.
+
+Registration is acknowledged by the host observer before a prepared command
+or agent begins execution. A refused registration aborts the prepared work.
+Service readiness matches command stdout and remains distinct from exit;
+commands do not gain sockets or host process capabilities.
+
+When embedding concurrent approval flows, provide `HostConfig::job_generation`
+and override `PolicyHook::check_for_job` and `ControlSource::poll_for_job`.
+Both receive the same generation/native-id identity, so approvals must be
+queued to the addressed job rather than drained by a different run. Waits use
+the waiting reply's cancellation flag, not the reply that launched the job.
+Session jobs retain their origin, and their model usage does not mutate the
+spawning reply's ancestor totals. Output reads preserve UTF-8 boundaries.
+
 ## wasmCloud embedding
 
 `molecule-wasmcloud::MoleculePlugin::new(HostConfig)` registers Molecule's
