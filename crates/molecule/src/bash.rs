@@ -306,64 +306,6 @@ impl Drop for ActiveHostGuard {
     }
 }
 
-#[cfg(target_family = "wasm")]
-struct NotFoundChild {
-    stderr: Vec<u8>,
-    offset: usize,
-}
-
-#[cfg(target_family = "wasm")]
-impl brush_core::sys::process::ExternalChild for NotFoundChild {
-    fn write_stdin(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        Ok(data.len())
-    }
-
-    fn close_stdin(&mut self) {}
-
-    fn read_stdout(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-        Ok(0)
-    }
-
-    fn read_stderr(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let rest = &self.stderr[self.offset..];
-        let n = rest.len().min(buf.len());
-        buf[..n].copy_from_slice(&rest[..n]);
-        self.offset += n;
-        Ok(n)
-    }
-
-    fn wait(&mut self) -> std::io::Result<i32> {
-        Ok(127)
-    }
-}
-
-#[cfg(target_family = "wasm")]
-fn not_found_spawn(
-    name: &str,
-    _args: &[String],
-    _env: Vec<(String, String)>,
-    _cwd: &str,
-) -> brush_core::sys::process::SpawnResult {
-    if name.contains(['/', '\\']) {
-        return Err(brush_core::sys::process::SpawnError::NotFound(name.into()));
-    }
-    Ok(Box::new(NotFoundChild {
-        stderr: format!("{name}: command not found\n").into_bytes(),
-        offset: 0,
-    }))
-}
-
-#[cfg(target_family = "wasm")]
-fn install_not_found_spawn_handler() {
-    thread_local! {
-        static INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-    if INSTALLED.with(|installed| installed.replace(true)) {
-        return;
-    }
-    brush_core::sys::process::set_spawn_handler(Box::new(not_found_spawn));
-}
-
 /// A brush shell whose working dir and exported env persist across `run` calls.
 pub struct BashSession {
     shell: Shell<ShellExt>,
@@ -388,13 +330,6 @@ impl BashSession {
             .build()
             .await
             .map_err(|e| format!("failed to build shell: {e}"))?;
-        // The wasm stub of brush's executable check accepts any bare name, so an
-        // unregistered name would fail with 126 instead of 127. Brush consults the
-        // spawn handler before its PATH search, so it answers those names first.
-        // Native brush has no such hook, so native shells run PATH binaries too:
-        // native is a trusted development path, not a sandbox.
-        #[cfg(target_family = "wasm")]
-        install_not_found_spawn_handler();
         Ok(Self { shell, host })
     }
 
@@ -513,30 +448,43 @@ fn is_reserved(name: &str) -> bool {
 }
 
 fn forwarding_registration() -> Registration<ShellExt> {
-    Registration {
-        execute_func: forward_command,
-        content_func: forward_content,
-        disabled: false,
-        special_builtin: false,
-        declaration_builtin: false,
+    Registration::of::<ForwardedCommand>()
+}
+
+struct ForwardedCommand {
+    args: Vec<String>,
+}
+
+impl brush_core::builtins::ParseArgs for ForwardedCommand {
+    fn parse(
+        invocation: brush_core::builtins::Invocation<'_>,
+    ) -> Result<Self, brush_core::builtins::UsageError> {
+        Ok(Self {
+            args: invocation
+                .into_args()
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        })
+    }
+
+    fn content(
+        name: &str,
+        _content_type: brush_core::builtins::ContentType,
+        _options: &brush_core::builtins::ContentOptions,
+    ) -> Result<String, brush_core::Error> {
+        Ok(format!("{name} - molecule host command"))
     }
 }
 
-fn forward_content(
-    name: &str,
-    _content_type: brush_core::builtins::ContentType,
-    _options: &brush_core::builtins::ContentOptions,
-) -> Result<String, brush_core::Error> {
-    Ok(format!("{name} - molecule host command"))
-}
+impl brush_core::builtins::Builtin<ShellExt> for ForwardedCommand {
+    type Error = brush_core::Error;
 
-fn forward_command(
-    context: brush_core::commands::ExecutionContext<'_, ShellExt>,
-    args: Vec<brush_core::CommandArg>,
-) -> Pin<Box<dyn Future<Output = Result<ExecutionResult, brush_core::Error>> + Send + '_>> {
-    Box::pin(async move {
+    async fn execute(
+        self,
+        context: brush_core::commands::ExecutionContext<'_, ShellExt>,
+    ) -> Result<ExecutionResult, Self::Error> {
         let name = context.command_name.clone();
-        let argv: Vec<String> = args.iter().skip(1).map(|a| a.to_string()).collect();
         let cwd = context.shell.working_dir().to_string_lossy().into_owned();
         let env: Vec<(String, String)> = context
             .shell
@@ -545,12 +493,12 @@ fn forward_command(
             .map(|(k, v)| (k.clone(), v.value().to_cow_str(context.shell).into_owned()))
             .collect();
 
-        let stdin = read_all(context.stdin());
+        let stdin = read_all(context.stdin()).await;
         let host = ACTIVE_HOST.with(|h| h.borrow().clone()).ok_or_else(|| {
             brush_core::error::Error::from(brush_core::ErrorKind::CommandNotFound(name.clone()))
         })?;
         let output = host
-            .spawn(&name, argv, env, cwd, stdin)
+            .spawn(&name, self.args, env, cwd, stdin)
             .await
             .map_err(|e| {
                 brush_core::error::Error::from(brush_core::ErrorKind::CommandNotFound(format!(
@@ -563,12 +511,20 @@ fn forward_command(
         let mut err = context.stderr();
         std::io::Write::write_all(&mut err, &output.stderr)?;
         Ok(ExecutionResult::new(output.exit_code.clamp(0, 255) as u8))
-    })
+    }
 }
 
-fn read_all(mut reader: impl std::io::Read) -> Vec<u8> {
+async fn read_all(mut reader: impl std::io::Read) -> Vec<u8> {
     let mut buf = Vec::new();
-    let _ = std::io::Read::read_to_end(&mut reader, &mut buf);
+    loop {
+        match std::io::Read::read_to_end(&mut reader, &mut buf) {
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::task::yield_now().await;
+            }
+            Err(_) => break,
+        }
+    }
     buf
 }
 
