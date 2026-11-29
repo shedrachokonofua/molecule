@@ -451,7 +451,11 @@ impl Host {
         let control = Some(self.effective_control(control.into()));
         let engine = self.config.registry.engine().clone();
         let limits = self.config.limits;
-        let component_bytes = component_bytes.to_vec();
+        let cached_component = self
+            .config
+            .registry
+            .cached_component_for_bytes(component_bytes);
+        let uncached_bytes = cached_component.is_none().then(|| component_bytes.to_vec());
         let skills_dir = self.config.skills_dir.clone();
 
         let (control_tx, control_rx) = mpsc::unbounded_channel();
@@ -504,7 +508,15 @@ impl Host {
         let join_handle = tokio::spawn(async move {
             let _kill_sender = kill_tx_for_task;
             let execution = async {
-                let component = run_state.registry.component_from_bytes(&component_bytes)?;
+                let component = match cached_component {
+                    Some(c) => c,
+                    None => {
+                        let bytes = uncached_bytes.expect("uncached component bytes");
+                        let c = run_state.registry.component_from_bytes(&bytes)?;
+                        drop(bytes);
+                        c
+                    }
+                };
                 execute_agent(
                     &engine_for_task,
                     &component,

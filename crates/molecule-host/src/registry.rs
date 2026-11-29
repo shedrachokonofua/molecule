@@ -176,6 +176,16 @@ impl Registry {
     ///
     /// The cache lock is held across the compile, so concurrent runs of one
     /// binary compile it once. A different binary never reuses a component.
+    /// Fast-path lookup for an already-compiled agent component without
+    /// cloning `bytes` or blocking on compilation.
+    pub fn cached_component_for_bytes(&self, bytes: &[u8]) -> Option<Component> {
+        self.agent_cache
+            .lock()
+            .expect("agent component cache")
+            .get(bytes)
+            .cloned()
+    }
+
     pub fn component_from_bytes(&self, bytes: &[u8]) -> anyhow::Result<Component> {
         let mut cache = self.agent_cache.lock().expect("agent component cache");
         if let Some(component) = cache.get(bytes) {

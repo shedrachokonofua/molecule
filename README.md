@@ -2,7 +2,7 @@
 
 **High-density, capability-sandboxed WebAssembly AI agents.** Pack isolated coding, research, and MCP agents onto a single host in milliseconds — with an interactive REPL, bash shell, file tools, Python, TypeScript/JS, Git, subagents, background jobs, MCP `2026-07-28`, and JS/TS Code Mode, with zero containers, zero microVMs per run, and zero credentials in guest memory.
 
-- **Built for density:** One host process loads the compiled Wasm component registry once (`178.5 MiB` shared baseline) and runs isolated agents, subagents, and commands in fresh Wasmtime stores — no pod, VM, or duplicate runtime per session, and **0 RAM while idle** via serialized session hibernation.
+- **Built for density:** **1,000 concurrently active isolated agents in `561 MiB` total RSS** (`~0.39 MiB` marginal RAM per active agent, `1.4 s` to start all 1,000), sharing one compiled component registry per host and dropping to **0 RAM while idle** via serialized session hibernation.
 - **Millisecond starts:** `2.39 ms` agent start, `0.31 ms` command spawn, `2.61 ms` subagent spawn (warm cache, release build).
 - **Interactive CLI & REPL (`molecule chat` / `molecule run`):** `confirm` (`/c`), `yolo` (`/y`), and sandboxed `human` (`/u` & `!<cmd>`) modes, regex auto-approve rules, live token/cost metering, `--cost-limit` guardrails, structured JSON trajectories (`-o`), and `--json` NDJSON streaming.
 - **Full MCP `2025-11-25` + `2026-07-28` (`molecule-mcp`):** Streamable HTTP, shared LRU tool & SHA-256 skill caches, `subscriptions/listen` invalidation, lazy discovery (>24 tools), Tasks polling, MRTR + interactive elicitation, Events, Skills, Resources, Prompts, multimodal `ContentBlock`s, `outputSchema`, and automatic FIFO write serialization.
@@ -79,7 +79,7 @@ Molecule is designed for **high-density, multi-agent isolation** — one process
 | | Container / microVM per session | Molecule (Wasmtime + WASI) |
 |---|---|---|
 | **Isolation unit** | Full OS + container/VM per session | **Fresh Wasmtime store** per run & per command |
-| **Memory model** | 256 MiB+ *per sandbox* | **178.5 MiB** compiled registry shared once across all runs |
+| **Memory model** | 256 MiB+ *per sandbox* | **~0.39 MiB / active agent** (**1,000 concurrent runs in 561 MiB**) |
 | **Idle sessions** | Warm pod/VM parked in RAM, or cold-boot penalty | **0 RAM** — serialize session bytes between turns, resume in ms |
 | **Start latency** | seconds (~1–5 s+ pod/VM boot) | **2.39 ms** p50 warm start |
 | **Command spawn** | container exec / fork | **0.31 ms** p50 fresh Wasm instance |
@@ -426,6 +426,16 @@ Measured on Linux x86_64 (`AMD Ryzen 9 9950X`, 4 vCPU, Wasmtime 48.0.3, release 
 | Subagent start (parent → first child event) | `2.61 ms` |
 | `git log` / `git diff` / `git status` (Wasm libgit2) | `14.32 ms` / `20.44 ms` / `24.08 ms` |
 | Idle host memory (full component registry loaded) | `178.49 MiB RSS` |
+| **100 concurrent active agents** (parked mid-turn, warm cache) | **`204.11 MiB RSS`** (`123 ms` to start all 100) |
+| **1,000 concurrent active agents** (parked mid-turn, warm cache) | **`561.38 MiB RSS`** (`~0.39 MiB/agent`, `1.40 s` to start all 1,000) |
+
+Reproduce the concurrent density curve yourself (zero LLM tokens — uses an in-process mock model):
+
+```sh
+cargo run -p molecule-host --release --example density-memory
+```
+
+*(Note: concurrent RSS measures `molecule-agent.wasm` stores instantiated and parked mid-turn awaiting model I/O; active `python3.wasm`/`js.wasm` child commands temporarily allocate additional linear memory while executing and release it on exit.)*
 
 ---
 
