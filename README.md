@@ -1,7 +1,8 @@
 # Molecule
 
-**Capability-sandboxed WebAssembly AI agents.** Run coding, research, and MCP agents in milliseconds — with an interactive REPL, bash shell, file tools, Python, TypeScript/JS, Git, subagents, background jobs, MCP `2026-07-28`, and JS/TS Code Mode, with zero Docker, zero VMs, and zero credentials in guest memory.
+**High-density, capability-sandboxed WebAssembly AI agents.** Pack isolated coding, research, and MCP agents onto a single host in milliseconds — with an interactive REPL, bash shell, file tools, Python, TypeScript/JS, Git, subagents, background jobs, MCP `2026-07-28`, and JS/TS Code Mode, with zero containers, zero microVMs per run, and zero credentials in guest memory.
 
+- **Built for density:** One host process loads the compiled Wasm component registry once (`178.5 MiB` shared baseline) and runs isolated agents, subagents, and commands in fresh Wasmtime stores — no pod, VM, or duplicate runtime per session, and **0 RAM while idle** via serialized session hibernation.
 - **Millisecond starts:** `2.39 ms` agent start, `0.31 ms` command spawn, `2.61 ms` subagent spawn (warm cache, release build).
 - **Interactive CLI & REPL (`molecule chat` / `molecule run`):** `confirm` (`/c`), `yolo` (`/y`), and sandboxed `human` (`/u` & `!<cmd>`) modes, regex auto-approve rules, live token/cost metering, `--cost-limit` guardrails, structured JSON trajectories (`-o`), and `--json` NDJSON streaming.
 - **Full MCP `2025-11-25` + `2026-07-28` (`molecule-mcp`):** Streamable HTTP, shared LRU tool & SHA-256 skill caches, `subscriptions/listen` invalidation, lazy discovery (>24 tools), Tasks polling, MRTR + interactive elicitation, Events, Skills, Resources, Prompts, multimodal `ContentBlock`s, `outputSchema`, and automatic FIFO write serialization.
@@ -69,18 +70,28 @@ molecule run --json "summarize open TODOs in this repo"
 
 ---
 
-## Why WebAssembly Agents?
+## Why WebAssembly Agents? (Density First)
 
-Most agent harnesses wrap an LLM loop in either an unsandboxed host shell (fast, risky under prompt injection) or a container / microVM per session (isolated, heavy to start and scale). Molecule occupies the space in between — **the SQLite of agent sandboxes**:
+Most agent harnesses force a bad trade-off: an unsandboxed host shell (fast, dangerous under prompt injection) or a container / microVM per session (isolated, terrible density — every idle or bursty agent ties up a Linux kernel, runtime image, and hundreds of megabytes of RAM).
 
-| | Container / microVM per task | Molecule (Wasmtime + WASI) |
+Molecule is designed for **high-density, multi-agent isolation** — one process serving many concurrent runs with sub-millisecond command isolation and zero-RAM hibernation between turns:
+
+| | Container / microVM per session | Molecule (Wasmtime + WASI) |
 |---|---|---|
-| **Start latency** | seconds (~1–5 s+) | **2.39 ms** p50 warm start |
+| **Isolation unit** | Full OS + container/VM per session | **Fresh Wasmtime store** per run & per command |
+| **Memory model** | 256 MiB+ *per sandbox* | **178.5 MiB** compiled registry shared once across all runs |
+| **Idle sessions** | Warm pod/VM parked in RAM, or cold-boot penalty | **0 RAM** — serialize session bytes between turns, resume in ms |
+| **Start latency** | seconds (~1–5 s+ pod/VM boot) | **2.39 ms** p50 warm start |
 | **Command spawn** | container exec / fork | **0.31 ms** p50 fresh Wasm instance |
-| **Subagent start** | new pod/VM or shared shell | **2.61 ms** p50 isolated store |
-| **Idle host footprint** | 256 MiB+ per sandbox | **178.5 MiB** shared across all runs |
-| **Local prerequisites** | Docker / KVM / daemon | single native binary |
-| **Secret isolation** | env vars / loopback proxy | **zero secrets in guest memory** (WIT boundary) |
+| **Subagent fan-out** | new pods/VMs or unisolated threads | **2.61 ms** p50 isolated store (lazy-queued past `max_concurrency`) |
+| **Host sharing** | Per-pod MCP connections & caches | **Host-wide** `McpToolCache`, `McpSkillCache` & `subscriptions/listen` |
+| **Secret isolation** | env vars / sidecar proxy | **Zero secrets in guest memory** (WIT capability boundary) |
+
+How density stays tight under load:
+- **Share the code, isolate the state:** `Registry::load_cached` compiles and maps `molecule-agent.wasm`, `python3.wasm`, `js.wasm`, `git.wasm`, `rg.wasm`, and `coreutils.wasm` once per host; each run and command allocates only its own bounded linear memory and `/work` descriptor.
+- **Zero-cost idle sessions:** Conversation state serializes to a compact byte blob (`outcome.session`) at turn end and restores on any host in milliseconds — no parked containers waiting for the next user reply.
+- **Lazy subagent queuing:** Queued subagents do not instantiate a Wasmtime store until they acquire a `max_concurrency` slot.
+- **Host-wide MCP pooling:** `molecule-mcp` shares scoped tool lists, digest-verified skills, and `tools/list_changed` subscriptions across every session on the node.
 
 Numbers above are measured release-build p50s on Linux x86_64 — see [`docs/perf/results.md`](docs/perf/results.md) for machine details and reproduction commands.
 
