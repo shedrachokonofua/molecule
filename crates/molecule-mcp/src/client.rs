@@ -42,12 +42,24 @@ use crate::ext::{
 /// Prefix of direct MCP tool names exposed to the agent (`mcp__<server>__<tool>`).
 pub const MCP_PREFIX: &str = "mcp__";
 
-/// Maximum tools returned directly with full JSON Schemas before switching to
-/// on-demand `search_tools` + `call_tool`.
-pub const MCP_DIRECT_MAX: usize = 24;
+/// Maximum tools on a single MCP server listed directly with full JSON Schemas.
+/// Larger servers route through `search_tools` + `call_tool` so smaller servers
+/// stay directly callable without being crowded out.
+pub const MCP_DIRECT_SERVER_MAX: usize = 32;
 
-/// Maximum tools returned by one `search_tools` query.
+/// Maximum total MCP tools listed directly across all servers before remaining
+/// servers route through `search_tools` + `call_tool`.
+pub const MCP_DIRECT_MAX: usize = 64;
+
+/// Default maximum tools returned by one `search_tools` query.
 pub const MCP_SEARCH_MAX: usize = 10;
+
+/// Upper bound on the optional `limit` parameter for `search_tools`.
+pub const MCP_SEARCH_MAX_LIMIT: usize = 25;
+
+/// Maximum characters in `search_tools`'s description before large deferred
+/// servers switch from flat tool names to `<prefix>_* (N)` summaries.
+pub const MCP_SEARCH_DESC_MAX_CHARS: usize = 24_000;
 
 /// Approval-safe timeout for remote MCP `tools/call` (65 minutes).
 pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
@@ -844,6 +856,7 @@ pub struct McpToolProvider {
     client_name: String,
     client_idle: Duration,
     direct_max: usize,
+    direct_server_max: usize,
     slots: std::sync::Mutex<HashMap<String, Arc<McpSlot>>>,
     exclusive: Arc<Mutex<()>>,
     interceptor: Option<Arc<dyn CallInterceptor>>,
@@ -866,6 +879,7 @@ impl McpToolProvider {
             client_name: "molecule".to_owned(),
             client_idle: MCP_CLIENT_IDLE,
             direct_max: MCP_DIRECT_MAX,
+            direct_server_max: MCP_DIRECT_SERVER_MAX,
             slots: std::sync::Mutex::new(HashMap::new()),
             exclusive: Arc::new(Mutex::new(())),
             interceptor: None,
@@ -890,10 +904,21 @@ impl McpToolProvider {
         self
     }
 
-    /// Overrides the maximum tool count listed directly before switching to
-    /// `search_tools` + `call_tool` (default: [`MCP_DIRECT_MAX`]).
+    /// Overrides the maximum total direct MCP tool count across all servers
+    /// before remaining servers route through `search_tools` + `call_tool`
+    /// (default: [`MCP_DIRECT_MAX`]). Also clamps the per-server cap to at
+    /// most `direct_max`.
     pub fn with_direct_max(mut self, direct_max: usize) -> Self {
         self.direct_max = direct_max;
+        self.direct_server_max = self.direct_server_max.min(direct_max);
+        self
+    }
+
+    /// Overrides the maximum tool count on a single MCP server listed directly
+    /// before that server routes through `search_tools` + `call_tool`
+    /// (default: [`MCP_DIRECT_SERVER_MAX`]).
+    pub fn with_direct_server_max(mut self, direct_server_max: usize) -> Self {
+        self.direct_server_max = direct_server_max;
         self
     }
 
@@ -1121,15 +1146,20 @@ impl McpToolProvider {
         #[derive(serde::Deserialize)]
         struct Search {
             query: String,
+            #[serde(default)]
+            limit: Option<usize>,
         }
-        let Search { query } = serde_json::from_str(args_json).map_err(|error| {
+        let Search { query, limit } = serde_json::from_str(args_json).map_err(|error| {
             anyhow::anyhow!(
                 "{} takes {{\"query\": \"tool names or keywords\"}}: {error}",
                 self.meta_names.search_tools
             )
         })?;
+        let max_results = limit
+            .unwrap_or(MCP_SEARCH_MAX)
+            .clamp(1, MCP_SEARCH_MAX_LIMIT);
         let granted = self.granted_tools().await;
-        let found = search_tools(&granted, &query);
+        let found = search_tools_with_limit(&granted, &query, max_results);
         if found.is_empty() {
             return Ok(format!(
                 "No MCP tool matches {query:?}. The tools are listed by server in {}'s description.",
@@ -2096,16 +2126,13 @@ impl ToolProvider for CommandMcpTools {
 impl ToolProvider for McpToolProvider {
     async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
         let granted = self.granted_tools().await;
-        let mut specs = if granted.is_empty() {
-            Vec::new()
-        } else if granted.len() <= self.direct_max {
-            granted.iter().map(mcp_direct_spec).collect()
-        } else {
-            vec![
-                mcp_search_spec(&self.meta_names, &granted),
-                mcp_call_spec(&self.meta_names),
-            ]
-        };
+        let (direct, deferred) =
+            partition_direct_and_deferred(&granted, self.direct_server_max, self.direct_max);
+        let mut specs: Vec<ToolSpec> = direct.into_iter().map(mcp_direct_spec).collect();
+        if !deferred.is_empty() {
+            specs.push(mcp_search_spec(&self.meta_names, &deferred));
+            specs.push(mcp_call_spec(&self.meta_names));
+        }
 
         let caps = self.capability_servers();
         if !caps.resources.is_empty() {
@@ -2294,8 +2321,19 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Ranks granted MCP tools matching `query` by name, server, and description.
+/// Ranks granted MCP tools matching `query` by name, server, and description,
+/// returning at most [`MCP_SEARCH_MAX`] matches.
 pub fn search_tools<'a>(granted: &'a [GrantedTool], query: &str) -> Vec<&'a GrantedTool> {
+    search_tools_with_limit(granted, query, MCP_SEARCH_MAX)
+}
+
+/// Ranks granted MCP tools matching `query` by name, server, and description,
+/// returning at most `limit` matches.
+pub fn search_tools_with_limit<'a>(
+    granted: &'a [GrantedTool],
+    query: &str,
+    limit: usize,
+) -> Vec<&'a GrantedTool> {
     let terms: Vec<String> = query
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|term| !term.is_empty())
@@ -2321,7 +2359,9 @@ pub fn search_tools<'a>(granted: &'a [GrantedTool], query: &str) -> Vec<&'a Gran
             let score = terms
                 .iter()
                 .map(|term| {
-                    if server.contains(term.as_str()) || tool.contains(term.as_str()) {
+                    if tool.starts_with(term.as_str()) {
+                        3
+                    } else if server.contains(term.as_str()) || tool.contains(term.as_str()) {
                         2
                     } else if description.contains(term.as_str()) {
                         1
@@ -2336,9 +2376,92 @@ pub fn search_tools<'a>(granted: &'a [GrantedTool], query: &str) -> Vec<&'a Gran
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     scored
         .into_iter()
-        .take(MCP_SEARCH_MAX)
+        .take(limit)
         .map(|(_, _, granted)| granted)
         .collect()
+}
+
+/// Groups `tools` by server name while preserving the first-seen server order.
+fn group_by_server<'a>(tools: &[&'a GrantedTool]) -> Vec<(&'a str, Vec<&'a GrantedTool>)> {
+    let mut groups: Vec<(&'a str, Vec<&'a GrantedTool>)> = Vec::new();
+    for &tool in tools {
+        if let Some((_, list)) = groups
+            .iter_mut()
+            .find(|(srv, _)| *srv == tool.server.as_str())
+        {
+            list.push(tool);
+        } else {
+            groups.push((tool.server.as_str(), vec![tool]));
+        }
+    }
+    groups
+}
+
+/// Partitions granted MCP tools into `(direct, deferred)` by server:
+/// servers with at most `direct_server_max` tools that fit within the remaining
+/// `direct_total_max` budget stay directly registered with full schemas; larger
+/// or overflow servers route through `search_tools` + `call_tool`.
+fn partition_direct_and_deferred<'a>(
+    granted: &'a [GrantedTool],
+    direct_server_max: usize,
+    direct_total_max: usize,
+) -> (Vec<&'a GrantedTool>, Vec<&'a GrantedTool>) {
+    let refs: Vec<&'a GrantedTool> = granted.iter().collect();
+    let mut direct = Vec::new();
+    let mut deferred = Vec::new();
+    for (_server, tools) in group_by_server(&refs) {
+        if tools.len() <= direct_server_max && direct.len() + tools.len() <= direct_total_max {
+            direct.extend(tools);
+        } else {
+            deferred.extend(tools);
+        }
+    }
+    (direct, deferred)
+}
+
+/// Summarizes a large server's tool names into `<prefix>_* (N)` groups when
+/// flat listing would exceed [`MCP_SEARCH_DESC_MAX_CHARS`].
+fn summarize_tool_prefixes(tools: &[&GrantedTool]) -> String {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut standalone: Vec<&str> = Vec::new();
+    for tool in tools {
+        let name = tool.tool.name.as_ref();
+        if let Some((prefix, _)) = name.split_once('_')
+            && !prefix.is_empty()
+        {
+            *counts.entry(prefix.to_owned()).or_insert(0) += 1;
+        } else {
+            standalone.push(name);
+        }
+    }
+    let mut grouped: Vec<(String, usize)> = Vec::new();
+    for tool in tools {
+        let name = tool.tool.name.as_ref();
+        if let Some((prefix, _)) = name.split_once('_')
+            && counts.get(prefix).copied().unwrap_or(0) == 1
+        {
+            standalone.push(name);
+        }
+    }
+    for (prefix, count) in counts {
+        if count >= 2 {
+            grouped.push((format!("{prefix}_* ({count})"), count));
+        }
+    }
+    grouped.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    standalone.sort_unstable();
+    let mut parts: Vec<String> = grouped.into_iter().map(|(label, _)| label).collect();
+    for name in standalone {
+        parts.push(name.to_owned());
+    }
+    parts.join(", ")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    }
 }
 
 fn mcp_direct_spec(granted: &GrantedTool) -> ToolSpec {
@@ -2365,22 +2488,50 @@ fn mcp_direct_spec(granted: &GrantedTool) -> ToolSpec {
     }
 }
 
-fn mcp_search_spec(names: &MetaToolNames, granted: &[GrantedTool]) -> ToolSpec {
-    let mut description = format!(
-        "Look MCP tools up before calling them with {}: returns each matching tool's server, name, description, JSON Schema parameters, outputSchema and annotations. Query with tool names from the list below (several at once, space-separated) or with keywords.\n\nMCP tools by server:",
+fn mcp_search_spec(names: &MetaToolNames, deferred: &[&GrantedTool]) -> ToolSpec {
+    let header = format!(
+        "Look on-demand MCP tools up before calling them with {}: returns each matching tool's server, name, description, JSON Schema parameters, outputSchema and annotations. Query with tool names from the list below (several at once, space-separated) or with keywords.\n\nOn-demand MCP tools by server:",
         names.call_tool
     );
-    let mut server: Option<&str> = None;
-    for granted in granted {
-        if server == Some(granted.server.as_str()) {
-            description.push_str(", ");
-        } else {
-            description.push_str("\n- ");
-            description.push_str(&granted.server);
-            description.push_str(": ");
-            server = Some(&granted.server);
+    let groups = group_by_server(deferred);
+    let mut description = header.clone();
+    for (server, tools) in &groups {
+        description.push_str("\n- ");
+        description.push_str(server);
+        description.push_str(": ");
+        for (i, granted) in tools.iter().enumerate() {
+            if i > 0 {
+                description.push_str(", ");
+            }
+            description.push_str(&granted.tool.name);
         }
-        description.push_str(&granted.tool.name);
+    }
+    if description.chars().count() > MCP_SEARCH_DESC_MAX_CHARS {
+        description = header;
+        for (server, tools) in &groups {
+            description.push_str("\n- ");
+            if tools.len() > MCP_DIRECT_SERVER_MAX {
+                description.push_str(&format!(
+                    "{server} ({} tools): {}",
+                    tools.len(),
+                    summarize_tool_prefixes(tools)
+                ));
+            } else {
+                description.push_str(server);
+                description.push_str(": ");
+                for (i, granted) in tools.iter().enumerate() {
+                    if i > 0 {
+                        description.push_str(", ");
+                    }
+                    description.push_str(&granted.tool.name);
+                }
+            }
+        }
+        if description.chars().count() > MCP_SEARCH_DESC_MAX_CHARS {
+            let suffix = "\n[... truncated; query with keywords or server names ...]";
+            let keep = MCP_SEARCH_DESC_MAX_CHARS.saturating_sub(suffix.chars().count());
+            description = format!("{}{suffix}", truncate_chars(&description, keep));
+        }
     }
     ToolSpec {
         name: names.search_tools.clone(),
@@ -2392,6 +2543,10 @@ fn mcp_search_spec(names: &MetaToolNames, granted: &[GrantedTool]) -> ToolSpec {
                 "query": {
                     "type": "string",
                     "description": "Tool names or keywords, space-separated."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": format!("Maximum tools to return (default {MCP_SEARCH_MAX}, max {MCP_SEARCH_MAX_LIMIT}).")
                 }
             },
             "required": ["query"]
@@ -2761,5 +2916,110 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resumed.text, "seat=aisle");
+    }
+
+    fn fake_granted(server: &str, name: &str, desc: &str) -> GrantedTool {
+        let mut tool = rmcp::model::Tool::new(
+            name.to_owned(),
+            desc.to_owned(),
+            Arc::new(serde_json::Map::new()),
+        );
+        tool.description = Some(desc.to_owned().into());
+        GrantedTool {
+            server: server.to_owned(),
+            tool,
+        }
+    }
+
+    #[test]
+    fn partition_keeps_small_servers_direct_and_defers_large_or_overflow_servers() {
+        let mut granted = Vec::new();
+        for i in 0..3 {
+            granted.push(fake_granted("small_a", &format!("a_{i}"), "a"));
+        }
+        for i in 0..10 {
+            granted.push(fake_granted("huge", &format!("h_{i}"), "h"));
+        }
+        for i in 0..2 {
+            granted.push(fake_granted("small_b", &format!("b_{i}"), "b"));
+        }
+        for i in 0..3 {
+            granted.push(fake_granted("overflow", &format!("o_{i}"), "o"));
+        }
+
+        // Per-server cap 4, total cap 6: small_a (3) + small_b (2) stay direct;
+        // huge (10 > 4) and overflow (5 + 3 > 6) defer.
+        let (direct, deferred) = partition_direct_and_deferred(&granted, 4, 6);
+        let direct_servers: Vec<&str> = direct.iter().map(|t| t.server.as_str()).collect();
+        let deferred_servers: Vec<&str> = deferred.iter().map(|t| t.server.as_str()).collect();
+        assert_eq!(
+            direct_servers,
+            vec!["small_a", "small_a", "small_a", "small_b", "small_b"]
+        );
+        assert_eq!(deferred_servers.len(), 13);
+        assert!(
+            deferred_servers
+                .iter()
+                .all(|s| *s == "huge" || *s == "overflow")
+        );
+
+        // Zero budget defers everything.
+        let (direct_zero, deferred_zero) = partition_direct_and_deferred(&granted, 0, 0);
+        assert!(direct_zero.is_empty());
+        assert_eq!(deferred_zero.len(), granted.len());
+    }
+
+    #[test]
+    fn mcp_search_spec_caps_description_with_prefix_summaries() {
+        let mut granted = Vec::new();
+        for group in 0..12 {
+            for idx in 0..100 {
+                granted.push(fake_granted(
+                    "gateway",
+                    &format!("service{group:02}_operation_with_long_name_{idx:03}"),
+                    "gateway tool",
+                ));
+            }
+        }
+        granted.push(fake_granted("small_overflow", "ping", "ping"));
+        let refs: Vec<&GrantedTool> = granted.iter().collect();
+        let spec = mcp_search_spec(&MetaToolNames::with_namespace("daimyo"), &refs);
+        assert!(
+            spec.description.chars().count() <= MCP_SEARCH_DESC_MAX_CHARS,
+            "description too long: {} chars",
+            spec.description.chars().count()
+        );
+        assert!(
+            spec.description.contains("gateway (1200 tools):"),
+            "expected summarized count: {}",
+            spec.description
+        );
+        assert!(
+            spec.description.contains("service00_* (100)"),
+            "expected prefix group summary: {}",
+            spec.description
+        );
+        assert!(
+            spec.description.contains("- small_overflow: ping"),
+            "small deferred server should stay flat: {}",
+            spec.description
+        );
+    }
+
+    #[test]
+    fn search_tools_with_limit_ranks_prefix_matches_and_honors_limit() {
+        let mut granted = vec![
+            fake_granted("gw", "other_cart_helper", "helper"),
+            fake_granted("gw", "cart_add", "add item"),
+        ];
+        for i in 0..20 {
+            granted.push(fake_granted("gw", &format!("cart_item_{i}"), "cart tool"));
+        }
+        let top_one = search_tools_with_limit(&granted, "cart", 1);
+        assert_eq!(top_one.len(), 1);
+        assert!(top_one[0].tool.name.starts_with("cart_"));
+
+        let top_fifteen = search_tools_with_limit(&granted, "cart", 15);
+        assert_eq!(top_fifteen.len(), 15);
     }
 }

@@ -16,9 +16,11 @@ pub use cache::{
 };
 pub use client::{
     CallInterceptor, CodeModeContext, CommandMcpTools, ElicitationCallback, GrantedTool,
-    MCP_CALL_TIMEOUT, MCP_CLIENT_IDLE, MCP_DIRECT_MAX, MCP_PREFIX, MCP_SEARCH_MAX, McpCredential,
+    MCP_CALL_TIMEOUT, MCP_CLIENT_IDLE, MCP_DIRECT_MAX, MCP_DIRECT_SERVER_MAX, MCP_PREFIX,
+    MCP_SEARCH_DESC_MAX_CHARS, MCP_SEARCH_MAX, MCP_SEARCH_MAX_LIMIT, McpCredential,
     McpServerConfig, McpToolProvider, MetaToolNames, ProgressCallback, ProgressEvent, ServerSource,
-    SharedMcpTools, StaticServerSource, search_tools, split_mcp_name, unwrap_call_tool,
+    SharedMcpTools, StaticServerSource, search_tools, search_tools_with_limit, split_mcp_name,
+    unwrap_call_tool,
 };
 pub use ext::{
     EVENTS_EXTENSION_ID, EventChannel, EventsListResult, EventsPollResult, MAX_BUFFERED_EVENTS,
