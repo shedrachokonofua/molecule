@@ -436,10 +436,37 @@ impl ModelConfig {
         }
     }
 
+    /// Auto-detects a default provider from standard API key environment
+    /// variables (`ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`) when no model
+    /// URL or key source was configured explicitly via flags or `config.toml`.
+    pub fn apply_env_defaults(&mut self) {
+        self.apply_env_defaults_with(|var| std::env::var(var).ok());
+    }
+
+    fn apply_env_defaults_with(&mut self, lookup: impl Fn(&str) -> Option<String>) {
+        if self.url.is_some() || self.api_key_env.is_some() || self.api_key_command.is_some() {
+            return;
+        }
+        if lookup("ANTHROPIC_API_KEY").is_some_and(|v| !v.trim().is_empty()) {
+            self.url = Some("https://api.anthropic.com".to_owned());
+            self.api.get_or_insert(Api::Anthropic);
+            self.name
+                .get_or_insert_with(|| "claude-sonnet-4-5".to_owned());
+            self.api_key_env = Some("ANTHROPIC_API_KEY".to_owned());
+        } else if lookup("OPENAI_API_KEY").is_some_and(|v| !v.trim().is_empty()) {
+            self.url = Some("https://api.openai.com/v1".to_owned());
+            self.api.get_or_insert(Api::Openai);
+            self.name.get_or_insert_with(|| "gpt-4.1".to_owned());
+            self.api_key_env = Some("OPENAI_API_KEY".to_owned());
+        }
+    }
+
     /// The required model endpoint, resolved after overrides.
     pub fn require_url(&self) -> anyhow::Result<&str> {
         self.url.as_deref().ok_or_else(|| {
-            anyhow::anyhow!("no model url: pass --model or set [model] url in the config file")
+            anyhow::anyhow!(
+                "no model url: pass --model, set [model] url in ~/.config/molecule/config.toml,                  or export ANTHROPIC_API_KEY / OPENAI_API_KEY"
+            )
         })
     }
 
@@ -932,6 +959,35 @@ mod tests {
             .require_url()
             .expect_err("no url fails");
         assert!(format!("{err:#}").contains("--model"), "{err:#}");
+    }
+
+    #[test]
+    fn test_env_defaults_detect_anthropic_and_openai_when_unset() {
+        let mut anthropic = ModelConfig::default();
+        anthropic.apply_env_defaults_with(|k| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant".into()));
+        assert_eq!(anthropic.url.as_deref(), Some("https://api.anthropic.com"));
+        assert_eq!(anthropic.api, Some(Api::Anthropic));
+        assert_eq!(anthropic.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
+        assert!(anthropic.name.is_some());
+
+        let mut openai = ModelConfig {
+            name: Some("custom-model".into()),
+            ..Default::default()
+        };
+        openai.apply_env_defaults_with(|k| (k == "OPENAI_API_KEY").then(|| "sk-oai".into()));
+        assert_eq!(openai.url.as_deref(), Some("https://api.openai.com/v1"));
+        assert_eq!(openai.api, Some(Api::Openai));
+        assert_eq!(openai.name.as_deref(), Some("custom-model"));
+        assert_eq!(openai.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+
+        // Explicit URL is never overridden by env defaults.
+        let mut explicit = ModelConfig {
+            url: Some("http://localhost:11434/v1".into()),
+            ..Default::default()
+        };
+        explicit.apply_env_defaults_with(|_| Some("sk-ignored".into()));
+        assert_eq!(explicit.url.as_deref(), Some("http://localhost:11434/v1"));
+        assert_eq!(explicit.api_key_env, None);
     }
 
     #[test]

@@ -7,6 +7,8 @@ exclude = ["commands", "spikes"]
 edition = "2024"
 rust-version = "1.95.0"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/shedrachokonofua/molecule"
+homepage = "https://github.com/shedrachokonofua/molecule"
 
 [workspace.dependencies]
 wasmtime = "=48.0.3"

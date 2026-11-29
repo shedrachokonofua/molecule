@@ -327,7 +327,7 @@ pub struct SessionsArgs {
 /// `molecule components`.
 #[derive(Debug, clap::Subcommand)]
 pub enum ComponentsCommand {
-    /// Install the components molecule's CI built on `main`.
+    /// Download and verify prebuilt WASI components (agent, bash, python3, js, git, rg, jq, sqlite3, coreutils).
     Update(UpdateArgs),
 }
 
@@ -501,6 +501,7 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
         mount_specs.push(MountSpec::parse(raw_mount)?);
     }
 
+    model.apply_env_defaults();
     let url = model.require_url()?.to_string();
     let provider = crate::model::provider_with_key(
         crate::model::client()?,
@@ -1182,7 +1183,8 @@ fn show_config(args: &ConfigShowArgs) -> anyhow::Result<()> {
         Some(p) => Some(p.clone()),
         None => crate::paths::config_file().filter(|p| p.exists()),
     };
-    let model = ModelConfig::load(args.config.as_deref())?;
+    let mut model = ModelConfig::load(args.config.as_deref())?;
+    model.apply_env_defaults();
     let agent = AgentSettings::load(args.config.as_deref())?;
     let limits = RunLimits::load(args.config.as_deref())?;
     let subagents = Subagents::load(args.config.as_deref())?;

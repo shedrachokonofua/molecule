@@ -8,10 +8,11 @@ use sha2::{Digest, Sha256};
 /// The agent component a components directory must hold.
 pub const AGENT: &str = "molecule-agent.wasm";
 
-/// Where `components update` downloads from by default: the artifacts of the
-/// `components` job on molecule's latest `main` pipeline. `{file}` stands for
-/// each file's name; a source without it gets `/<file>` appended.
-pub const DEFAULT_SOURCE: &str = "https://gitlab.home.shdr.ch/so/molecule/-/jobs/artifacts/main/raw/target/components/{file}?job=components";
+/// Where `components update` downloads from by default: the latest GitHub
+/// Release asset bundle for Molecule. `{file}` stands for each file's name;
+/// a source without it gets `/<file>` appended.
+pub const DEFAULT_SOURCE: &str =
+    "https://github.com/shedrachokonofua/molecule/releases/latest/download/{file}";
 
 /// The checksum list the CI job publishes next to the components, in
 /// `sha256sum` format: it names every file to install.
@@ -99,15 +100,23 @@ pub async fn update(
         .prefix(".components-")
         .tempdir_in(parent)?;
     let mut changed = Vec::new();
-    for (digest, name) in &entries {
+    let total = entries.len();
+    for (idx, (digest, name)) in entries.iter().enumerate() {
+        let existing = std::fs::read(dir.join(name)).ok();
+        if let Some(prev) = existing.as_deref()
+            && hex(&Sha256::digest(prev)) == *digest
+        {
+            std::fs::write(staging.path().join(name), prev)?;
+            continue;
+        }
+        eprintln!("downloading {name} ({}/{total})...", idx + 1);
         let bytes = fetch(client, &file_url(source, name)).await?;
         let actual = hex(&Sha256::digest(&bytes));
         anyhow::ensure!(
             &actual == digest,
             "{name}: SHA-256 {actual} does not match {MANIFEST} ({digest})"
         );
-        let previous = std::fs::read(dir.join(name)).ok();
-        if previous.as_deref() != Some(&bytes[..]) {
+        if existing.as_deref() != Some(&bytes[..]) {
             changed.push(name.clone());
         }
         std::fs::write(staging.path().join(name), &bytes)?;

@@ -9,6 +9,9 @@ license = "MIT OR Apache-2.0"
 name = "molecule"
 path = "src/main.rs"
 
+repository.workspace = true
+homepage.workspace = true
+
 [dependencies]
 molecule-host = { path = "../molecule-host" }
 molecule-mcp = { path = "../molecule-mcp" }

@@ -13,30 +13,54 @@
 
 ## Quickstart
 
-### 1. Build components and install the CLI
+### 1. Install the CLI
 
-Molecule runs agents and shell commands as WebAssembly components (WASI). Build the component bundle once and install the `molecule` binary:
+Install via Cargo (Rust 1.95+):
 
 ```sh
-git clone <repo-url> molecule && cd molecule
+cargo install --git https://github.com/shedrachokonofua/molecule molecule-cli
+```
 
-# Fetch WASI toolchains for C/C++ components (Linux x86_64) and build all .wasm components
+Or download a prebuilt binary for Linux (`x86_64`) or macOS (`arm64`) from [GitHub Releases](https://github.com/shedrachokonofua/molecule/releases/latest):
+
+```sh
+# Example (macOS Apple Silicon — use x86_64-unknown-linux-gnu on Linux)
+curl -fsSL https://github.com/shedrachokonofua/molecule/releases/latest/download/molecule-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/bin
+```
+
+### 2. Download the WASI component bundle
+
+Molecule runs agents and sandboxed commands (`bash`, `python3`, `js`, `git`, `rg`, `jq`, `sqlite3`, `coreutils`) as verified WebAssembly components. Download and SHA-256-verify the prebuilt bundle in one command:
+
+```sh
+molecule components update
+```
+
+<details>
+<summary>Building WASI components from source instead (Linux x86_64)</summary>
+
+```sh
+git clone https://github.com/shedrachokonofua/molecule && cd molecule
 bash tools/fetch-tool.sh wasi-sdk
 bash tools/fetch-tool.sh cmake
 scripts/build-components.sh
-
-# Install the CLI
-cargo install --path crates/molecule-cli
+export MOLECULE_COMPONENTS="$PWD/target/components"
 ```
 
-*(If prebuilt components with a `SHA256SUMS` manifest are hosted for your team, install them directly with `molecule components update --from 'https://example.com/components/{file}'`.)*
+</details>
 
-### 2. Configure a model provider
+### 3. Export an API key and start
 
-Create `~/.config/molecule/config.toml` (OpenAI-compatible or Anthropic):
+With `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` exported, `molecule` works with **zero config file**:
+
+```sh
+export ANTHROPIC_API_KEY=...   # or OPENAI_API_KEY=...
+molecule chat
+```
+
+For custom endpoints (LiteLLM, OpenRouter, Ollama, vLLM), MCP servers, mounts, or egress rules, create `~/.config/molecule/config.toml`:
 
 ```toml
-components = "~/.local/share/molecule/components"
 action_space = "tools"
 
 [model]
@@ -46,13 +70,13 @@ api = "anthropic"
 api_key_env = "ANTHROPIC_API_KEY"
 ```
 
-Inspect your resolved configuration (all secrets and tokens are redacted):
+Inspect your resolved configuration at any time (all secrets and tokens are redacted):
 
 ```sh
 molecule config show
 ```
 
-### 3. Launch the interactive REPL or run single-shot tasks
+### 4. Interactive REPL & automation examples
 
 ```sh
 # Interactive REPL in the current directory (confirm mode by default on a TTY)

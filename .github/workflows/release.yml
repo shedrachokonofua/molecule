@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  components:
+    name: Build WASI components
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain & build deps
+        run: |
+          rustup show
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl perl pkg-config unzip xz-utils
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch WASI toolchains & build components
+        run: |
+          bash tools/fetch-tool.sh wasi-sdk
+          bash tools/fetch-tool.sh cmake
+          scripts/build-components.sh
+          (cd target/components && sha256sum *.wasm *.names > SHA256SUMS)
+      - name: Verify components with full test suite
+        run: MOLECULE_REQUIRE_COMPONENTS=1 cargo test --workspace
+      - name: Upload component artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: components
+          path: |
+            target/components/*.wasm
+            target/components/*.names
+            target/components/SHA256SUMS
+
+  cli:
+    name: Build CLI (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI
+        run: cargo build --release -p molecule-cli --bin molecule
+      - name: Package tarball
+        run: |
+          mkdir -p dist
+          tar -czf "dist/molecule-${{ matrix.target }}.tar.gz" -C target/release molecule
+          (cd dist && shasum -a 256 "molecule-${{ matrix.target }}.tar.gz" > "molecule-${{ matrix.target }}.tar.gz.sha256")
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [components, cli]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Molecule $TAG" \
+              --generate-notes
+          fi

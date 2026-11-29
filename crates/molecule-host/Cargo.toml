@@ -1,7 +1,11 @@
 [package]
 name = "molecule-host"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+description = "High-density WebAssembly (WASI) AI agent host runtime built on Wasmtime"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 wasmtime = { workspace = true }

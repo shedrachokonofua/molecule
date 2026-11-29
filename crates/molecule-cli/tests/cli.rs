@@ -40,6 +40,8 @@ fn molecule(home: &Path) -> Command {
         "XDG_DATA_HOME",
         "XDG_STATE_HOME",
         "MOLECULE_COMPONENTS",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
     ] {
         cmd.env_remove(var);
     }
