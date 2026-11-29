@@ -5,7 +5,7 @@
 - **Built for density:** **1,000 concurrently active isolated agents in `561 MiB` total RSS** (`~0.39 MiB` marginal RAM per active agent, `1.4 s` to start all 1,000), sharing one compiled component registry per host and dropping to **0 RAM while idle** via serialized session hibernation.
 - **Millisecond starts:** `2.39 ms` agent start, `0.31 ms` command spawn, `2.61 ms` subagent spawn (warm cache, release build).
 - **Interactive CLI & REPL (`molecule chat` / `molecule run`):** `confirm` (`/c`), `yolo` (`/y`), and sandboxed `human` (`/u` & `!<cmd>`) modes, regex auto-approve rules, live token/cost metering, `--cost-limit` guardrails, structured JSON trajectories (`-o`), and `--json` NDJSON streaming.
-- **Full MCP `2025-11-25` + `2026-07-28` (`molecule-mcp`):** Streamable HTTP, shared LRU tool & SHA-256 skill caches, `subscriptions/listen` invalidation, lazy discovery (>24 tools), Tasks polling, MRTR + interactive elicitation, Events, Skills, Resources, Prompts, multimodal `ContentBlock`s, `outputSchema`, and automatic FIFO write serialization.
+- **Full MCP `2025-11-25` + `2026-07-28` (`molecule-mcp`):** Streamable HTTP, shared LRU tool & SHA-256 skill caches, `subscriptions/listen` invalidation, bounded per-server direct tools + on-demand discovery, Tasks polling, MRTR + interactive elicitation, Events, Skills, Resources, Prompts, multimodal `ContentBlock`s, `outputSchema`, and automatic FIFO write serialization.
 - **Harness-side JS/TS Code Mode:** Execute model-written TypeScript inside StarlingMonkey SpiderMonkey (`js.wasm`) with typed `mcp.<server>.<tool>(args)` proxies routed back through host policy and `molecule-mcp`.
 - **Capability-isolated by construction:** No raw sockets, no host exec, no host env vars, `cap-primitives` directory isolation (`/work` + explicit mounts), SSRF/DNS-rebinding-safe HTTP egress policies, and zero secrets in guest memory.
 
@@ -188,7 +188,7 @@ MCP runs on the **host** via `crates/molecule-mcp` — not inside Wasm — so OA
 |---|---|---|
 | **Transport & auth** | MCP `2025-11-25` / `2026-07-28` | Streamable HTTP (`rmcp`), host-injected headers from `token_env`, W3C `traceparent` propagation, idle connection reaping |
 | **Caching & invalidation** | `2026-07-28` cache hints + `subscriptions/listen` | Shared LRU `McpToolCache` honoring `ttlMs` and `cacheScope: "private"`, stale-while-revalidate background refresh, deduplicated `tools/list_changed` invalidation |
-| **Lazy tool discovery** | Built-in | Up to 24 tools exposed directly as `mcp__<server>__<tool>`; >24 tools collapse behind `mcp__molecule__search_tools` + `mcp__molecule__call_tool` |
+| **Lazy tool discovery** | Built-in | Per-server direct budget (≤32 tools/server, ≤64 total) exposed as `mcp__<server>__<tool>`; larger or overflow servers defer behind `mcp__molecule__search_tools` (24K-char cap with `<prefix>_* (N)` summaries) + `mcp__molecule__call_tool` |
 | **Rich outputs & schemas** | `2025-11-25` / `2026-07-28` | Multimodal `ContentBlock` (`text`, `image`, `audio`, `resource_link`, embedded `resource`), `structuredContent`, `_meta`, `outputSchema`, and tool `annotations` |
 | **Write safety** | Tool annotations | Parallel reads, automatic **FIFO serialization** for calls annotated `readOnlyHint == false` |
 | **Long-running Tasks** | SEP-2663 (`io.modelcontextprotocol/tasks`) | Transparent `tasks/get` polling with live progress streaming and cancellation |
