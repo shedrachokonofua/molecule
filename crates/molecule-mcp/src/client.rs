@@ -2339,7 +2339,7 @@ pub fn search_tools_with_limit<'a>(
         .filter(|term| !term.is_empty())
         .map(|term| term.trim_start_matches(MCP_PREFIX).to_lowercase())
         .collect();
-    let mut scored: Vec<(bool, usize, &GrantedTool)> = granted
+    let mut scored: Vec<(bool, usize, usize, &GrantedTool)> = granted
         .iter()
         .filter_map(|granted| {
             let server = granted.server.to_lowercase();
@@ -2359,9 +2359,7 @@ pub fn search_tools_with_limit<'a>(
             let score = terms
                 .iter()
                 .map(|term| {
-                    if tool.starts_with(term.as_str()) {
-                        3
-                    } else if server.contains(term.as_str()) || tool.contains(term.as_str()) {
+                    if server.contains(term.as_str()) || tool.contains(term.as_str()) {
                         2
                     } else if description.contains(term.as_str()) {
                         1
@@ -2370,14 +2368,18 @@ pub fn search_tools_with_limit<'a>(
                     }
                 })
                 .sum::<usize>();
-            (exact || score > 0).then_some((exact, score, granted))
+            let prefix_hits = terms
+                .iter()
+                .filter(|term| tool.starts_with(term.as_str()))
+                .count();
+            (exact || score > 0).then_some((exact, score, prefix_hits, granted))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
     scored
         .into_iter()
         .take(limit)
-        .map(|(_, _, granted)| granted)
+        .map(|(_, _, _, granted)| granted)
         .collect()
 }
 
