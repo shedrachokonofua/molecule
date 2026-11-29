@@ -1,145 +1,12 @@
 # Molecule
 
-**High-density, capability-sandboxed WebAssembly AI agents.** Pack isolated coding, research, and MCP agents onto a single host in milliseconds — with an interactive REPL, bash shell, file tools, Python, TypeScript/JS, Git, subagents, background jobs, MCP `2026-07-28`, and JS/TS Code Mode, with zero containers, zero microVMs per run, and zero credentials in guest memory.
+**Run AI agents as sandboxed WebAssembly components: thousands per host, with credentials that never enter the sandbox.**
 
-- **Built for density:** **1,000 concurrently active isolated agents in `561 MiB` total RSS** (`~0.39 MiB` marginal RAM per active agent, `1.4 s` to start all 1,000), sharing one compiled component registry per host and dropping to **0 RAM while idle** via serialized session hibernation.
-- **Millisecond starts:** `2.39 ms` agent start, `0.31 ms` command spawn, `2.61 ms` subagent spawn (warm cache, release build).
-- **Interactive CLI & REPL (`molecule chat` / `molecule run`):** `confirm` (`/c`), `yolo` (`/y`), and sandboxed `human` (`/u` & `!<cmd>`) modes, regex auto-approve rules, live token/cost metering, `--cost-limit` guardrails, structured JSON trajectories (`-o`), and `--json` NDJSON streaming.
-- **Full MCP `2025-11-25` + `2026-07-28` (`molecule-mcp`):** Streamable HTTP, shared LRU tool & SHA-256 skill caches, `subscriptions/listen` invalidation, bounded per-server direct tools + on-demand discovery, Tasks polling, MRTR + interactive elicitation, Events, Skills, Resources, Prompts, multimodal `ContentBlock`s, `outputSchema`, and automatic FIFO write serialization.
-- **Harness-side JS/TS Code Mode:** Execute model-written TypeScript inside StarlingMonkey SpiderMonkey (`js.wasm`) with typed `mcp.<server>.<tool>(args)` proxies routed back through host policy and `molecule-mcp`.
-- **Capability-isolated by construction:** No raw sockets, no host exec, no host env vars, `cap-primitives` directory isolation (`/work` + explicit mounts), SSRF/DNS-rebinding-safe HTTP egress policies, and zero secrets in guest memory.
+Molecule is a Rust agent harness built on Wasmtime. The agent loop, its shell, and every command it runs (`bash`, `git`, `python3`, `rg`, `jq`, `sqlite3`, JS/TS) are WebAssembly components. Each run and each command gets a fresh, isolated instance. Models, MCP servers, Git remotes, and HTTP are reached only through typed host interfaces, so API keys and tokens stay on the host.
 
----
-
-## Quickstart
-
-### 1. Install the CLI
-
-Install via Cargo (Rust 1.95+):
-
-```sh
-cargo install --git https://github.com/shedrachokonofua/molecule molecule-cli
-```
-
-Or download a prebuilt binary for Linux (`x86_64`) or macOS (`arm64`) from [GitHub Releases](https://github.com/shedrachokonofua/molecule/releases/latest):
-
-```sh
-# Example (macOS Apple Silicon — use x86_64-unknown-linux-gnu on Linux)
-curl -fsSL https://github.com/shedrachokonofua/molecule/releases/latest/download/molecule-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/bin
-```
-
-### 2. Download the WASI component bundle
-
-Molecule runs agents and sandboxed commands (`bash`, `python3`, `js`, `git`, `rg`, `jq`, `sqlite3`, `coreutils`) as verified WebAssembly components. Download and SHA-256-verify the prebuilt bundle in one command:
-
-```sh
-molecule components update
-```
-
-<details>
-<summary>Building WASI components from source instead (Linux x86_64)</summary>
-
-```sh
-git clone https://github.com/shedrachokonofua/molecule && cd molecule
-bash tools/fetch-tool.sh wasi-sdk
-bash tools/fetch-tool.sh cmake
-scripts/build-components.sh
-export MOLECULE_COMPONENTS="$PWD/target/components"
-```
-
-</details>
-
-### 3. Export an API key and start
-
-With `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` exported, `molecule` works with **zero config file**:
-
-```sh
-export ANTHROPIC_API_KEY=...   # or OPENAI_API_KEY=...
-molecule chat
-```
-
-For custom endpoints (LiteLLM, OpenRouter, Ollama, vLLM), MCP servers, mounts, or egress rules, create `~/.config/molecule/config.toml`:
-
-```toml
-action_space = "tools"
-
-[model]
-url = "https://api.anthropic.com"
-name = "claude-sonnet-4-5"
-api = "anthropic"
-api_key_env = "ANTHROPIC_API_KEY"
-```
-
-Inspect your resolved configuration at any time (all secrets and tokens are redacted):
-
-```sh
-molecule config show
-```
-
-### 4. Interactive REPL & automation examples
-
-```sh
-# Interactive REPL in the current directory (confirm mode by default on a TTY)
-molecule chat
-
-# Single-shot run with confirmation, $2.00 cost cap, and JSON trajectory recording
-molecule run --confirm --cost-limit 2.0 -o run.traj.json "find why the parser test fails and fix it"
-
-# Continue the most recent workspace session
-molecule run -c "now add a regression test"
-
-# Scriptable automation: NDJSON events on stderr, structured JSON summary on stdout
-molecule run --json "summarize open TODOs in this repo"
-```
-
----
-
-## Why WebAssembly Agents? (Density First)
-
-Most agent harnesses force a bad trade-off: an unsandboxed host shell (fast, dangerous under prompt injection) or a container / microVM per session (isolated, terrible density — every idle or bursty agent ties up a Linux kernel, runtime image, and hundreds of megabytes of RAM).
-
-Molecule is designed for **high-density, multi-agent isolation** — one process serving many concurrent runs with sub-millisecond command isolation and zero-RAM hibernation between turns:
-
-| | Container / microVM per session | Molecule (Wasmtime + WASI) |
-|---|---|---|
-| **Isolation unit** | Full OS + container/VM per session | **Fresh Wasmtime store** per run & per command |
-| **Memory model** | 256 MiB+ *per sandbox* | **~0.39 MiB / active agent** (**1,000 concurrent runs in 561 MiB**) |
-| **Idle sessions** | Warm pod/VM parked in RAM, or cold-boot penalty | **0 RAM** — serialize session bytes between turns, resume in ms |
-| **Start latency** | seconds (~1–5 s+ pod/VM boot) | **2.39 ms** p50 warm start |
-| **Command spawn** | container exec / fork | **0.31 ms** p50 fresh Wasm instance |
-| **Subagent fan-out** | new pods/VMs or unisolated threads | **2.61 ms** p50 isolated store (lazy-queued past `max_concurrency`) |
-| **Host sharing** | Per-pod MCP connections & caches | **Host-wide** `McpToolCache`, `McpSkillCache` & `subscriptions/listen` |
-| **Secret isolation** | env vars / sidecar proxy | **Zero secrets in guest memory** (WIT capability boundary) |
-
-How density stays tight under load:
-- **Share the code, isolate the state:** `Registry::load_cached` compiles and maps `molecule-agent.wasm`, `python3.wasm`, `js.wasm`, `git.wasm`, `rg.wasm`, and `coreutils.wasm` once per host; each run and command allocates only its own bounded linear memory and `/work` descriptor.
-- **Zero-cost idle sessions:** Conversation state serializes to a compact byte blob (`outcome.session`) at turn end and restores on any host in milliseconds — no parked containers waiting for the next user reply.
-- **Lazy subagent queuing:** Queued subagents do not instantiate a Wasmtime store until they acquire a `max_concurrency` slot.
-- **Host-wide MCP pooling:** `molecule-mcp` shares scoped tool lists, digest-verified skills, and `tools/list_changed` subscriptions across every session on the node.
-
-Numbers above are measured release-build p50s on Linux x86_64 — see [`docs/perf/results.md`](docs/perf/results.md) for machine details and reproduction commands.
-
-### When to use Molecule (and when not to)
-
-| Great fit | Better served by a Linux container / VM |
-|---|---|
-| Interactive repo work, scripting, Python & TypeScript/JS tasks | Native compiled toolchains (`cargo`, `gcc`, `go`, `swift`) |
-| MCP orchestration, Code Mode, research, triage, and ops agents | Arbitrary `apt` packages or native C-extension wheels |
-| High-density multi-tenant platforms & parallel subagent swarms | Real browsers (Playwright/Chromium) or Docker-in-Docker |
-| Untrusted inputs (feeds, web pages, emails) where prompt injection matters | OS-level daemons or privileged host administration |
-
----
-
-## Interactive REPL (`molecule chat`)
-
-Modeled after `mini-swe-agent`'s fast terminal loop, `molecule chat` maintains a persistent multi-turn session with session-owned background jobs, interactive MCP MRTR elicitation prompts, and live mode switching:
+It ships as a CLI (`molecule chat`, `molecule run`) and as Rust crates you can embed in your own server.
 
 ```text
-molecule chat — workspace: /path/to/repo | mode: confirm | /help for commands
-
-molecule [confirm]> !js /work/check.ts
-fibonacci(10) = 55
-
 molecule [confirm]> Add edge-case tests for negative inputs and run them.
 tool call read_file {"path":"/work/check.ts"}        # read-only tools auto-approve
 tool call edit_file {"path":"/work/check.ts", ...}
@@ -152,81 +19,127 @@ Enter/y approve | /y yolo | /u human shell | /q cancel | text = reject with feed
 [mode] switched to yolo
 tool result all 6 tests passed
 usage: 1420 in, 185 out ($0.0070 total)
-
-molecule [yolo]> /usage
-[usage] 2 turns | 2680 in, 310 out | est. $0.0127
-molecule [yolo]> /save ./session.traj.json
 ```
 
-### Execution Modes & REPL Commands
+> **Status:** early (0.1). The WIT interfaces, config format, and CLI may still change.
 
-- **Confirm (`/c`, default on a TTY):** Read-only tools (`read_file`, `glob`, `grep`, `update_plan`, `mcp__molecule__search_tools`) and `[agent] auto_approve` regexes run automatically. Mutating tool calls pause — press **Enter/`y`** to approve, **`/y`** to switch to YOLO, **`/u`** for the human sandbox shell, **`/q`** to cancel, or type **any text** to reject and send feedback straight back to the model.
-- **YOLO (`/y`, `-y`/`--yolo`):** Execute every tool call immediately without asking.
-- **Human (`/u` or `!<cmd>`):** Execute commands inside Molecule's **sandboxed `bash.wasm`** over `/work` — sharing the same mounts, HTTP egress policy, and MCP bridge without ever touching your raw host shell.
+## Why WebAssembly
 
-| Command | Action |
+Most agent harnesses pick one of two options. An unsandboxed host shell is fast but dangerous once the agent reads untrusted text. A container or microVM per session is isolated but heavy: every session holds an OS image and its memory, even while it waits on the model.
+
+Agents spend most of their time waiting on the model. Molecule makes that waiting cheap:
+
+| | Measured |
 |---|---|
-| `/c`, `/confirm` | Switch to confirm mode |
-| `/y`, `/yolo` | Switch to YOLO mode |
-| `/u`, `/human` | Open interactive sandboxed Wasm shell over `/work` |
-| `!<cmd>` | Run one command inside the Wasm sandbox (e.g. `!python3 -m unittest`) |
-| `/mode` | Print current execution mode |
-| `/usage`, `/cost` | Show cumulative turns, tokens, and estimated USD cost |
-| `/save [FILE]` | Atomically save the structured trajectory JSON |
-| `/clear` | Reset conversation history for a fresh session |
-| `/exit`, `/quit`, `/q` | Exit and stop any session background jobs |
+| Agent run start | `2.39 ms` p50 |
+| Command spawn (fresh instance) | `0.31 ms` p50 |
+| Subagent start | `2.61 ms` p50 |
+| Memory per agent waiting on the model | `~0.39 MiB` |
+| 1,000 agents waiting on the model, one process | `561 MiB` RSS total |
+| Idle session | no memory: state is saved as bytes between turns |
 
----
+Three things to know about these numbers:
 
-## MCP `2025-11-25` + `2026-07-28` & JS/TS Code Mode
+- They are warm-cache, release-build measurements with a mock model, so they exclude compilation and model latency.
+- The `561 MiB` includes a fixed `~178 MiB` for the loaded component set (Python, coreutils, the JS engine, and the rest), which all agents share.
+- Agents are measured while waiting on the model. A command such as `python3` or `js` uses extra memory while it runs and frees it on exit.
 
-MCP runs on the **host** via `crates/molecule-mcp` — not inside Wasm — so OAuth/Bearer tokens, connection pools, runner-wide caches, and policy checks never cross into guest memory. Agents and Code Mode scripts reach MCP servers strictly across the typed `molecule:tools` WIT boundary.
+See [Performance](#performance) for the full table and how to reproduce it.
 
-### Protocol Support Matrix
+### When to use it
 
-| Capability | Spec / SEP | What Molecule implements |
-|---|---|---|
-| **Transport & auth** | MCP `2025-11-25` / `2026-07-28` | Streamable HTTP (`rmcp`), host-injected headers from `token_env`, W3C `traceparent` propagation, idle connection reaping |
-| **Caching & invalidation** | `2026-07-28` cache hints + `subscriptions/listen` | Shared LRU `McpToolCache` honoring `ttlMs` and `cacheScope: "private"`, stale-while-revalidate background refresh, deduplicated `tools/list_changed` invalidation |
-| **Lazy tool discovery** | Built-in | Per-server direct budget (≤32 tools/server, ≤64 total) exposed as `mcp__<server>__<tool>`; larger or overflow servers defer behind `mcp__molecule__search_tools` (24K-char cap with `<prefix>_* (N)` summaries) + `mcp__molecule__call_tool` |
-| **Rich outputs & schemas** | `2025-11-25` / `2026-07-28` | Multimodal `ContentBlock` (`text`, `image`, `audio`, `resource_link`, embedded `resource`), `structuredContent`, `_meta`, `outputSchema`, and tool `annotations` |
-| **Write safety** | Tool annotations | Parallel reads, automatic **FIFO serialization** for calls annotated `readOnlyHint == false` |
-| **Long-running Tasks** | SEP-2663 (`io.modelcontextprotocol/tasks`) | Transparent `tasks/get` polling with live progress streaming and cancellation |
-| **MRTR & Elicitation** | SEP-2322 | Auto-fulfills `roots/list` inside the loop; pauses on form/URL elicitation, prompts interactively in `molecule chat`, and resumes via `resume_pending_mrtr` |
-| **Events** | SEP-3415 (`io.modelcontextprotocol/events`) | `mcp__molecule__mcp_events` (`list`, `poll`, `subscribe`, `drain`) backed by bounded `McpEventHub` |
-| **Skills** | SEP-2640 (`io.modelcontextprotocol/skills`) | `mcp__molecule__mcp_skills` (`list`, `get`, `materialize`) with SHA-256 digest-verified `McpSkillCache` and non-shadowing writes under `/skills/mcp/<server>/<skill>/` |
-| **Resources & Prompts** | Core MCP | Capability-gated `mcp__molecule__mcp_resources` and `mcp__molecule__mcp_prompts` |
+| Good fit | Use a container or VM instead |
+|---|---|
+| Many agents per host: support, triage, research, ops | Native toolchains (`cargo`, `gcc`, `go`, `swift`) |
+| MCP orchestration and Code Mode | Arbitrary `apt` packages or Python wheels with C extensions |
+| Agents that read untrusted input (web pages, email, feeds) | Real browsers (Playwright, Chromium) or Docker-in-Docker |
+| Repo work in scripting languages: shell, Python stdlib, JS/TS | OS daemons or privileged host administration |
 
-### Harness-Side JS/TS Code Mode
+## Quickstart
 
-When `js.wasm` is loaded alongside configured MCP servers, Molecule exposes **`mcp__molecule__code_mode`** (as well as `js`/`bun`/`node`/`tool` in `bash`). Model-written TypeScript runs inside an isolated StarlingMonkey SpiderMonkey Wasm instance with built-in proxies back to host-side `molecule-mcp`:
+### 1. Install the CLI
 
-```ts
-// Executed inside sandboxed js.wasm with zero credentials in guest memory:
-const issues = await mcp.github.list_issues({ repo: "org/app", state: "open" });
-const urgent = issues.filter((i: { labels: string[] }) => i.labels.includes("p0"));
-for (const issue of urgent) {
-  await mcp.slack.post_message({ channel: "#ops", text: `P0: ${issue.title}` });
-}
-console.log(`Escalated ${urgent.length} P0 issues`);
+With Cargo (Rust 1.95 or newer):
+
+```sh
+cargo install --git https://github.com/shedrachokonofua/molecule molecule-cli
 ```
 
-Every `mcp.<server>.<tool>(args)` call crosses WIT back to the host, passes through `PolicyHook` (respecting `confirm` mode, allowlists, and approvals), and invokes the remote MCP server via `molecule-mcp` — collapsing multi-step tool chains into one LLM turn without dumping raw intermediate payloads into context.
+Or download a prebuilt binary for Linux (`x86_64`) or macOS (`arm64`) from [GitHub Releases](https://github.com/shedrachokonofua/molecule/releases/latest):
 
----
+```sh
+# macOS Apple Silicon; on Linux use molecule-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/shedrachokonofua/molecule/releases/latest/download/molecule-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.local/bin
+```
 
-## Built-In Harness Capabilities
+### 2. Download the components
 
-- **Sandboxed Wasm command suite (`commands/`):** `bash` (brush), `coreutils` (uutils), `rg` (ripgrep), `jq`, `git` (libgit2 + allowlisted smart HTTP), `python3` (CPython stdlib), `sqlite3`, and `js`/`bun`/`node`/`tool` (StarlingMonkey SpiderMonkey + TypeScript stripping).
-- **Staged context engineering & lossless offloading:** At 60% of `context_window`, bulky middle tool outputs are stubbed in context while the **full original output is offloaded losslessly** to `/work/.molecule/tool-outputs/` so the agent can `rg` or slice details back on demand. At 85%, older middle turns are folded into a bounded summary while keeping the recent window verbatim.
-- **Subagents (`task` tool):** Spawn isolated child runs in fresh Wasmtime stores sharing compiled modules. Configure `max_depth` and `max_concurrency`; choose `shared`, `read-only`, or empty `scratch` workspaces with optional subpath narrowing. Child token usage rolls up to ancestors and canceling a parent cascades to all descendants.
-- **Session-owned background jobs:** Embedders (and `molecule chat`) attach `SessionJobs` so long-running bash commands, readiness-matched services (`ready-log` regex), and background subagents outlive individual turns while remaining bounded to the session.
-- **Structured answers & plan tracking:** Optional JSON Schema `answer_schema` (with automatic validation retry) and built-in `update_plan` (`--plan`).
-- **Fail-closed HTTP egress virtualization (`[[http]]`):** Guest `fetch()` in `js.wasm` is denied by default. When configured, `HttpEgressPolicy` resolves DNS on the host, blocks private/loopback/link-local/CGNAT/metadata IPs, pins resolved addresses against DNS rebinding, re-validates every redirect hop, and supports virtual authority routes (`[[http.routes]]`) with host-injected credentials.
+The agent and its commands (`bash`, `python3`, `js`, `git`, `rg`, `jq`, `sqlite3`, `coreutils`) are WebAssembly components. This downloads the prebuilt bundle from the latest release and verifies each file against its SHA-256:
 
----
+```sh
+molecule components update
+```
 
-## Architecture & Security Model
+<details>
+<summary>Build the components from source instead (Linux x86_64 only)</summary>
+
+You need Rust (the version is pinned in `rust-toolchain.toml`) and Node.js with npm for the `js` recipe. A Nix dev shell is included (`nix develop`).
+
+```sh
+git clone https://github.com/shedrachokonofua/molecule && cd molecule
+bash tools/fetch-tool.sh wasi-sdk
+bash tools/fetch-tool.sh cmake
+scripts/build-components.sh
+export MOLECULE_COMPONENTS="$PWD/target/components"
+```
+
+</details>
+
+### 3. Set an API key and start
+
+With `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` exported, no config file is needed:
+
+```sh
+export ANTHROPIC_API_KEY=...   # or OPENAI_API_KEY=...
+molecule chat
+```
+
+For another endpoint (LiteLLM, OpenRouter, Ollama, vLLM), a different model, MCP servers, mounts, or egress rules, create `~/.config/molecule/config.toml`:
+
+```toml
+action_space = "tools"
+
+[model]
+url = "https://api.anthropic.com"
+name = "claude-sonnet-5-5"
+api = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+```
+
+Check what was resolved (secrets are redacted):
+
+```sh
+molecule config show
+```
+
+### 4. Run tasks
+
+```sh
+# Interactive session in the current directory (asks before mutating actions)
+molecule chat
+
+# One task, with a cost cap and a recorded trajectory
+molecule run --confirm --cost-limit 2.0 -o run.traj.json "find why the parser test fails and fix it"
+
+# Continue the latest session for this workspace
+molecule run -c "now add a regression test"
+
+# For scripts: NDJSON events on stderr, a JSON summary on stdout
+molecule run --json "summarize open TODOs in this repo"
+```
+
+## How it works
 
 ```
                  ┌────────────────── host (molecule CLI / your server) ──────────────────┐
@@ -243,46 +156,134 @@ Every `mcp.<server>.<tool>(args)` call crosses WIT back to the host, passes thro
                                                                                               • PolicyHook & budgets
 ```
 
-| WIT Package | Purpose |
+The agent is a component that imports a small set of WIT interfaces. Anything it cannot import, it cannot do.
+
+| WIT package | Purpose |
 |---|---|
-| `molecule:agent` | Entry point (`run` with serialized session state), `control` (steer/approve/cancel), `events`, subagent `spawn`, and session `jobs` |
+| `molecule:agent` | Entry point (`run` with serialized session state), `control` (steer, approve, cancel), `events`, subagent `spawn`, and session `jobs` |
 | `molecule:model` | Streaming chat completions (OpenAI, Anthropic, or custom) with multimodal content blocks |
 | `molecule:process` | Spawn registered `.wasm` command components in fresh stores |
 | `molecule:tools` | Host-provided tools (`molecule-mcp`, Code Mode, custom embedder tools) |
 | `molecule:policy` | Per-tool-call `allow`, `deny(reason)`, or `ask(id)` verdicts |
 | `molecule:git` | Allowlisted Git smart-HTTP with host-held credentials |
 
----
+### Security model
 
-## CLI & Configuration Reference
+- **Isolation:** a fresh Wasmtime store per run, per command, and per subagent, each with bounded memory and a deadline.
+- **Filesystem:** only `/work` and mounts you add, opened through `cap-primitives`. Paths cannot escape with `..` or symlinks.
+- **Network:** no sockets in the guest. HTTP `fetch()` from `js.wasm` is denied unless you configure `[[http]]` rules. Allowed requests resolve DNS on the host, refuse private, loopback, link-local, CGNAT, and metadata addresses, pin the resolved IP, and re-check every redirect.
+- **Credentials:** model keys, MCP tokens, and Git tokens live on the host and are attached there. They are never written into guest memory or session state.
+- **Processes:** none. Every command is a registered `.wasm` component; there is no host `exec`, and Git hooks never run.
+- **Policy:** every tool call, including calls made from Code Mode scripts, passes the host policy hook first.
 
-### Key CLI Flags (`molecule run` & `molecule chat`)
+### How density stays low
+
+- **Shared code, isolated state.** The component set is compiled and mapped once per host. Each run allocates only its own linear memory and `/work` handle.
+- **Sessions are bytes.** At the end of a turn the conversation serializes to a compact blob (`outcome.session`). Nothing stays parked in memory, and the next turn can resume on any host.
+- **Lazy subagents.** A queued subagent gets no Wasmtime store until it takes a `max_concurrency` slot.
+- **Host-wide MCP.** Connections, tool lists, and skill caches are shared across every session on the host.
+
+The full design is in [`docs/specs/2026-10-13-molecule-design.md`](docs/specs/2026-10-13-molecule-design.md).
+
+## What's in the box
+
+- **Commands (`commands/`):** `bash` (brush), `coreutils` (uutils), `rg` (ripgrep), `jq`, `git` (libgit2 with allowlisted smart HTTP), `python3` (CPython, standard library), `sqlite3`, and `js`/`bun`/`node`/`tool` (StarlingMonkey with TypeScript stripping). Each recipe has its own README.
+- **Context management:** at 60% of the context window, bulky tool outputs in the middle of the conversation are replaced with stubs, and the full output is written to `/work/.molecule/tool-outputs/` so the agent can `rg` it back. At 85%, older turns fold into a bounded summary while recent turns stay verbatim.
+- **Subagents (`task` tool):** isolated child runs with `max_depth` and `max_concurrency` limits and a `shared`, `read-only`, or empty `scratch` workspace. Child token usage rolls up to the parent, and canceling a parent cancels its children.
+- **Background jobs:** long-running commands, services with a readiness regex (`ready-log`), and background subagents can outlive a turn while staying bound to the session.
+- **Structured answers and plans:** optional JSON Schema `answer_schema` with a validation retry, and an `update_plan` tool (`--plan`).
+- **HTTP egress rules (`[[http]]`):** direct allowlists by host, method, and path, plus virtual routes (`[[http.routes]]`) where the host injects the credential.
+
+## The REPL (`molecule chat`)
+
+`molecule chat` is modeled on `mini-swe-agent`'s terminal loop: one persistent multi-turn session with three modes you can switch between at any prompt.
+
+- **Confirm** (`/c`, the default on a TTY): read-only tools (`read_file`, `glob`, `grep`, `update_plan`, `mcp__molecule__search_tools`) and anything matching `[agent] auto_approve` run without asking. Mutating calls pause. Press **Enter** or **`y`** to approve, or type any text to reject the call and send that text to the model as feedback.
+- **YOLO** (`/y`, `-y`, `--yolo`): run every tool call without asking.
+- **Human** (`/u`, or `!<cmd>` for one command): you type commands into the same sandboxed `bash.wasm` the agent uses, over `/work`. Your host shell is never touched.
+
+| Command | Action |
+|---|---|
+| `/c`, `/confirm` | Switch to confirm mode |
+| `/y`, `/yolo` | Switch to YOLO mode |
+| `/u`, `/human` | Open the sandboxed shell over `/work` |
+| `!<cmd>` | Run one command in the sandbox (for example `!python3 -m unittest`) |
+| `/mode` | Print the current mode |
+| `/usage`, `/cost` | Show turns, tokens, and estimated cost so far |
+| `/save [FILE]` | Save the trajectory JSON |
+| `/clear` | Reset the conversation |
+| `/exit`, `/quit`, `/q` | Exit and stop the session's background jobs |
+| `/help` | List these commands |
+
+## MCP and Code Mode
+
+MCP runs on the **host** in `crates/molecule-mcp`, not inside WebAssembly. Tokens, connection pools, and caches never cross into the guest. Agents reach MCP servers only through the `molecule:tools` interface.
+
+### Code Mode
+
+When `js.wasm` is loaded and MCP servers are configured, the agent gets `mcp__molecule__code_mode`. The model writes TypeScript that calls MCP tools as functions, and the script runs in an isolated StarlingMonkey instance:
+
+```ts
+const issues = await mcp.github.list_issues({ repo: "org/app", state: "open" });
+const urgent = issues.filter((i: { labels: string[] }) => i.labels.includes("p0"));
+for (const issue of urgent) {
+  await mcp.slack.post_message({ channel: "#ops", text: `P0: ${issue.title}` });
+}
+console.log(`Escalated ${urgent.length} P0 issues`);
+```
+
+Each `mcp.<server>.<tool>(args)` call goes back to the host, through the policy hook (confirm mode, allowlists, approvals), and out to the MCP server. A multi-step tool chain becomes one model turn, and intermediate payloads stay out of the context window.
+
+### Protocol support
+
+`molecule-mcp` is a Streamable HTTP client for MCP `2025-11-25` and `2026-07-28`.
+
+| Capability | Spec / SEP | What Molecule implements |
+|---|---|---|
+| **Transport and auth** | MCP `2025-11-25` / `2026-07-28` | Streamable HTTP (`rmcp`), host-injected headers from `token_env`, W3C `traceparent` propagation, idle connection reaping |
+| **Caching and invalidation** | `2026-07-28` cache hints + `subscriptions/listen` | Shared LRU `McpToolCache` honoring `ttlMs` and `cacheScope: "private"`, stale-while-revalidate refresh, deduplicated `tools/list_changed` invalidation |
+| **Lazy tool discovery** | Built in | Up to 32 tools per server and 64 in total are exposed directly as `mcp__<server>__<tool>`; the rest sit behind `mcp__molecule__search_tools` (description capped at 24K characters, with `<prefix>_* (N)` summaries) and `mcp__molecule__call_tool` |
+| **Rich outputs and schemas** | `2025-11-25` / `2026-07-28` | Multimodal `ContentBlock` (`text`, `image`, `audio`, `resource_link`, embedded `resource`), `structuredContent`, `_meta`, `outputSchema`, and tool `annotations` |
+| **Write safety** | Tool annotations | Reads run in parallel; calls annotated `readOnlyHint == false` are serialized in FIFO order |
+| **Long-running Tasks** | SEP-2663 (`io.modelcontextprotocol/tasks`) | `tasks/get` polling with progress streaming and cancellation |
+| **MRTR and elicitation** | SEP-2322 | Answers `roots/list` inside the loop; pauses on form or URL elicitation, prompts in `molecule chat`, and resumes via `resume_pending_mrtr` |
+| **Events** | SEP-3415 (`io.modelcontextprotocol/events`) | `mcp__molecule__mcp_events` (`list`, `poll`, `subscribe`, `drain`) backed by a bounded `McpEventHub` |
+| **Skills** | SEP-2640 (`io.modelcontextprotocol/skills`) | `mcp__molecule__mcp_skills` (`list`, `get`, `materialize`) with a SHA-256 verified `McpSkillCache`, written under `/skills/mcp/<server>/<skill>/` without shadowing local skills |
+| **Resources and prompts** | Core MCP | Capability-gated `mcp__molecule__mcp_resources` and `mcp__molecule__mcp_prompts` |
+
+## Reference
+
+<details>
+<summary><strong>CLI flags</strong> (<code>molecule run</code> and <code>molecule chat</code>)</summary>
 
 | Flag | Purpose |
 |---|---|
 | `-C`, `--workspace DIR` | Directory mounted at `/work` (default: current directory) |
 | `-c`, `--continue` | Continue the latest saved session for this workspace |
 | `-r`, `--resume ID` | Resume a specific session (`molecule sessions` lists them) |
-| `--ephemeral` / `--session FILE` | Disable session persistence, or store state in an explicit file |
+| `--ephemeral` / `--session FILE` | Save no session, or keep state in an explicit file |
 | `--model URL` / `--model-name NAME` | Model endpoint base URL and model name |
 | `--api openai\|anthropic` | Wire dialect |
 | `--api-key-env VAR` | Host environment variable holding the API key |
-| `--action-space tools\|bash` | File tools + bash (`tools`), or bash only (`bash`) |
-| `--mode confirm\|yolo`, `-y`/`--yolo`, `--confirm` | Execution confirmation mode |
+| `--action-space tools\|bash` | File tools plus bash (`tools`), or bash only (`bash`) |
+| `--mode confirm\|yolo`, `-y`/`--yolo`, `--confirm` | Confirmation mode |
 | `--max-turns N`, `--timeout SECS`, `--context-window N` | Step, deadline, and context bounds |
-| `--cost-limit USD` | Cancel once estimated token spend reaches `USD` |
+| `--cost-limit USD` | Cancel once estimated spend reaches `USD` |
 | `--system-prompt TEXT` / `--system-prompt-file FILE` | Override the default system prompt |
-| `--plan` | Enable the agent's `update_plan` tool |
+| `--plan` | Enable the `update_plan` tool |
 | `--reasoning-effort LEVEL` | Reasoning effort hint (`low`, `medium`, `high`) |
-| `--mount HOST:GUEST[:ro\|rw]` | Attach extra host directories (repeatable; defaults to `ro`) |
+| `--mount HOST:GUEST[:ro\|rw]` | Mount an extra host directory (repeatable; default `ro`) |
 | `--skills DIR` | Mount a skills directory read-only at `/skills` |
-| `-o`, `--output FILE` | Write structured trajectory JSON (`events`, `usage`, `cost_usd`, `answer`) |
-| `--json` (`run` only) / `-q`, `--quiet` | NDJSON stderr + JSON stdout summary, or final answer only |
-| `--components DIR` / `--config FILE` | Override component directory or TOML config path |
+| `-o`, `--output FILE` | Write the trajectory JSON (`events`, `usage`, `cost_usd`, `answer`) |
+| `--json` (`run` only) / `-q`, `--quiet` | NDJSON on stderr plus a JSON summary on stdout, or the final answer only |
+| `--components DIR` / `--config FILE` | Override the component directory or config path |
 
-### Full `config.toml` Example
+</details>
 
-Loaded from `--config FILE` or `$XDG_CONFIG_HOME/molecule/config.toml` (`~/.config/molecule/config.toml`). CLI flags override file settings.
+<details>
+<summary><strong>Full <code>config.toml</code> example</strong></summary>
+
+Loaded from `--config FILE` or `$XDG_CONFIG_HOME/molecule/config.toml` (`~/.config/molecule/config.toml`). CLI flags override the file.
 
 ```toml
 components = "~/.local/share/molecule/components"
@@ -290,12 +291,12 @@ action_space = "tools"
 
 [model]
 url = "https://api.anthropic.com"
-name = "claude-sonnet-4-5"
+name = "claude-sonnet-5-5"
 api = "anthropic"
-# Supply the key via an env var OR a shell command (like apiKeyHelper / macOS Keychain):
+# Supply the key through an env var OR a shell command (for example macOS Keychain):
 api_key_env = "ANTHROPIC_API_KEY"
 # api_key_command = "security find-generic-password -w -s molecule-api-key"
-# Optional USD pricing overrides per 1M tokens for --cost-limit and /usage:
+# Optional USD prices per 1M tokens, used by --cost-limit and /usage:
 # input_cost_per_mtok = 3.0
 # output_cost_per_mtok = 15.0
 
@@ -316,12 +317,12 @@ memory_mb = 1024
 max_depth = 2
 max_concurrency = 4
 
-# Allowlisted Git remotes (absent = deny all remote git operations)
+# Allowlisted Git remotes (absent = all remote Git operations are denied)
 [[git.remotes]]
 url = "https://github.com/my-org/"
 token_env = "GITHUB_TOKEN"
 
-# Optional host-mediated HTTP egress for js.wasm (absent = deny all fetch() calls)
+# Host-mediated HTTP egress for js.wasm (absent = all fetch() calls are denied)
 [[http.direct]]
 host = "api.github.com"
 methods = ["GET"]
@@ -346,17 +347,21 @@ token_env = "DOCS_MCP_TOKEN"
 tools = ["search_*", "get_doc"]
 ```
 
-**XDG state & cache paths:**
+</details>
+
+<details>
+<summary><strong>Where state lives</strong></summary>
+
 - Config: `$XDG_CONFIG_HOME/molecule/config.toml`
 - Components: `$XDG_DATA_HOME/molecule/components`
-- Compiled `.cwasm` cache: `$XDG_CACHE_HOME/molecule/compiled` (SHA-256 keyed; always safe to delete)
-- Workspace sessions & trajectories: `$XDG_STATE_HOME/molecule/{sessions,trajectories}` (never written inside `/work`, never store credentials)
+- Compiled `.cwasm` cache: `$XDG_CACHE_HOME/molecule/compiled` (keyed by SHA-256; safe to delete)
+- Sessions and trajectories: `$XDG_STATE_HOME/molecule/{sessions,trajectories}` (never written inside `/work`, never contain credentials)
 
----
+</details>
 
-## Embedding Molecule in Rust
+## Embedding in Rust
 
-Embed Molecule in your own CLI, IDE, or multi-tenant server by combining `molecule-host` and `molecule-mcp`:
+Use `molecule-host` and `molecule-mcp` to run agents inside your own CLI, IDE, or multi-tenant server:
 
 ```rust
 use std::path::PathBuf;
@@ -374,114 +379,108 @@ use molecule_mcp::{
     McpScope, McpToolCache, McpToolProvider, SharedMcpTools, StaticServerSource,
 };
 
-# async fn example(model_provider: Arc<dyn molecule_host::hooks::ModelProvider>) -> anyhow::Result<()> {
-let components_dir = PathBuf::from("target/components");
-let registry = Registry::load_cached(&components_dir, None)?;
-let agent_bytes = std::fs::read(components_dir.join("molecule-agent.wasm"))?;
+async fn example(model_provider: Arc<dyn molecule_host::hooks::ModelProvider>) -> anyhow::Result<()> {
+    let components_dir = PathBuf::from("target/components");
+    let registry = Registry::load_cached(&components_dir, None)?;
+    let agent_bytes = std::fs::read(components_dir.join("molecule-agent.wasm"))?;
 
-// Optional: attach Streamable HTTP MCP servers with shared caching
-let mcp = Arc::new(McpToolProvider::new(
-    Arc::new(StaticServerSource::new(vec![/* McpServerConfig { ... } */])),
-    McpScope::new("tenant-a/agent-1"),
-    Arc::new(McpToolCache::default()),
-));
+    // Optional: attach Streamable HTTP MCP servers with shared caching
+    let mcp = Arc::new(McpToolProvider::new(
+        Arc::new(StaticServerSource::new(vec![/* McpServerConfig { ... } */])),
+        McpScope::new("tenant-a/agent-1"),
+        Arc::new(McpToolCache::default()),
+    ));
 
-let host = Host::new(
-    HostConfig::new(registry)
-        .limits(Limits {
-            epoch_deadline: Duration::from_secs(300),
-            memory_bytes: 512 * 1024 * 1024,
-        })
-        .model_provider(model_provider)
-        .tool_provider(Arc::new(SharedMcpTools(mcp)))
-        .spawn_policy(SpawnPolicy {
-            max_depth: 2,
-            max_concurrency: 4,
-        }),
-);
+    let host = Host::new(
+        HostConfig::new(registry)
+            .limits(Limits {
+                epoch_deadline: Duration::from_secs(300),
+                memory_bytes: 512 * 1024 * 1024,
+            })
+            .model_provider(model_provider)
+            .tool_provider(Arc::new(SharedMcpTools(mcp)))
+            .spawn_policy(SpawnPolicy {
+                max_depth: 2,
+                max_concurrency: 4,
+            }),
+    );
 
-let workspace = Workspace::new(PathBuf::from("./repo"), WorkspaceMode::ReadWrite);
-let outcome = host
-    .run_agent(
-        &agent_bytes,
-        workspace,
-        RunRequest {
-            input: "Summarize the architecture of this repo.".into(),
-            config: AgentConfig {
-                system_prompt: "You are a concise engineering assistant.".into(),
-                action_space: ActionSpace::Tools,
-                limits: AgentLimits {
-                    max_turns: 20,
-                    deadline_ms: 300_000,
-                    context_window: 200_000,
-                    spawn_depth_remaining: 2,
-                    spawn_max_concurrency: 4,
+    let workspace = Workspace::new(PathBuf::from("./repo"), WorkspaceMode::ReadWrite);
+    let outcome = host
+        .run_agent(
+            &agent_bytes,
+            workspace,
+            RunRequest {
+                input: "Summarize the architecture of this repo.".into(),
+                config: AgentConfig {
+                    system_prompt: "You are a concise engineering assistant.".into(),
+                    action_space: ActionSpace::Tools,
+                    limits: AgentLimits {
+                        max_turns: 20,
+                        deadline_ms: 300_000,
+                        context_window: 200_000,
+                        spawn_depth_remaining: 2,
+                        spawn_max_concurrency: 4,
+                    },
+                    answer_schema: None,
+                    plan: true,
+                    reasoning_effort: None,
                 },
-                answer_schema: None,
-                plan: true,
-                reasoning_effort: None,
+                session: None, // pass `Some(outcome.session)` on the next turn to resume
             },
-            session: None, // pass `Some(outcome.session)` on the next turn to resume
-        },
-    )
-    .join()
-    .await?;
+        )
+        .join()
+        .await?;
 
-println!("{}", outcome.answer);
-# Ok(())
-# }
+    println!("{}", outcome.answer);
+    Ok(())
+}
 ```
 
-- **Custom server discovery & interception:** Implement `molecule_mcp::ServerSource` for live credential rotation / per-request tool filtering, and `molecule_mcp::CallInterceptor` for host-side file brokering or custom middleware.
-- **Session-owned background jobs:** Attach `molecule_host::jobs::SessionJobs::new()` via `HostConfig::jobs(...)` so background bash commands, readiness-checked services, and subagents survive individual turns.
-- **wasmCloud embedding:** Use `molecule-wasmcloud::MoleculePlugin::new(HostConfig)` with `wash-runtime`'s `HostBuilder::with_plugin` to deploy Molecule agent components on wasmCloud host groups.
-
----
+- **Your own server discovery and middleware:** implement `molecule_mcp::ServerSource` for credential rotation or per-request tool filtering, and `molecule_mcp::CallInterceptor` for host-side file brokering or custom middleware.
+- **Background jobs:** attach `molecule_host::jobs::SessionJobs::new()` with `HostConfig::jobs(...)` so background commands, services, and subagents outlive a single turn.
+- **wasmCloud:** `molecule-wasmcloud::MoleculePlugin::new(HostConfig)` plugs into `wash-runtime`'s `HostBuilder::with_plugin` to run Molecule agents on wasmCloud hosts.
 
 ## Performance
 
-Measured on Linux x86_64 (`AMD Ryzen 9 9950X`, 4 vCPU, Wasmtime 48.0.3, release build, warm `.cwasm` cache) — full methodology and reproduction steps in [`docs/perf/results.md`](docs/perf/results.md):
+Measured on Linux x86_64 (AMD Ryzen 9 9950X, 4 vCPUs under KVM, Wasmtime 48.0.3), release build, warm `.cwasm` cache, mock model:
 
-| Benchmark | Measured p50 |
+| Benchmark | Measured |
 |---|---|
-| Agent run start | `2.39 ms` |
-| Command spawn (`true` / `echo`) | `0.31 ms` |
-| `python3 -c "print('ready')"` | `1.33 ms` |
-| Subagent start (parent → first child event) | `2.61 ms` |
-| `git log` / `git diff` / `git status` (Wasm libgit2) | `14.32 ms` / `20.44 ms` / `24.08 ms` |
-| Idle host memory (full component registry loaded) | `178.49 MiB RSS` |
-| **100 concurrent active agents** (parked mid-turn, warm cache) | **`204.11 MiB RSS`** (`123 ms` to start all 100) |
-| **1,000 concurrent active agents** (parked mid-turn, warm cache) | **`561.38 MiB RSS`** (`~0.39 MiB/agent`, `1.40 s` to start all 1,000) |
+| Agent run start | `2.39 ms` p50 |
+| Command spawn (`true` / `echo`) | `0.31 ms` p50 |
+| `python3 -c "print('ready')"` | `1.33 ms` p50 |
+| Subagent start (parent to first child event) | `2.61 ms` p50 |
+| `git log` / `git diff` / `git status` (libgit2 in Wasm) | `14.32 ms` / `20.44 ms` / `24.08 ms` p50 |
+| Idle host, full component set loaded | `178.49 MiB` RSS |
+| 100 agents waiting on the model | `204.11 MiB` RSS (`123 ms` to start all 100) |
+| 1,000 agents waiting on the model | `561.38 MiB` RSS (`~0.39 MiB` per agent, `1.40 s` to start all 1,000) |
 
-Reproduce the concurrent density curve yourself (zero LLM tokens — uses an in-process mock model):
+The latency rows and the idle figure are documented, with method and machine details, in [`docs/perf/results.md`](docs/perf/results.md). That document also records one missed target: idle host memory was meant to stay under 100 MiB.
+
+The concurrent-agent rows come from the `density-memory` example, which you can run yourself. It uses an in-process mock model, so it makes no API calls:
 
 ```sh
 cargo run -p molecule-host --release --example density-memory
 ```
 
-*(Note: concurrent RSS measures `molecule-agent.wasm` stores instantiated and parked mid-turn awaiting model I/O; active `python3.wasm`/`js.wasm` child commands temporarily allocate additional linear memory while executing and release it on exit.)*
-
----
-
-## Repository Layout
+## Repository layout
 
 ```
 wit/                   WIT interface packages (agent, model, process, tools, policy, git)
 crates/
   molecule/            Agent SDK (ReAct loop, compaction, brush shell, tools, skills)
   molecule-host/       Wasmtime host runtime, sandboxing, jobs, HTTP egress
-  molecule-mcp/        Host-side MCP 2025-11-25 + 2026-07-28 client & JS Code Mode
-  molecule-cli/        Standalone CLI (`molecule chat`, `run`, `sessions`, `config`)
+  molecule-mcp/        Host-side MCP client and JS Code Mode
+  molecule-cli/        The `molecule` CLI (`chat`, `run`, `sessions`, `components`, `config`)
   molecule-wasmcloud/  wash-runtime plugin
 agents/
-  molecule-agent/      Stock general-purpose Wasm agent component
-commands/              Build recipes for Wasm commands (bash, git, coreutils, rg, jq, python3, sqlite3, js)
-docs/specs/            Architecture & design specifications
+  molecule-agent/      The stock general-purpose agent component
+commands/              Build recipes for the Wasm commands (bash, git, coreutils, rg, jq, python3, sqlite3, js)
+docs/specs/            Design specification
 docs/perf/             Benchmarks and measured results
 spikes/                Throwaway feasibility prototypes
 ```
-
----
 
 ## License
 
@@ -492,4 +491,4 @@ Dual-licensed under either of:
 
 at your option.
 
-Command components bundle third-party open-source software under their respective licenses: libgit2 (GPLv2 with linking exception), uutils & brush (MIT), ripgrep (MIT/Unlicense), CPython (PSF), SQLite (Public Domain), and StarlingMonkey/SpiderMonkey (Apache-2.0/MPL-2.0). Each component's build recipe records its pinned upstream source and license.
+Command components bundle third-party open-source software under their own licenses: libgit2 (GPLv2 with linking exception), uutils and brush (MIT), ripgrep (MIT/Unlicense), CPython (PSF), SQLite (public domain), and StarlingMonkey/SpiderMonkey (Apache-2.0/MPL-2.0). Each recipe records its pinned upstream source and license.
