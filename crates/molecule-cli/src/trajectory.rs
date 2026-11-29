@@ -3,11 +3,11 @@
 
 use std::io::{IsTerminal as _, Write as _};
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-use molecule_host::hooks::{Event, EventSink, Status};
+use molecule_host::hooks::{DeltaKind, Event, EventSink, Status};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -75,6 +75,8 @@ pub struct CliEventSink {
     format: OutputFormat,
     use_color: bool,
     open_block: AtomicI64,
+    streamed_text: AtomicBool,
+    streamed_reasoning: AtomicBool,
     started_instant: Instant,
     started_at: String,
     cost: Arc<CostTracker>,
@@ -87,6 +89,8 @@ impl CliEventSink {
             format,
             use_color: format == OutputFormat::Pretty && std::io::stderr().is_terminal(),
             open_block: AtomicI64::new(-1),
+            streamed_text: AtomicBool::new(false),
+            streamed_reasoning: AtomicBool::new(false),
             started_instant: Instant::now(),
             started_at: crate::sessions::utc_stamp(SystemTime::now()),
             cost,
@@ -122,6 +126,43 @@ impl CliEventSink {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(entry);
+    }
+
+    /// Records token usage directly from a completed model step (invoked by
+    /// `MeteredModelProvider`), enforcing `--cost-limit` immediately between
+    /// turns even when the guest does not emit `Event::Usage`.
+    pub fn record_model_usage(&self, input_tokens: u64, output_tokens: u64) {
+        let exceeded = self.cost.record(input_tokens, output_tokens);
+        let snap = self.cost.snapshot();
+        self.record_entry(
+            "root",
+            "usage",
+            json!({
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_cost_usd": snap.cost_usd,
+            }),
+        );
+        if self.format == OutputFormat::Pretty {
+            self.break_line();
+            let cost_part = if snap.cost_usd > 0.0 {
+                format!(" (${:.4} total)", snap.cost_usd)
+            } else {
+                String::new()
+            };
+            if self.use_color {
+                self.write_stderr(&format!(
+                    "\x1b[2musage: {input_tokens} in, {output_tokens} out{cost_part}\x1b[0m\n"
+                ));
+            } else {
+                self.write_stderr(&format!(
+                    "usage: {input_tokens} in, {output_tokens} out{cost_part}\n"
+                ));
+            }
+            if let Some(reason) = exceeded {
+                self.write_stderr(&format!("[limit] {reason}\n"));
+            }
+        }
     }
 
     /// Builds the final [`TrajectoryFile`] snapshot.
@@ -184,28 +225,56 @@ impl EventSink for CliEventSink {
         match event {
             Event::Delta(d) => {
                 if self.format == OutputFormat::Pretty {
-                    let block = i64::from(d.block);
-                    if self.open_block.swap(block, Ordering::Relaxed) != block && block != -1 {
-                        self.write_stderr("\n");
+                    match d.kind {
+                        DeltaKind::Text => {
+                            let block = i64::from(d.block);
+                            if self.open_block.swap(block, Ordering::Relaxed) != block
+                                && block != -1
+                            {
+                                self.write_stderr("\n");
+                            }
+                            self.streamed_text.store(true, Ordering::Relaxed);
+                            self.write_stderr(&d.text);
+                        }
+                        DeltaKind::Reasoning => {
+                            let block = i64::from(d.block);
+                            if self.open_block.swap(block, Ordering::Relaxed) != block
+                                && block != -1
+                            {
+                                self.write_stderr("\n");
+                            }
+                            self.streamed_reasoning.store(true, Ordering::Relaxed);
+                            if self.use_color {
+                                self.write_stderr(&format!("\x1b[2m{}\x1b[0m", d.text));
+                            } else {
+                                self.write_stderr(&d.text);
+                            }
+                        }
+                        DeltaKind::ToolArgs | DeltaKind::ToolOutput => {}
                     }
-                    self.write_stderr(&d.text);
                 }
             }
             Event::Text(t) => {
                 self.record_entry(path, "text", json!({ "text": t.text }));
                 if self.format == OutputFormat::Pretty {
+                    let already = self.streamed_text.swap(false, Ordering::Relaxed);
                     self.break_line();
-                    self.write_stderr(&format!("{}\n", t.text));
+                    if !already {
+                        self.write_stderr(&format!("{}\n", t.text));
+                    }
                 }
             }
             Event::Reasoning(t) => {
                 self.record_entry(path, "reasoning", json!({ "text": t.text }));
                 if self.format == OutputFormat::Pretty {
+                    let already = self.streamed_reasoning.swap(false, Ordering::Relaxed);
                     self.break_line();
-                    if self.use_color {
-                        self.write_stderr(&format!("\x1b[2mreasoning: {}\x1b[0m\n", t.text));
-                    } else {
-                        self.write_stderr(&format!("reasoning: {}\n", t.text));
+                    if !already {
+                        if self.use_color {
+                            self.write_stderr(&format!("\x1b[2mreasoning: {}\x1b[0m\n", t.text));
+                        } else {
+                            self.write_stderr(&format!("reasoning: {}\n", t.text));
+                        }
                     }
                 }
             }
@@ -261,39 +330,7 @@ impl EventSink for CliEventSink {
                 }
             }
             Event::Usage(u) => {
-                let exceeded = self.cost.record(u.input_tokens, u.output_tokens);
-                let snap = self.cost.snapshot();
-                self.record_entry(
-                    path,
-                    "usage",
-                    json!({
-                        "input_tokens": u.input_tokens,
-                        "output_tokens": u.output_tokens,
-                        "total_cost_usd": snap.cost_usd,
-                    }),
-                );
-                if self.format == OutputFormat::Pretty {
-                    self.break_line();
-                    let cost_part = if snap.cost_usd > 0.0 {
-                        format!(" (${:.4} total)", snap.cost_usd)
-                    } else {
-                        String::new()
-                    };
-                    if self.use_color {
-                        self.write_stderr(&format!(
-                            "\x1b[2musage: {} in, {} out{cost_part}\x1b[0m\n",
-                            u.input_tokens, u.output_tokens
-                        ));
-                    } else {
-                        self.write_stderr(&format!(
-                            "usage: {} in, {} out{cost_part}\n",
-                            u.input_tokens, u.output_tokens
-                        ));
-                    }
-                    if let Some(reason) = exceeded {
-                        self.write_stderr(&format!("[limit] {reason}\n"));
-                    }
-                }
+                self.record_model_usage(u.input_tokens, u.output_tokens);
             }
             Event::Checkpoint(_) => {}
         }

@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use molecule_host::hooks::{
-    ActionSpace, AgentConfig, AgentLimits, CommandCapabilities, ControlSource, EventSink,
-    GitRemote, HostConfig, PolicyHook, RunRequest, SessionStore, SpawnPolicy, Status,
+    ActionSpace, AgentConfig, AgentLimits, ChatRequest, CommandCapabilities, Completion,
+    ControlSource, EventSink, GitRemote, HostConfig, ModelCompletionStream, ModelDelta,
+    ModelProvider, PolicyHook, RunRequest, SessionStore, SpawnPolicy, Status,
 };
 use molecule_host::http::{DefaultHttpHandler, HttpHandler};
 use molecule_host::jobs::SessionJobs;
@@ -604,18 +605,21 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
     };
 
     let has_mcp = !mcp_servers.servers.is_empty();
+    // `js.wasm` statically imports `molecule:tools/call` and
+    // `wasi:http/outgoing-handler`. Link both unconditionally in the CLI
+    // embedder while keeping runtime access fail-closed (`DefaultHttpHandler`
+    // denies all egress when `[[http]]` is omitted; `tool_provider: None`
+    // exposes zero tools when `[[mcp]]` is omitted).
     let mut command_caps: HashMap<String, CommandCapabilities> = HashMap::new();
-    if has_mcp || has_http {
-        for cmd in ["js", "bun", "node", "tool"] {
-            command_caps.insert(
-                cmd.to_owned(),
-                CommandCapabilities {
-                    tools_call: has_mcp,
-                    http_outgoing: has_http,
-                    ..CommandCapabilities::default()
-                },
-            );
-        }
+    for cmd in ["js", "bun", "node", "tool"] {
+        command_caps.insert(
+            cmd.to_owned(),
+            CommandCapabilities {
+                tools_call: true,
+                http_outgoing: true,
+                ..CommandCapabilities::default()
+            },
+        );
     }
 
     let pending_mrtr: Arc<Mutex<Option<PendingMrtr>>> = Arc::new(Mutex::new(None));
@@ -656,9 +660,13 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
         human.clone(),
     )?);
 
+    let metered_provider: Arc<dyn ModelProvider> = Arc::new(MeteredModelProvider {
+        inner: provider,
+        sink: sink.clone(),
+    });
     let mut config = HostConfig::new(registry.clone())
         .limits(limits)
-        .model_provider(provider)
+        .model_provider(metered_provider)
         .event_sink(sink.clone() as Arc<dyn EventSink>)
         .control_source(control.clone())
         .policy_hook(policy.clone())
@@ -1123,9 +1131,14 @@ async fn run_chat(args: &ChatArgs) -> anyhow::Result<()> {
                 )?;
             }
             if matches!(outcome.status, Status::Completed) && !outcome.answer.is_empty() {
-                let mut stdout = std::io::stdout().lock();
-                writeln!(stdout, "{}", outcome.answer)?;
-                stdout.flush()?;
+                // On an interactive TTY in Pretty mode, the answer was already
+                // streamed cleanly to the terminal; print to stdout when piped
+                // or in --quiet mode.
+                if format == OutputFormat::Quiet || !std::io::stdout().is_terminal() {
+                    let mut stdout = std::io::stdout().lock();
+                    writeln!(stdout, "{}", outcome.answer)?;
+                    stdout.flush()?;
+                }
             } else if !matches!(outcome.status, Status::Completed) {
                 eprintln!("turn ended: {}", status_text(&outcome.status));
             }
@@ -1501,5 +1514,48 @@ impl SessionStore for FileSessionStore {
 
     async fn save(&self, _conversation_id: &str, session: &[u8]) -> anyhow::Result<()> {
         self.save_latest(session)
+    }
+}
+
+/// Wraps a [`ModelProvider`] to record every completion's token usage directly
+/// into [`CliEventSink`] / [`CostTracker`] so `/usage`, `--cost-limit`, and
+/// trajectory usage work live on every model turn.
+struct MeteredModelProvider {
+    inner: Arc<dyn ModelProvider>,
+    sink: Arc<CliEventSink>,
+}
+
+struct MeteredStream {
+    inner: Box<dyn ModelCompletionStream>,
+    sink: Arc<CliEventSink>,
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for MeteredModelProvider {
+    async fn complete(
+        &self,
+        request: ChatRequest,
+    ) -> anyhow::Result<Box<dyn ModelCompletionStream>> {
+        let inner = self.inner.complete(request).await?;
+        Ok(Box::new(MeteredStream {
+            inner,
+            sink: self.sink.clone(),
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelCompletionStream for MeteredStream {
+    async fn next_delta(&mut self) -> anyhow::Result<Option<ModelDelta>> {
+        self.inner.next_delta().await
+    }
+
+    async fn finish(&mut self) -> anyhow::Result<Completion> {
+        let completion = self.inner.finish().await?;
+        self.sink.record_model_usage(
+            completion.usage.input_tokens,
+            completion.usage.output_tokens,
+        );
+        Ok(completion)
     }
 }
