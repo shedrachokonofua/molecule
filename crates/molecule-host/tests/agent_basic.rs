@@ -845,3 +845,86 @@ async fn test_agent_file_tools_access_preopened_extra_mounts_with_wasi_perms() -
     assert!(!data.path().join("blocked.txt").exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn test_agent_read_file_returns_multimodal_image_block_to_model() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let work = tempfile::tempdir()?;
+    std::fs::create_dir_all(work.path().join("inputs"))?;
+    let jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+    std::fs::write(work.path().join("inputs/gem.jpg"), jpeg)?;
+    std::fs::write(work.path().join("inputs/fake.jpg"), "<html>not jpeg</html>")?;
+
+    let turn_call = |id: &str, path: &str| ScriptedTurn {
+        deltas: Vec::new(),
+        tool_calls: vec![ToolCall {
+            id: id.to_string(),
+            name: "read_file".to_string(),
+            args_json: format!(r#"{{"path":"{path}"}}"#),
+        }],
+        text: String::new(),
+        usage: molecule_host::hooks::Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+        },
+    };
+
+    let model = ScriptedModel::new(vec![
+        turn_call("read-gem", "inputs/gem.jpg"),
+        turn_call("read-fake", "inputs/fake.jpg"),
+        text_turn("saw the gem"),
+    ]);
+    let host = host_with(model.clone())?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(work.path()),
+            request("inspect image", ActionSpace::Tools),
+        )
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    let requests = model.requests();
+    let final_msgs = &requests.last().expect("final request").messages;
+
+    let gem_msg = final_msgs
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("read-gem"))
+        .expect("tool result message for gem.jpg");
+    assert!(
+        gem_msg.content.contains("image/jpeg"),
+        "{}",
+        gem_msg.content
+    );
+    assert!(
+        gem_msg.blocks.iter().any(|b| matches!(
+            b,
+            molecule_host::hooks::ContentBlock::Image(img)
+                if img.mime_type == "image/jpeg" && !img.data_base64.is_empty()
+        )),
+        "expected Image block for gem.jpg, got: {:?}",
+        gem_msg.blocks
+    );
+
+    let fake_msg = final_msgs
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("read-fake"))
+        .expect("tool result message for fake.jpg");
+    assert!(
+        fake_msg
+            .content
+            .contains("not a valid PNG, JPEG, GIF, or WebP image"),
+        "{}",
+        fake_msg.content
+    );
+    assert!(
+        fake_msg.blocks.is_empty(),
+        "mislabeled image must not attach blocks: {:?}",
+        fake_msg.blocks
+    );
+    Ok(())
+}

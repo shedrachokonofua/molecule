@@ -441,7 +441,9 @@ mod component {
             "jobs" => {
                 "Inspect or control session background jobs started by bash or task with run_in_background. Actions: list, status, output, wait, stop. Job ids survive across replies in this session."
             }
-            "read_file" => "Read a file in the workspace.",
+            "read_file" => {
+                "Read a file in the workspace or a mounted directory. Text files return their contents; images (PNG, JPEG, GIF, WebP) are returned so you can view them directly."
+            }
             "write_file" => "Create or overwrite a file in the workspace.",
             "edit_file" => "Replace exact text in a file. The old text must match once.",
             "glob" => "List files matching a glob pattern.",
@@ -754,21 +756,9 @@ mod component {
 
         fn invoke_rich(&mut self, call: &ToolCall) -> react::ToolResultData {
             if self.builtins.handles(&call.name) {
-                return match self
+                return self
                     .builtins
-                    .invoke_as(&call.id, &call.name, &call.args_json)
-                {
-                    Ok(text) => react::ToolResultData {
-                        text,
-                        blocks: Vec::new(),
-                        is_error: false,
-                    },
-                    Err(text) => react::ToolResultData {
-                        text,
-                        blocks: Vec::new(),
-                        is_error: true,
-                    },
-                };
+                    .invoke_rich(&call.id, &call.name, &call.args_json);
             }
             match tool_call::invoke(&call.name, &call.args_json) {
                 Ok(out) => react::ToolResultData {

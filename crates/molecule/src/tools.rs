@@ -276,6 +276,37 @@ pub struct Workspace {
     seen_agents_md: std::collections::HashSet<PathBuf>,
 }
 
+/// Maximum raw byte size `read_file` will load for an image file (20 MiB).
+pub const MAX_IMAGE_FILE_BYTES: usize = 20 * 1024 * 1024;
+
+fn image_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("png"),
+        "jpg" => Some("jpg"),
+        "jpeg" => Some("jpeg"),
+        "gif" => Some("gif"),
+        "webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+/// Sniffs magic-byte image headers so a mislabeled file never poisons model
+/// history as an invalid image block.
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 impl Workspace {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
@@ -517,6 +548,96 @@ impl Workspace {
             ))
         } else {
             Ok(content)
+        }
+    }
+
+    fn image_result(
+        &mut self,
+        path: &str,
+        full: &Path,
+        mime_type: &'static str,
+        bytes: &[u8],
+    ) -> crate::react::ToolResultData {
+        use base64::Engine as _;
+
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let summary = format!("[image: {path} ({mime_type}, {} bytes)]", bytes.len());
+        let text = match self.discover_scoped_agents_md(full) {
+            Some(scoped) => format!("{summary}\n\n{scoped}"),
+            None => summary,
+        };
+        crate::react::ToolResultData {
+            text: text.clone(),
+            blocks: vec![
+                crate::react::ContentBlock::Text(text),
+                crate::react::ContentBlock::Image {
+                    mime_type: mime_type.to_owned(),
+                    data_base64,
+                },
+            ],
+            is_error: false,
+        }
+    }
+
+    /// Reads a text or image file, returning a multimodal `ContentBlock::Image`
+    /// for magic-byte-verified PNG/JPEG/GIF/WebP files and plain text (recorded
+    /// in the read ledger) for UTF-8 files.
+    pub fn read_file_rich(&mut self, path: &str) -> Result<crate::react::ToolResultData, String> {
+        let full = self.resolve(path)?;
+        if let Some(ext) = image_extension(&full) {
+            if let Ok(meta) = std::fs::metadata(&full)
+                && meta.len() > MAX_IMAGE_FILE_BYTES as u64
+            {
+                return Err(format!(
+                    "read_file {}: image is {} bytes, exceeding the {MAX_IMAGE_FILE_BYTES}-byte limit",
+                    full.display(),
+                    meta.len()
+                ));
+            }
+            let bytes =
+                std::fs::read(&full).map_err(|e| format!("read_file {}: {e}", full.display()))?;
+            if bytes.len() > MAX_IMAGE_FILE_BYTES {
+                return Err(format!(
+                    "read_file {}: image is {} bytes, exceeding the {MAX_IMAGE_FILE_BYTES}-byte limit",
+                    full.display(),
+                    bytes.len()
+                ));
+            }
+            let Some(mime_type) = sniff_image_mime(&bytes) else {
+                return Err(format!(
+                    "read_file {}: file has .{ext} extension ({} bytes) but its bytes are not a valid PNG, JPEG, GIF, or WebP image",
+                    full.display(),
+                    bytes.len()
+                ));
+            };
+            return Ok(self.image_result(path, &full, mime_type, &bytes));
+        }
+
+        match std::fs::read_to_string(&full) {
+            Ok(content) => {
+                self.ledger.record_read(&full, &content);
+                let text = match self.discover_scoped_agents_md(&full) {
+                    Some(scoped) => format!("{content}\n\n{scoped}"),
+                    None => content,
+                };
+                Ok(crate::react::ToolResultData {
+                    text,
+                    blocks: Vec::new(),
+                    is_error: false,
+                })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                if let Ok(meta) = std::fs::metadata(&full)
+                    && meta.len() <= MAX_IMAGE_FILE_BYTES as u64
+                    && let Ok(bytes) = std::fs::read(&full)
+                    && bytes.len() <= MAX_IMAGE_FILE_BYTES
+                    && let Some(mime_type) = sniff_image_mime(&bytes)
+                {
+                    return Ok(self.image_result(path, &full, mime_type, &bytes));
+                }
+                Err(format!("read_file {}: {e}", full.display()))
+            }
+            Err(e) => Err(format!("read_file {}: {e}", full.display())),
         }
     }
 
@@ -1005,6 +1126,58 @@ impl Builtins {
     /// record an empty origin and are refused where an origin is required.
     pub fn invoke(&mut self, name: &str, args_json: &str) -> Result<String, String> {
         self.invoke_as("", name, args_json)
+    }
+
+    /// Runs built-in `name` with JSON `args_json`, returning multimodal content
+    /// blocks when supported (e.g. `read_file` on image files).
+    pub fn invoke_rich(
+        &mut self,
+        tool_call_id: &str,
+        name: &str,
+        args_json: &str,
+    ) -> crate::react::ToolResultData {
+        if name == READ_FILE
+            && self.handles(name)
+            && !(self.bash_only && self.host.commands().iter().any(|c| c == CAT))
+        {
+            let args: serde_json::Value = match serde_json::from_str(args_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    return crate::react::ToolResultData {
+                        text: format!("{name}: arguments are not valid JSON: {e}"),
+                        blocks: Vec::new(),
+                        is_error: true,
+                    };
+                }
+            };
+            let Some(path) = args.get("path").and_then(serde_json::Value::as_str) else {
+                return crate::react::ToolResultData {
+                    text: format!("{name}: missing string argument `path`"),
+                    blocks: Vec::new(),
+                    is_error: true,
+                };
+            };
+            return match self.files.read_file_rich(path) {
+                Ok(data) => data,
+                Err(text) => crate::react::ToolResultData {
+                    text,
+                    blocks: Vec::new(),
+                    is_error: true,
+                },
+            };
+        }
+        match self.invoke_as(tool_call_id, name, args_json) {
+            Ok(text) => crate::react::ToolResultData {
+                text,
+                blocks: Vec::new(),
+                is_error: false,
+            },
+            Err(text) => crate::react::ToolResultData {
+                text,
+                blocks: Vec::new(),
+                is_error: true,
+            },
+        }
     }
 
     /// Runs built-in `name` with JSON `args_json`, launched by tool call
@@ -1854,5 +2027,76 @@ mod builtin_dispatch_tests {
                 .unwrap_err()
                 .contains("read-only")
         );
+    }
+
+    #[test]
+    fn test_read_file_rich_returns_multimodal_image_and_refuses_mislabeled_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01";
+        let jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01";
+        let gif = b"GIF89a\x01\x00\x01\x00";
+        let webp = b"RIFF\x12\x00\x00\x00WEBPVP8 ";
+
+        std::fs::write(dir.path().join("photo.JPG"), jpg).unwrap();
+        std::fs::write(dir.path().join("png_as_jpg.jpg"), png).unwrap();
+        std::fs::write(dir.path().join("anim.gif"), gif).unwrap();
+        std::fs::write(dir.path().join("pic.webp"), webp).unwrap();
+        std::fs::write(
+            dir.path().join("mislabeled.jpg"),
+            "<html>not an image</html>",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("extensionless"), png).unwrap();
+        std::fs::write(dir.path().join("binary.bin"), [0xff, 0x00, 0xfe, 0x80]).unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hello world").unwrap();
+
+        let mut ws = Workspace::new(dir.path());
+
+        let jpg_res = ws.read_file_rich("photo.JPG").unwrap();
+        assert!(!jpg_res.is_error);
+        assert!(jpg_res.text.contains("image/jpeg"));
+        assert!(matches!(
+            jpg_res.blocks.as_slice(),
+            [
+                crate::react::ContentBlock::Text(_),
+                crate::react::ContentBlock::Image { mime_type, data_base64 }
+            ] if mime_type == "image/jpeg" && !data_base64.is_empty()
+        ));
+
+        // Magic bytes win over file extension.
+        let misext = ws.read_file_rich("png_as_jpg.jpg").unwrap();
+        assert!(matches!(
+            misext.blocks.as_slice(),
+            [
+                crate::react::ContentBlock::Text(_),
+                crate::react::ContentBlock::Image { mime_type, .. }
+            ] if mime_type == "image/png"
+        ));
+
+        // GIF and WebP sniff accurately.
+        let gif_res = ws.read_file_rich("anim.gif").unwrap();
+        assert!(gif_res.text.contains("image/gif"));
+        let webp_res = ws.read_file_rich("pic.webp").unwrap();
+        assert!(webp_res.text.contains("image/webp"));
+
+        // Mislabeled .jpg containing text must be refused rather than poisoning history.
+        let err = ws.read_file_rich("mislabeled.jpg").unwrap_err();
+        assert!(
+            err.contains("not a valid PNG, JPEG, GIF, or WebP image"),
+            "{err}"
+        );
+
+        // Extensionless valid PNG still resolves as an image via InvalidData fallback.
+        let extless = ws.read_file_rich("extensionless").unwrap();
+        assert!(extless.text.contains("image/png"));
+
+        // Non-image binary file still errors cleanly.
+        assert!(ws.read_file_rich("binary.bin").is_err());
+
+        // Plain UTF-8 text still returns text-only with no blocks and records in ledger.
+        let txt = ws.read_file_rich("note.txt").unwrap();
+        assert_eq!(txt.text, "hello world");
+        assert!(txt.blocks.is_empty());
+        ws.edit_file("note.txt", "hello", "hi").unwrap();
     }
 }
