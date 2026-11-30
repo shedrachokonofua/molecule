@@ -269,6 +269,7 @@ pub struct ExtraRoot {
 #[derive(Debug)]
 pub struct Workspace {
     root: PathBuf,
+    root_writable: bool,
     alias_root: Option<PathBuf>,
     extra_roots: Vec<ExtraRoot>,
     ledger: ReadLedger,
@@ -279,6 +280,7 @@ impl Workspace {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
+            root_writable: true,
             alias_root: None,
             extra_roots: Vec::new(),
             ledger: ReadLedger::new(),
@@ -286,19 +288,74 @@ impl Workspace {
         }
     }
 
+    /// Sets whether the primary workspace root (and its alias) permits writes.
+    pub fn with_writable(mut self, writable: bool) -> Self {
+        self.root_writable = writable;
+        self
+    }
+
     /// Registers an absolute alias (such as `/workspace`) that maps onto `self.root`.
     pub fn with_alias(mut self, alias: impl Into<PathBuf>) -> Self {
-        self.alias_root = Some(alias.into());
+        self.alias_root = Some(Self::normalize_lexical(&alias.into()));
         self
     }
 
     /// Registers an additional mounted root accessible via absolute paths.
     pub fn with_extra_root(mut self, root: impl Into<PathBuf>, writable: bool) -> Self {
-        self.extra_roots.push(ExtraRoot {
-            root: root.into(),
-            writable,
-        });
+        let normalized = Self::normalize_lexical(&root.into());
+        if let Some(existing) = self.extra_roots.iter_mut().find(|r| r.root == normalized) {
+            existing.writable = writable;
+        } else {
+            self.extra_roots.push(ExtraRoot {
+                root: normalized,
+                writable,
+            });
+        }
         self
+    }
+
+    /// Builds a `/work`-rooted workspace from the guest's WASI preopened
+    /// directories (`(guest_path, writable)`).
+    ///
+    /// - `/work` configures the primary workspace root's writability.
+    /// - `/workspace` is registered as the workspace alias onto `/work`.
+    /// - Every other absolute preopen (e.g. `/skills`, `/memory/<store>`,
+    ///   `/mnt/<name>`, `/data`) is registered as an extra root with its exact
+    ///   WASI writability, without probing or hardcoding parent directories.
+    /// - Relative `.`, empty paths, bare `/`, and any path containing `..` are
+    ///   ignored.
+    pub fn from_preopens(preopens: impl IntoIterator<Item = (String, bool)>) -> Self {
+        let mut ws = Self::new("/work");
+        for (raw_guest, writable) in preopens {
+            let trimmed = raw_guest.trim();
+            if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
+                continue;
+            }
+            let raw_path = Path::new(trimmed);
+            if raw_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                continue;
+            }
+            let mut normalized = PathBuf::from("/");
+            for component in raw_path.components() {
+                if let std::path::Component::Normal(part) = component {
+                    normalized.push(part);
+                }
+            }
+            if normalized == Path::new("/") {
+                continue;
+            }
+            if normalized == Path::new("/work") {
+                ws = ws.with_writable(writable);
+            } else if normalized == Path::new("/workspace") {
+                ws = ws.with_alias("/workspace");
+            } else {
+                ws = ws.with_extra_root(normalized, writable);
+            }
+        }
+        ws
     }
 
     pub fn root(&self) -> &Path {
@@ -335,18 +392,22 @@ impl Workspace {
                     self.root.join(rel)
                 };
                 self.refuse_symlinks_below(&self.root, &mapped, path)?;
-                return Ok((mapped, &self.root, true));
+                return Ok((mapped, &self.root, self.root_writable));
             }
         }
 
         // Check extra mounted roots (e.g. `/memory/main`, `/mnt/annas`, `/skills`).
+        // Pick the most specific matching mount when roots are nested.
         if raw.is_absolute() {
             let norm_raw = Self::normalize_lexical(raw);
-            for extra in &self.extra_roots {
-                if norm_raw.starts_with(&extra.root) {
-                    self.refuse_symlinks_below(&extra.root, &norm_raw, path)?;
-                    return Ok((norm_raw, &extra.root, extra.writable));
-                }
+            if let Some(extra) = self
+                .extra_roots
+                .iter()
+                .filter(|extra| norm_raw.starts_with(&extra.root))
+                .max_by_key(|extra| extra.root.components().count())
+            {
+                self.refuse_symlinks_below(&extra.root, &norm_raw, path)?;
+                return Ok((norm_raw, &extra.root, extra.writable));
             }
         }
 
@@ -356,7 +417,7 @@ impl Workspace {
             return Err(format!("path `{path}` is outside the workspace"));
         }
         self.refuse_symlinks_below(&self.root, &normalized, path)?;
-        Ok((normalized, &self.root, true))
+        Ok((normalized, &self.root, self.root_writable))
     }
 
     /// Resolves `path` under the root (or an allowed alias / extra root).
@@ -464,7 +525,9 @@ impl Workspace {
     /// unchanged since.
     pub fn write_file(&mut self, path: &str, content: &str) -> Result<String, String> {
         let full = self.resolve_writable(path)?;
-        if let Some(parent) = full.parent() {
+        if let Some(parent) = full.parent()
+            && !parent.is_dir()
+        {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("write_file {}: {e}", full.display()))?;
         }
@@ -1697,5 +1760,99 @@ mod builtin_dispatch_tests {
         ws.write_file(mem_path.to_str().unwrap(), "updated")
             .unwrap();
         assert_eq!(std::fs::read_to_string(&mem_path).unwrap(), "updated");
+    }
+
+    #[test]
+    fn test_from_preopens_discovers_nested_mounts_and_enforces_specificity() {
+        let ws = Workspace::from_preopens([
+            (".".to_owned(), true),
+            ("/".to_owned(), true),
+            ("../escape".to_owned(), true),
+            ("/work".to_owned(), true),
+            ("/workspace".to_owned(), true),
+            ("/skills".to_owned(), false),
+            ("/memory/personal-shdrch".to_owned(), true),
+            ("/memory/personal-shdrch/readonly".to_owned(), false),
+            ("/mnt/annas/".to_owned(), false),
+            ("data".to_owned(), false),
+        ]);
+
+        // /work and /workspace resolve to /work and are writable.
+        assert_eq!(
+            ws.resolve_writable("/workspace/file.txt").unwrap(),
+            PathBuf::from("/work/file.txt")
+        );
+
+        // Nested /memory/<store> works even though /memory itself is not preopened.
+        assert_eq!(
+            ws.resolve_writable("/memory/personal-shdrch/plans-2027.md")
+                .unwrap(),
+            PathBuf::from("/memory/personal-shdrch/plans-2027.md")
+        );
+        // More specific RO submount overrides outer RW mount.
+        assert!(
+            ws.resolve_writable("/memory/personal-shdrch/readonly/locked.md")
+                .unwrap_err()
+                .contains("read-only")
+        );
+        assert_eq!(
+            ws.resolve("/memory/personal-shdrch/readonly/locked.md")
+                .unwrap(),
+            PathBuf::from("/memory/personal-shdrch/readonly/locked.md")
+        );
+
+        // Unpreopened parent, sibling prefix collision, and traversal escapes are refused.
+        assert!(ws.resolve("/memory/other-store/secret.md").is_err());
+        assert!(
+            ws.resolve("/memory/personal-shdrch-evil/secret.md")
+                .is_err()
+        );
+        assert!(
+            ws.resolve("/memory/personal-shdrch/../other/secret.md")
+                .is_err()
+        );
+        assert!(ws.resolve("/etc/passwd").is_err());
+
+        // RO mounts (/mnt/annas, /skills, arbitrary /data) allow reads and refuse writes.
+        assert_eq!(
+            ws.resolve("/mnt/annas/book.epub").unwrap(),
+            PathBuf::from("/mnt/annas/book.epub")
+        );
+        assert!(
+            ws.resolve_writable("/mnt/annas/book.epub")
+                .unwrap_err()
+                .contains("read-only")
+        );
+        assert_eq!(
+            ws.resolve("/data/ref.json").unwrap(),
+            PathBuf::from("/data/ref.json")
+        );
+        assert!(
+            ws.resolve_writable("/data/ref.json")
+                .unwrap_err()
+                .contains("read-only")
+        );
+
+        // A read-only /work preopen rejects writes via both /work and /workspace.
+        let ro_ws = Workspace::from_preopens([
+            ("/work".to_owned(), false),
+            ("/workspace".to_owned(), false),
+        ]);
+        assert_eq!(
+            ro_ws.resolve("/workspace/a.txt").unwrap(),
+            PathBuf::from("/work/a.txt")
+        );
+        assert!(
+            ro_ws
+                .resolve_writable("/work/a.txt")
+                .unwrap_err()
+                .contains("read-only")
+        );
+        assert!(
+            ro_ws
+                .resolve_writable("/workspace/a.txt")
+                .unwrap_err()
+                .contains("read-only")
+        );
     }
 }

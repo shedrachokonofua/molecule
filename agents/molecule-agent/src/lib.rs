@@ -877,32 +877,20 @@ mod component {
         }
     }
 
-    /// The run's workspace, preopened by the host as `/work`, plus any
-    /// preopened alias (`/workspace`) or extra mounts (`/skills`, `/memory/*`,
-    /// `/mnt/*`).
+    /// The run's workspace derived directly from its WASI preopened directories
+    /// (`/work`, optional `/workspace` alias, and any extra mounts such as
+    /// `/skills`, `/memory/<store>`, `/mnt/<name>`, or `--mount` targets) with
+    /// each root's actual WASI writability (`MUTATE_DIRECTORY`).
     fn workspace() -> ::molecule::tools::Workspace {
-        let mut ws = ::molecule::tools::Workspace::new("/work");
-        if std::fs::metadata("/workspace").is_ok() {
-            ws = ws.with_alias("/workspace");
-        }
-        if std::fs::metadata("/skills").is_ok() {
-            ws = ws.with_extra_root("/skills", false);
-        }
-        if let Ok(entries) = std::fs::read_dir("/memory") {
-            for entry in entries.flatten() {
-                ws = ws.with_extra_root(entry.path(), true);
-            }
-        } else if std::fs::metadata("/memory").is_ok() {
-            ws = ws.with_extra_root("/memory", true);
-        }
-        if let Ok(entries) = std::fs::read_dir("/mnt") {
-            for entry in entries.flatten() {
-                ws = ws.with_extra_root(entry.path(), false);
-            }
-        } else if std::fs::metadata("/mnt").is_ok() {
-            ws = ws.with_extra_root("/mnt", false);
-        }
-        ws
+        use self::wasi::filesystem::{preopens, types::DescriptorFlags};
+
+        let entries = preopens::get_directories().into_iter().map(|(dir, guest)| {
+            let writable = dir
+                .get_flags()
+                .is_ok_and(|flags| flags.contains(DescriptorFlags::MUTATE_DIRECTORY));
+            (guest, writable)
+        });
+        ::molecule::tools::Workspace::from_preopens(entries)
     }
 
     struct WitPolicy;

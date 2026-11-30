@@ -2681,7 +2681,7 @@ fn mcp_code_mode_spec(names: &MetaToolNames) -> ToolSpec {
     ToolSpec {
         name: names.code_mode.clone(),
         title: Some("Code Mode (TypeScript/JS)".to_owned()),
-        description: "Run sandboxed TypeScript/JavaScript inside the Wasm JS runtime with `mcp.<server>.<tool>(args)` proxies, `tools.list()`, `tools.describe(name)`, `fetch()` (subject to host HTTP policy), and `/work` filesystem access. Ideal for chaining multiple MCP calls, filtering large results in code, and returning a compact summary.".to_owned(),
+        description: "Run sandboxed TypeScript/JavaScript inside the Wasm JS runtime with `mcp.<server>.<tool>(args)` proxies, `tools.list()`, `tools.describe(name)`, `fetch()` (subject to host HTTP policy), and Node/Bun-style `fs`/`path`/`os`/`process`/`Bun` globals (or `node:fs`, `node:fs/promises`, `node:path`, `node:os`, `node:url` imports; no `Deno` global) over `/work` and mounted dirs. Ideal for chaining multiple MCP calls, filtering large results in code, and returning a compact summary.".to_owned(),
         parameters_json: json!({
             "type": "object",
             "properties": {

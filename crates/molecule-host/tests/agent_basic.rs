@@ -699,3 +699,149 @@ async fn test_bash_keeps_the_output_of_every_command_in_a_script() -> anyhow::Re
     assert!(observation.contains("oops"), "got: {observation}");
     Ok(())
 }
+
+#[tokio::test]
+async fn test_agent_file_tools_access_preopened_extra_mounts_with_wasi_perms() -> anyhow::Result<()>
+{
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let work = tempfile::tempdir()?;
+    let memory = tempfile::tempdir()?;
+    let mnt_books = tempfile::tempdir()?;
+    let data = tempfile::tempdir()?;
+    std::fs::write(work.path().join("hello.txt"), "work-content")?;
+    std::fs::write(memory.path().join("plans-2027.md"), "phase one\n")?;
+    std::fs::write(mnt_books.path().join("book.txt"), "readonly-book")?;
+    std::fs::write(data.path().join("ref.txt"), "readonly-data")?;
+
+    let ws = Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadWrite)
+        .with_workspace_alias(true)
+        .with_mount(molecule_host::workspace::ExtraMount::new(
+            "/memory/personal-shdrch",
+            memory.path().to_path_buf(),
+            WorkspaceMode::ReadWrite,
+        )?)
+        .with_mount(molecule_host::workspace::ExtraMount::new(
+            "/mnt/annas",
+            mnt_books.path().to_path_buf(),
+            WorkspaceMode::ReadOnly,
+        )?)
+        .with_mount(molecule_host::workspace::ExtraMount::new(
+            "/data",
+            data.path().to_path_buf(),
+            WorkspaceMode::ReadOnly,
+        )?);
+
+    let turn_call = |id: &str, name: &str, args_json: &str| ScriptedTurn {
+        deltas: Vec::new(),
+        tool_calls: vec![ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            args_json: args_json.to_string(),
+        }],
+        text: String::new(),
+        usage: molecule_host::hooks::Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+        },
+    };
+
+    let model = ScriptedModel::new(vec![
+        turn_call(
+            "read-mem",
+            "read_file",
+            r#"{"path":"/memory/personal-shdrch/plans-2027.md"}"#,
+        ),
+        turn_call(
+            "edit-mem",
+            "edit_file",
+            r#"{"path":"/memory/personal-shdrch/plans-2027.md","old":"phase one","new":"phase two"}"#,
+        ),
+        turn_call(
+            "write-mem-nested",
+            "write_file",
+            r#"{"path":"/memory/personal-shdrch/journal/2026-11-30.md","content":"entry"}"#,
+        ),
+        turn_call(
+            "grep-mem",
+            "grep",
+            r#"{"pattern":"phase two","path":"/memory/personal-shdrch"}"#,
+        ),
+        turn_call("read-mnt", "read_file", r#"{"path":"/mnt/annas/book.txt"}"#),
+        turn_call(
+            "write-mnt-ro",
+            "write_file",
+            r#"{"path":"/mnt/annas/blocked.txt","content":"nope"}"#,
+        ),
+        turn_call("read-data", "read_file", r#"{"path":"/data/ref.txt"}"#),
+        turn_call(
+            "write-data-ro",
+            "write_file",
+            r#"{"path":"/data/blocked.txt","content":"nope"}"#,
+        ),
+        turn_call(
+            "read-alias",
+            "read_file",
+            r#"{"path":"/workspace/hello.txt"}"#,
+        ),
+        turn_call(
+            "read-escape",
+            "read_file",
+            r#"{"path":"/memory/personal-shdrch/../other/secret.md"}"#,
+        ),
+        text_turn("done"),
+    ]);
+    let host = host_with(model.clone())?;
+
+    let outcome = host
+        .run_agent(&bytes, ws, request("exercise mounts", ActionSpace::Tools))
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    let requests = model.requests();
+    let last_msgs = &requests.last().expect("final request").messages;
+    let obs = |id: &str| -> &str {
+        last_msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some(id))
+            .map(|m| m.content.as_str())
+            .unwrap_or_else(|| panic!("missing observation for {id}"))
+    };
+
+    assert_eq!(obs("read-mem"), "phase one\n");
+    assert!(obs("edit-mem").contains("edited /memory/personal-shdrch/plans-2027.md"));
+    assert!(obs("write-mem-nested").contains("wrote 5 bytes"));
+    assert!(obs("grep-mem").contains("phase two"), "{}", obs("grep-mem"));
+    assert_eq!(obs("read-mnt"), "readonly-book");
+    assert!(
+        obs("write-mnt-ro").contains("read-only"),
+        "expected RO refusal, got: {}",
+        obs("write-mnt-ro")
+    );
+    assert_eq!(obs("read-data"), "readonly-data");
+    assert!(
+        obs("write-data-ro").contains("read-only"),
+        "expected RO refusal, got: {}",
+        obs("write-data-ro")
+    );
+    assert_eq!(obs("read-alias"), "work-content");
+    assert!(
+        obs("read-escape").contains("outside the workspace"),
+        "expected escape refusal, got: {}",
+        obs("read-escape")
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(memory.path().join("plans-2027.md"))?,
+        "phase two\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(memory.path().join("journal/2026-11-30.md"))?,
+        "entry"
+    );
+    assert!(!mnt_books.path().join("blocked.txt").exists());
+    assert!(!data.path().join("blocked.txt").exists());
+    Ok(())
+}
