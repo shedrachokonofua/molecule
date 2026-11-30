@@ -1,8 +1,8 @@
 # Molecule
 
-**Run AI agents as sandboxed WebAssembly components, thousands per host.**
+**Run AI agents as sandboxed WebAssembly components: thousands per host, each starting in milliseconds.**
 
-Molecule is a Rust agent harness built on Wasmtime. The agent loop, its shell, and every command it runs (`bash`, `git`, `python3`, `rg`, `jq`, `sqlite3`, JS/TS) are WebAssembly components. Each run and each command gets a fresh, isolated instance. Models, MCP servers, Git remotes, and HTTP are reached only through typed host interfaces, so API keys and tokens stay on the host.
+Molecule is a Rust agent harness built on Wasmtime. The agent loop, its shell, and every command it runs (`bash`, `git`, `python3`, `rg`, `jq`, `sqlite3`, JS/TS) are WebAssembly components. Each run and each command gets a fresh, isolated instance. Models, MCP servers, Git remotes, and HTTP are reached only through typed host interfaces.
 
 It ships as a CLI (`molecule chat`, `molecule run`) and as Rust crates you can embed in your own server.
 
