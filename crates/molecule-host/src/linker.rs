@@ -714,13 +714,9 @@ impl RunState {
 }
 
 fn resolve_job_cwd(workspace: &Workspace, cwd: &str) -> Result<String, String> {
-    let trimmed = cwd.trim_end_matches('/');
-    if trimmed == "/work" || trimmed.is_empty() || trimmed == "." {
-        return Ok("/work".to_string());
-    }
-    let rel = trimmed.strip_prefix("/work/").unwrap_or(trimmed);
-    workspace.subdir(rel).map_err(|error| error.to_string())?;
-    Ok(format!("/work/{rel}"))
+    workspace
+        .resolve_job_cwd(cwd)
+        .map_err(|error| error.to_string())
 }
 
 async fn finish_agent_job(jobs: crate::jobs::SessionJobs, native_id: String) {

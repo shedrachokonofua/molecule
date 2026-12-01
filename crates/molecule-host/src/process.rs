@@ -939,40 +939,17 @@ fn normalize_guest_cwd(cwd: &str) -> String {
 
 /// Preopen `cwd` as `.` so relative guest paths resolve against it.
 ///
-/// `/work` maps to the workspace root and `/work/<rel>` to that subdirectory,
-/// both taken from the workspace's held directory. A cwd outside `/work` is
-/// rejected. The guest name is `.`: a `/`-named preopen, a second `/work/...`
-/// preopen, and `PWD` injection were all tried and do not change resolution.
+/// Matches `/work` (and `/workspace` when enabled), `/skills` (read-only), and
+/// any mounted extra directories (`Workspace::extra_mounts`), preserving each
+/// root's effective permissions. A cwd outside those roots is rejected. The
+/// guest name is `.`: a `/`-named preopen, a second `/work/...` preopen, and
+/// `PWD` injection were all tried and do not change resolution.
 fn preopen_cwd(
     workspace: &Workspace,
     cwd: &str,
     builder: &mut WasiCtxBuilder,
 ) -> anyhow::Result<()> {
-    let trimmed = cwd.trim_end_matches('/');
-    let rel = if trimmed == "/work" || (workspace.alias_workspace() && trimmed == "/workspace") {
-        ""
-    } else if let Some(rest) = trimmed.strip_prefix("/work/") {
-        rest
-    } else if workspace.alias_workspace()
-        && let Some(rest) = trimmed.strip_prefix("/workspace/")
-    {
-        rest
-    } else {
-        anyhow::bail!("cwd `{cwd}` is outside the workspace: it must be /work or /work/<rel>");
-    };
-    if rel
-        .split('/')
-        .any(|part| part.is_empty() || part == "." || part == "..")
-        && !rel.is_empty()
-    {
-        anyhow::bail!("cwd `{cwd}` is outside the workspace");
-    }
-    let cwd_ws = if rel.is_empty() {
-        workspace.clone()
-    } else {
-        workspace.subdir(rel)?
-    };
-    cwd_ws.preopen_dot(builder)
+    workspace.preopen_cwd(cwd, builder)
 }
 
 /// Spawn a command streaming stdout and stderr chunks into a ChildProcess.

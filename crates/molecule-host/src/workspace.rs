@@ -316,6 +316,145 @@ impl Workspace {
         self.preopen_as(builder, ".")
     }
 
+    /// Resolve a guest `cwd` against `/work` (plus optional `/workspace`),
+    /// `/skills` (read-only), and any configured `extra_mounts`, validating
+    /// confinement against `..` and symlink escapes, and preopen it as `.`
+    /// with the matching effective permissions.
+    pub(crate) fn preopen_cwd(
+        &self,
+        cwd: &str,
+        builder: &mut WasiCtxBuilder,
+    ) -> anyhow::Result<()> {
+        let trimmed = trim_guest_cwd(cwd);
+        let Some((root, rel)) = self.match_guest_root(trimmed) else {
+            anyhow::bail!(
+                "cwd `{cwd}` is outside the workspace: it must be /work, /work/<rel>, or inside a mounted directory"
+            );
+        };
+        validate_cwd_rel(cwd, rel)?;
+        match root {
+            MatchedRoot::Work => {
+                let cwd_ws = if rel.is_empty() {
+                    self.clone()
+                } else {
+                    self.subdir(rel)?
+                };
+                cwd_ws.preopen_dot(builder)
+            }
+            MatchedRoot::Skills => {
+                let skills_file = self.skills_directory()?;
+                let fallback = self.skills_dir.as_deref().unwrap_or_else(|| Path::new(""));
+                if rel.is_empty() {
+                    preopen_held(builder, skills_file, fallback, ".", FsPerms::ReadOnly)
+                } else {
+                    let (child, canonical) = open_held_subdir(skills_file, fallback, rel)?;
+                    preopen_held(builder, &child, &canonical, ".", FsPerms::ReadOnly)
+                }
+            }
+            MatchedRoot::ExtraMount(mount) => {
+                let dir = match mount.dir.as_ref() {
+                    Ok(file) => file,
+                    Err(e) => anyhow::bail!("extra mount `{}` open failed: {e}", mount.guest_path),
+                };
+                let effective_mode = if self.mode == WorkspaceMode::ReadOnly {
+                    WorkspaceMode::ReadOnly
+                } else {
+                    mount.mode
+                };
+                let perms = match effective_mode {
+                    WorkspaceMode::ReadWrite => FsPerms::ReadWrite,
+                    WorkspaceMode::ReadOnly => FsPerms::ReadOnly,
+                };
+                if rel.is_empty() {
+                    preopen_held(builder, dir, &mount.host_path, ".", perms)
+                } else {
+                    let (child, canonical) = open_held_subdir(dir, &mount.host_path, rel)?;
+                    preopen_held(builder, &child, &canonical, ".", perms)
+                }
+            }
+        }
+    }
+
+    /// Validate and normalize a guest `cwd` for a spawned session job.
+    /// Accepts empty / `.` (`/work`), relative paths under `/work`, `/work[/<rel>]`,
+    /// `/workspace[/<rel>]` (when enabled), `/skills[/<rel>]`, and configured
+    /// `extra_mounts`.
+    pub(crate) fn resolve_job_cwd(&self, cwd: &str) -> anyhow::Result<String> {
+        let trimmed = trim_guest_cwd(cwd);
+        if trimmed.is_empty() || trimmed == "." {
+            return Ok("/work".to_string());
+        }
+        if !trimmed.starts_with('/') {
+            self.subdir(trimmed)?;
+            return Ok(format!("/work/{trimmed}"));
+        }
+        let Some((root, rel)) = self.match_guest_root(trimmed) else {
+            anyhow::bail!(
+                "cwd `{cwd}` is outside the workspace: it must be /work, /work/<rel>, or inside a mounted directory"
+            );
+        };
+        validate_cwd_rel(cwd, rel)?;
+        match root {
+            MatchedRoot::Work => {
+                if !rel.is_empty() {
+                    self.subdir(rel)?;
+                }
+            }
+            MatchedRoot::Skills => {
+                let skills_file = self.skills_directory()?;
+                let fallback = self.skills_dir.as_deref().unwrap_or_else(|| Path::new(""));
+                if !rel.is_empty() {
+                    let _ = open_held_subdir(skills_file, fallback, rel)?;
+                }
+            }
+            MatchedRoot::ExtraMount(mount) => {
+                let dir = match mount.dir.as_ref() {
+                    Ok(file) => file,
+                    Err(e) => anyhow::bail!("extra mount `{}` open failed: {e}", mount.guest_path),
+                };
+                if !rel.is_empty() {
+                    let _ = open_held_subdir(dir, &mount.host_path, rel)?;
+                }
+            }
+        }
+        Ok(trimmed.to_string())
+    }
+
+    fn skills_directory(&self) -> anyhow::Result<&fs::File> {
+        let Some(skills_file_arc) = &self.skills_file else {
+            anyhow::bail!("skills directory is not mounted");
+        };
+        match skills_file_arc.as_ref() {
+            Ok(file) => Ok(file),
+            Err(e) => anyhow::bail!("skills dir open failed: {e}"),
+        }
+    }
+
+    fn match_guest_root<'a>(&'a self, trimmed: &'a str) -> Option<(MatchedRoot<'a>, &'a str)> {
+        let mut best: Option<(usize, MatchedRoot<'a>, &'a str)> = None;
+        let mut consider = |prefix: &str, root: MatchedRoot<'a>| {
+            if let Some(rel) = strip_guest_prefix(trimmed, prefix) {
+                let len = prefix.len();
+                if best.as_ref().is_none_or(|(best_len, _, _)| len > *best_len) {
+                    best = Some((len, root, rel));
+                }
+            }
+        };
+
+        consider("/work", MatchedRoot::Work);
+        if self.alias_workspace {
+            consider("/workspace", MatchedRoot::Work);
+        }
+        if self.skills_file.is_some() {
+            consider("/skills", MatchedRoot::Skills);
+        }
+        for mount in &self.extra_mounts {
+            consider(&mount.guest_path, MatchedRoot::ExtraMount(mount));
+        }
+
+        best.map(|(_, root, rel)| (root, rel))
+    }
+
     fn preopen_skills(&self, builder: &mut WasiCtxBuilder) -> anyhow::Result<()> {
         let Some(skills_file_arc) = &self.skills_file else {
             return Ok(());
@@ -353,6 +492,77 @@ impl Workspace {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum MatchedRoot<'a> {
+    Work,
+    Skills,
+    ExtraMount(&'a ExtraMount),
+}
+
+fn trim_guest_cwd(cwd: &str) -> &str {
+    let trimmed = cwd.trim_end_matches('/');
+    if trimmed.is_empty() && !cwd.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn strip_guest_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if path == prefix {
+        Some("")
+    } else {
+        path.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('/'))
+    }
+}
+
+fn validate_cwd_rel(cwd: &str, rel: &str) -> anyhow::Result<()> {
+    if !rel.is_empty()
+        && rel
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        anyhow::bail!("cwd `{cwd}` is outside the workspace");
+    }
+    Ok(())
+}
+
+/// Open an existing subdirectory `rel` from the held `parent` directory fd,
+/// verifying confinement against symlink escapes.
+fn open_held_subdir(
+    parent: &fs::File,
+    root: &Path,
+    rel: &str,
+) -> anyhow::Result<(fs::File, PathBuf)> {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        anyhow::bail!("cwd subdir path must be relative: {rel}");
+    }
+    for c in rel_path.components() {
+        match c {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!("cwd subdir path escapes root: {rel}");
+            }
+            _ => {}
+        }
+    }
+    let child_file = cap_primitives::fs::open_dir(parent, rel_path)?;
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let candidate = canonical_root.join(rel_path);
+    let canonical_candidate = candidate
+        .canonicalize()
+        .unwrap_or_else(|_| candidate.clone());
+    if !canonical_candidate.starts_with(&canonical_root) {
+        anyhow::bail!(
+            "cwd subdir escapes root: {} -> {}",
+            rel,
+            canonical_candidate.display()
+        );
+    }
+    Ok((child_file, canonical_candidate))
 }
 
 /// Map a held directory into the guest. Linux goes through the open file
@@ -413,4 +623,58 @@ fn held_dir_path(dir: &fs::File) -> anyhow::Result<PathBuf> {
         path.display()
     );
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_job_cwd_supports_work_skills_and_extra_mounts() -> anyhow::Result<()> {
+        let work = tempfile::tempdir()?;
+        std::fs::create_dir_all(work.path().join("sub"))?;
+        let skills = tempfile::tempdir()?;
+        std::fs::create_dir_all(skills.path().join("shopping"))?;
+        let mem = tempfile::tempdir()?;
+        std::fs::create_dir_all(mem.path().join("journal"))?;
+        let outside = tempfile::tempdir()?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), mem.path().join("escape"))?;
+
+        let ws = Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadWrite)
+            .with_workspace_alias(true)
+            .with_skills_dir(Some(skills.path().to_path_buf()))
+            .with_mount(ExtraMount::new(
+                "/memory/personal-shdrch",
+                mem.path().to_path_buf(),
+                WorkspaceMode::ReadWrite,
+            )?);
+
+        assert_eq!(ws.resolve_job_cwd("")?, "/work");
+        assert_eq!(ws.resolve_job_cwd(".")?, "/work");
+        assert_eq!(ws.resolve_job_cwd("/work/")?, "/work");
+        assert_eq!(ws.resolve_job_cwd("sub")?, "/work/sub");
+        assert_eq!(ws.resolve_job_cwd("/workspace/sub")?, "/workspace/sub");
+        assert_eq!(ws.resolve_job_cwd("/skills/shopping")?, "/skills/shopping");
+        assert_eq!(
+            ws.resolve_job_cwd("/memory/personal-shdrch/")?,
+            "/memory/personal-shdrch"
+        );
+        assert_eq!(
+            ws.resolve_job_cwd("/memory/personal-shdrch/journal")?,
+            "/memory/personal-shdrch/journal"
+        );
+
+        for bad in [
+            "/",
+            "///",
+            "/etc",
+            "/memory/personal-shdrch/..",
+            "/memory/personal-shdrch/escape",
+            "/memory/personal-shdrch/missing",
+        ] {
+            assert!(ws.resolve_job_cwd(bad).is_err(), "accepted bad cwd `{bad}`");
+        }
+        Ok(())
+    }
 }

@@ -1144,6 +1144,223 @@ fn main() {
 }
 
 #[tokio::test]
+async fn test_command_cwd_supports_extra_mounts_and_skills() -> anyhow::Result<()> {
+    use molecule_host::process::{OutputChunk, run_command_with_options, spawn_command};
+    use molecule_host::workspace::ExtraMount;
+
+    let temp_build = tempfile::tempdir()?;
+    let src_path = temp_build.path().join("main.rs");
+    let wasm_path = temp_build.path().join("probe_cwd.wasm");
+    std::fs::write(
+        &src_path,
+        r#"
+fn main() {
+    match std::env::args().nth(2).as_deref() {
+        Some("allow-write") => {
+            std::fs::write("probe-written.txt", b"ok\n").expect("write should succeed");
+        }
+        Some("deny-write") => {
+            assert!(
+                std::fs::write("probe-written.txt", b"forbidden").is_err(),
+                "write unexpectedly succeeded in read-only cwd"
+            );
+        }
+        _ => {}
+    }
+    let path = std::env::args().nth(1).expect("path argument");
+    match std::fs::read(&path) {
+        Ok(bytes) => std::io::Write::write_all(&mut std::io::stdout(), &bytes).expect("stdout"),
+        Err(_) => std::process::exit(1),
+    }
+}
+"#,
+    )?;
+    let status = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "--target", "wasm32-wasip2", "-o"])
+        .arg(&wasm_path)
+        .arg(&src_path)
+        .status()?;
+    assert!(
+        status.success(),
+        "failed to compile wasm32-wasip2 probe_cwd"
+    );
+
+    let temp_reg = tempfile::tempdir()?;
+    std::fs::write(
+        temp_reg.path().join("probe_cwd.wasm"),
+        std::fs::read(&wasm_path)?,
+    )?;
+    let registry = Registry::load(temp_reg.path())?;
+
+    let temp_work = tempfile::tempdir()?;
+    let temp_skills = tempfile::tempdir()?;
+    std::fs::write(temp_skills.path().join("INDEX.md"), b"skills root\n")?;
+    std::fs::create_dir_all(temp_skills.path().join("shopping"))?;
+    std::fs::write(
+        temp_skills.path().join("shopping/SKILL.md"),
+        b"shopping skill\n",
+    )?;
+
+    let temp_mem_parent = tempfile::tempdir()?;
+    std::fs::write(temp_mem_parent.path().join("note.md"), b"parent mem\n")?;
+
+    let temp_mem = tempfile::tempdir()?;
+    std::fs::write(temp_mem.path().join("note.md"), b"personal mem\n")?;
+    std::fs::create_dir_all(temp_mem.path().join("journal"))?;
+    std::fs::write(temp_mem.path().join("journal/today.md"), b"today entry\n")?;
+
+    let temp_ro = tempfile::tempdir()?;
+    std::fs::create_dir_all(temp_ro.path().join("books"))?;
+    std::fs::write(temp_ro.path().join("books/cat.txt"), b"annas book\n")?;
+
+    let outside = tempfile::tempdir()?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), temp_mem.path().join("escape"))?;
+        std::os::unix::fs::symlink(outside.path(), temp_skills.path().join("escape"))?;
+    }
+
+    let ws = Workspace::new(temp_work.path().to_path_buf(), WorkspaceMode::ReadWrite)
+        .with_skills_dir(Some(temp_skills.path().to_path_buf()))
+        .with_mounts([
+            ExtraMount::new(
+                "/memory",
+                temp_mem_parent.path().to_path_buf(),
+                WorkspaceMode::ReadOnly,
+            )?,
+            ExtraMount::new(
+                "/memory/personal-shdrch",
+                temp_mem.path().to_path_buf(),
+                WorkspaceMode::ReadWrite,
+            )?,
+            ExtraMount::new(
+                "/mnt/annas",
+                temp_ro.path().to_path_buf(),
+                WorkspaceMode::ReadOnly,
+            )?,
+        ]);
+
+    // RW extra mount root and nested subdir (longest-prefix wins over /memory RO)
+    for (cwd, file, expect) in [
+        (
+            "/memory/personal-shdrch",
+            "note.md",
+            b"personal mem\n".as_slice(),
+        ),
+        (
+            "/memory/personal-shdrch/journal",
+            "today.md",
+            b"today entry\n".as_slice(),
+        ),
+    ] {
+        let spec = CommandSpec {
+            cwd: cwd.to_string(),
+            ..CommandSpec::new("probe_cwd", [file, "allow-write"])
+        };
+        let out = run_command_with_options(&registry, &ws, &spec, &Limits::default(), None).await?;
+        assert_eq!(
+            out.code,
+            0,
+            "cwd {cwd} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, expect);
+
+        let mut child = spawn_command(&registry, &ws, &spec, &Limits::default(), None);
+        let mut stdout = Vec::new();
+        while let Some(chunk) = child.read().await {
+            if let OutputChunk::Stdout(bytes) = chunk {
+                stdout.extend_from_slice(&bytes);
+            }
+        }
+        assert_eq!(child.wait().await, 0, "spawn cwd {cwd} failed");
+        assert_eq!(stdout, expect);
+    }
+    assert_eq!(
+        std::fs::read(temp_mem.path().join("probe-written.txt"))?,
+        b"ok\n"
+    );
+    assert_eq!(
+        std::fs::read(temp_mem.path().join("journal/probe-written.txt"))?,
+        b"ok\n"
+    );
+
+    // RO extra mounts and /skills (root + subdir) allow reads and refuse writes
+    for (cwd, file, expect) in [
+        ("/memory", "note.md", b"parent mem\n".as_slice()),
+        ("/mnt/annas/books", "cat.txt", b"annas book\n".as_slice()),
+        ("/skills", "INDEX.md", b"skills root\n".as_slice()),
+        (
+            "/skills/shopping",
+            "SKILL.md",
+            b"shopping skill\n".as_slice(),
+        ),
+    ] {
+        let spec = CommandSpec {
+            cwd: cwd.to_string(),
+            ..CommandSpec::new("probe_cwd", [file, "deny-write"])
+        };
+        let out = run_command_with_options(&registry, &ws, &spec, &Limits::default(), None).await?;
+        assert_eq!(
+            out.code,
+            0,
+            "RO cwd {cwd} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, expect);
+    }
+    assert!(!temp_mem_parent.path().join("probe-written.txt").exists());
+    assert!(!temp_ro.path().join("books/probe-written.txt").exists());
+    assert!(!temp_skills.path().join("probe-written.txt").exists());
+    assert!(
+        !temp_skills
+            .path()
+            .join("shopping/probe-written.txt")
+            .exists()
+    );
+
+    // ReadOnly workspace downgrades even an RW extra mount's cwd to read-only
+    let ro_ws = ws.with_mode(WorkspaceMode::ReadOnly);
+    let ro_spec = CommandSpec {
+        cwd: "/memory/personal-shdrch".to_string(),
+        ..CommandSpec::new("probe_cwd", ["note.md", "deny-write"])
+    };
+    let ro_out =
+        run_command_with_options(&registry, &ro_ws, &ro_spec, &Limits::default(), None).await?;
+    assert_eq!(
+        ro_out.code,
+        0,
+        "downgraded RO cwd failed: {}",
+        String::from_utf8_lossy(&ro_out.stderr)
+    );
+    assert_eq!(ro_out.stdout, b"personal mem\n");
+
+    // Escapes, symlinks, unmounted prefixes, and nonexistent subdirs are refused
+    for bad_cwd in [
+        "/memory-other",
+        "/memory/personal-shdrch/..",
+        "/memory/personal-shdrch/journal/..",
+        "/memory/personal-shdrch/escape",
+        "/memory/personal-shdrch/nonexistent",
+        "/skills/escape",
+        "/skills/..",
+    ] {
+        let spec = CommandSpec {
+            cwd: bad_cwd.to_string(),
+            ..CommandSpec::new("probe_cwd", ["note.md"])
+        };
+        assert!(
+            run_command_with_options(&registry, &ws, &spec, &Limits::default(), None)
+                .await
+                .is_err(),
+            "accepted invalid mount cwd {bad_cwd}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_cancel_from_non_runtime_thread_still_hard_kills_run() -> anyhow::Result<()> {
     let temp_reg = tempfile::tempdir()?;
     let registry = Registry::load(temp_reg.path())?;
