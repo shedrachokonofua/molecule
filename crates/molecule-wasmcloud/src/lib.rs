@@ -194,7 +194,7 @@ impl HostPlugin for MoleculePlugin {
                 "molecule:model/types,chat@0.1.0",
                 "molecule:process/spawn@0.1.0",
                 "molecule:policy/check@0.1.0",
-                "molecule:agent/types,events,control,spawn,jobs@0.1.0",
+                "molecule:agent/types,events,control,spawn,jobs,blobs@0.1.0",
                 "molecule:tools/call@0.1.0",
             ]
             .into_iter()
