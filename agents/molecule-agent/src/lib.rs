@@ -13,6 +13,7 @@ mod component {
         generate_all,
     });
 
+    use self::molecule::agent::blobs as wit_blobs;
     use self::molecule::agent::control as wit_control;
     use self::molecule::agent::events;
     use self::molecule::agent::types::{
@@ -85,6 +86,7 @@ mod component {
             } else {
                 builtins
             };
+            let builtins = builtins.with_blob_store(std::sync::Arc::new(WitBlobs));
             let mut tools = WitTools {
                 builtins,
                 embedder,
@@ -96,12 +98,13 @@ mod component {
             let mut sink = WitSink;
             let mut clock = MonotonicClock::default();
 
-            let stored = match &req.session {
+            let mut stored = match &req.session {
                 Some(bytes) => {
                     SessionState::decode(bytes).map_err(|e| format!("request session: {e}"))?
                 }
                 None => SessionState::default(),
             };
+            stored.externalize_inline_images(&WitBlobs);
             let mut control = WitControl;
             let outcome = react::run_resumed(
                 &req.input,
@@ -293,6 +296,15 @@ mod component {
                 mime_type: mime_type.clone(),
                 data_base64: data_base64.clone(),
             }),
+            react::ContentBlock::ImageRef {
+                mime_type,
+                sha256,
+                bytes,
+            } => model_types::ContentBlock::ImageRef(model_types::ImageRefBlock {
+                mime_type: mime_type.clone(),
+                sha256: sha256.clone(),
+                bytes: *bytes,
+            }),
             react::ContentBlock::Audio {
                 mime_type,
                 data_base64,
@@ -321,6 +333,11 @@ mod component {
                 mime_type: i.mime_type,
                 data_base64: i.data_base64,
             },
+            model_types::ContentBlock::ImageRef(r) => react::ContentBlock::ImageRef {
+                mime_type: r.mime_type,
+                sha256: r.sha256,
+                bytes: r.bytes,
+            },
             model_types::ContentBlock::Audio(a) => react::ContentBlock::Audio {
                 mime_type: a.mime_type,
                 data_base64: a.data_base64,
@@ -331,6 +348,23 @@ mod component {
                 mime_type: r.mime_type,
                 description: r.description,
             },
+        }
+    }
+
+    struct WitBlobs;
+
+    impl ::molecule::tools::BlobStore for WitBlobs {
+        fn store_image(
+            &self,
+            mime_type: &str,
+            data: &[u8],
+        ) -> Result<::molecule::tools::StoredImageBlob, String> {
+            let stored = wit_blobs::store_image(mime_type, data)?;
+            Ok(::molecule::tools::StoredImageBlob {
+                mime_type: stored.mime_type,
+                sha256: stored.sha256,
+                bytes: stored.bytes,
+            })
         }
     }
 

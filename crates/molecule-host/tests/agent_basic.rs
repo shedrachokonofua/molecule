@@ -928,3 +928,138 @@ async fn test_agent_read_file_returns_multimodal_image_block_to_model() -> anyho
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_agent_externalizes_and_downscales_large_images_across_turns() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let work = tempfile::tempdir()?;
+    std::fs::create_dir_all(work.path().join("inputs"))?;
+
+    // Synthesize a 2400x1600 noisy PNG (~15 MiB) that requires downscale + WebP.
+    let mut img = image::RgbaImage::new(2400, 1600);
+    for y in 0..1600u32 {
+        for x in 0..2400u32 {
+            let v = x
+                .wrapping_mul(2654435761)
+                .wrapping_add(y.wrapping_mul(2246822519));
+            img.put_pixel(
+                x,
+                y,
+                image::Rgba([(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]),
+            );
+        }
+    }
+    let mut png_bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img).write_to(&mut png_bytes, image::ImageFormat::Png)?;
+    let png_bytes = png_bytes.into_inner();
+    assert!(png_bytes.len() > 1_000_000);
+    std::fs::write(work.path().join("inputs/photo.png"), &png_bytes)?;
+
+    // Turn 1: agent reads the large PNG and answers.
+    let model1 = ScriptedModel::new(vec![
+        ScriptedTurn {
+            deltas: Vec::new(),
+            tool_calls: vec![ToolCall {
+                id: "read-photo".to_string(),
+                name: "read_file".to_string(),
+                args_json: r#"{"path":"inputs/photo.png"}"#.to_string(),
+            }],
+            text: String::new(),
+            usage: molecule_host::hooks::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+            },
+        },
+        text_turn("looks like a colorful pattern"),
+    ]);
+    let host1 = host_with(model1.clone())?;
+    let outcome1 = host1
+        .run_agent(
+            &bytes,
+            workspace_in(work.path()),
+            request("inspect photo", ActionSpace::Tools),
+        )
+        .join()
+        .await?;
+    assert_eq!(outcome1.status, Status::Completed);
+
+    // Session state must store only the compact ImageRef, never raw base64.
+    assert!(
+        outcome1.session.len() < 4096,
+        "expected compact session state without base64, got {} bytes",
+        outcome1.session.len()
+    );
+    let session_text = String::from_utf8_lossy(&outcome1.session);
+    assert!(
+        session_text.contains("ImageRef"),
+        "expected ImageRef in session state: {session_text}"
+    );
+
+    // Exactly one normalized blob exists under .molecule/blobs/.
+    let blobs_dir = work.path().join(molecule_host::blobs::BLOB_DIR_REL);
+    let blob_files: Vec<_> = std::fs::read_dir(&blobs_dir)?
+        .filter_map(Result::ok)
+        .collect();
+    assert_eq!(blob_files.len(), 1, "expected 1 blob file");
+    let blob_len = blob_files[0].metadata()?.len();
+    assert!(
+        blob_len < (png_bytes.len() as u64) / 2,
+        "expected WebP blob to be much smaller than source PNG ({blob_len} vs {})",
+        png_bytes.len()
+    );
+
+    // Model received a hydrated inline image/webp block on Turn 1.
+    let reqs1 = model1.requests();
+    let photo_msg1 = reqs1
+        .last()
+        .expect("final turn 1 request")
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("read-photo"))
+        .expect("read-photo tool message");
+    assert!(
+        photo_msg1.blocks.iter().any(|b| matches!(
+            b,
+            molecule_host::hooks::ContentBlock::Image(img)
+                if img.mime_type == "image/webp" && !img.data_base64.is_empty()
+        )),
+        "expected hydrated image/webp block on turn 1, got: {:?}",
+        photo_msg1.blocks
+    );
+
+    // Turn 2: resume from compact session state — model still receives hydrated WebP!
+    let model2 = ScriptedModel::new(vec![text_turn("still see the photo")]);
+    let host2 = host_with(model2.clone())?;
+    let mut req2 = request("follow up", ActionSpace::Tools);
+    req2.session = Some(outcome1.session.clone());
+    let outcome2 = host2
+        .run_agent(&bytes, workspace_in(work.path()), req2)
+        .join()
+        .await?;
+    assert_eq!(outcome2.status, Status::Completed);
+    assert!(
+        outcome2.session.len() < 4096,
+        "turn 2 session must remain compact, got {} bytes",
+        outcome2.session.len()
+    );
+    let reqs2 = model2.requests();
+    let photo_msg2 = reqs2
+        .first()
+        .expect("turn 2 request")
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("read-photo"))
+        .expect("read-photo tool message in turn 2");
+    assert!(
+        photo_msg2.blocks.iter().any(|b| matches!(
+            b,
+            molecule_host::hooks::ContentBlock::Image(img)
+                if img.mime_type == "image/webp" && !img.data_base64.is_empty()
+        )),
+        "expected hydrated image/webp block on turn 2, got: {:?}",
+        photo_msg2.blocks
+    );
+    Ok(())
+}

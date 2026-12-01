@@ -273,3 +273,12 @@ interface spawn {
 
     spawn: func(req: spawn-request) -> result<subagent, string>;
 }
+
+interface blobs {
+    use molecule:model/types@0.1.0.{image-ref-block};
+
+    /// Normalize and store an image in the session's content-addressed blob
+    /// store, returning a compact reference that can be persisted in session
+    /// state and resolved by the host at model-call time.
+    store-image: func(mime-type: string, data: list<u8>) -> result<image-ref-block, string>;
+}

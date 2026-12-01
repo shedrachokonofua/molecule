@@ -1,3 +1,4 @@
+pub mod blobs;
 pub mod hooks;
 pub mod http;
 pub mod jobs;

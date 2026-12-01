@@ -160,13 +160,16 @@ pub(crate) fn stub_before_index(
 /// multiples of `chunk` so the evicted prefix stays identical for the next
 /// `chunk` image turns (preserving provider prompt caching).
 pub fn evict_images_chunked(history: &[Message], budget: usize, chunk: usize) -> Vec<Message> {
+    let is_image = |b: &ContentBlock| {
+        matches!(
+            b,
+            ContentBlock::Image { .. } | ContentBlock::ImageRef { .. }
+        )
+    };
     let total_images: usize = history
         .iter()
         .map(|m| match m {
-            Message::Observation { blocks, .. } => blocks
-                .iter()
-                .filter(|b| matches!(b, ContentBlock::Image { .. }))
-                .count(),
+            Message::Observation { blocks, .. } => blocks.iter().filter(|b| is_image(b)).count(),
             _ => 0,
         })
         .sum();
@@ -185,15 +188,13 @@ pub fn evict_images_chunked(history: &[Message], budget: usize, chunk: usize) ->
                 output,
                 blocks,
                 is_error,
-            } if to_evict > 0
-                && blocks
-                    .iter()
-                    .any(|b| matches!(b, ContentBlock::Image { .. })) =>
-            {
+            } if to_evict > 0 && blocks.iter().any(is_image) => {
                 let new_blocks = blocks
                     .iter()
                     .map(|b| match b {
-                        ContentBlock::Image { .. } if to_evict > 0 => {
+                        ContentBlock::Image { .. } | ContentBlock::ImageRef { .. }
+                            if to_evict > 0 =>
+                        {
                             to_evict -= 1;
                             ContentBlock::Text(IMAGE_EVICTED_TEXT.to_string())
                         }
@@ -271,7 +272,8 @@ pub fn render_summary_source(messages: &[Message]) -> String {
                 transcript.push_str(&format!("Tool result {call_id}: {output}"));
                 for b in blocks {
                     match b {
-                        ContentBlock::Image { mime_type, .. } => {
+                        ContentBlock::Image { mime_type, .. }
+                        | ContentBlock::ImageRef { mime_type, .. } => {
                             transcript.push_str(&format!(" [image: {mime_type}]"));
                         }
                         ContentBlock::Audio { mime_type, .. } => {
@@ -389,7 +391,7 @@ fn message_bytes(message: &Message) -> usize {
                 .iter()
                 .map(|b| match b {
                     ContentBlock::Text(t) => t.len(),
-                    ContentBlock::Image { .. } => 6_400,
+                    ContentBlock::Image { .. } | ContentBlock::ImageRef { .. } => 6_400,
                     ContentBlock::Audio { .. } => 4_000,
                     ContentBlock::ResourceLink {
                         uri, description, ..
@@ -801,6 +803,41 @@ mod tests {
         assert_eq!(
             remaining_ids(&v16),
             vec!["img-10", "img-11", "img-12", "img-13", "img-14", "img-15"]
+        );
+    }
+
+    #[test]
+    fn test_chunked_image_eviction_and_estimation_handle_image_refs() {
+        let mut hist = vec![Message::User("inspect".to_string())];
+        for i in 0..4 {
+            hist.push(Message::Observation {
+                call_id: format!("c{i}"),
+                output: format!("pic {i}"),
+                blocks: vec![ContentBlock::ImageRef {
+                    mime_type: "image/webp".to_string(),
+                    sha256: format!("{i:064x}"),
+                    bytes: 40_000,
+                }],
+                is_error: false,
+            });
+        }
+        assert!(estimate_tokens(&hist) >= 4 * (6_400 / 4));
+        assert!(render_summary_source(&hist).contains("[image: image/webp]"));
+
+        let evicted = evict_images_chunked(&hist, 2, 2);
+        let remaining: Vec<String> = evicted
+            .iter()
+            .filter_map(|m| match m {
+                Message::Observation { blocks, .. } => blocks.iter().find_map(|b| match b {
+                    ContentBlock::ImageRef { sha256, .. } => Some(sha256.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![format!("{:064x}", 2), format!("{:064x}", 3)]
         );
     }
 

@@ -12,8 +12,8 @@ pub use crate::bindings::molecule::agent::types::{
 };
 pub use crate::bindings::molecule::model::chat::{ChatRequest, Completion, ModelDelta, ToolChoice};
 pub use crate::bindings::molecule::model::types::{
-    AudioBlock, ContentBlock, ImageBlock, Message, ResourceLinkBlock, Role, ToolCall, ToolSpec,
-    Usage,
+    AudioBlock, ContentBlock, ImageBlock, ImageRefBlock, Message, ResourceLinkBlock, Role,
+    ToolCall, ToolSpec, Usage,
 };
 pub use crate::bindings::molecule::policy::check::Verdict;
 pub use crate::bindings::molecule::tools::call::ToolOutput;

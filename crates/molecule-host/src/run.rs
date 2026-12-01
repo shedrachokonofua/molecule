@@ -57,6 +57,7 @@ fn content_block_bytes(block: &crate::hooks::ContentBlock) -> usize {
     match block {
         crate::hooks::ContentBlock::Text(s) => s.len(),
         crate::hooks::ContentBlock::Image(i) => i.mime_type.len() + i.data_base64.len(),
+        crate::hooks::ContentBlock::ImageRef(r) => r.mime_type.len() + r.sha256.len() + 8,
         crate::hooks::ContentBlock::Audio(a) => a.mime_type.len() + a.data_base64.len(),
         crate::hooks::ContentBlock::ResourceLink(r) => {
             r.uri.len()

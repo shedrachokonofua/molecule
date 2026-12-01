@@ -5,6 +5,7 @@ world agent {
     import events;
     import spawn;
     import jobs;
+    import blobs;
     import molecule:model/chat@0.1.0;
     import molecule:process/spawn@0.1.0;
     import molecule:tools/call@0.1.0;

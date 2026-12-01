@@ -80,6 +80,35 @@ impl SessionState {
             serde_json::from_value(raw).map_err(|e| SessionError::Malformed(e.to_string()))?;
         Ok(envelope.state)
     }
+
+    /// Migrates any legacy inline [`crate::react::ContentBlock::Image`] blocks
+    /// in `history` into compact content-addressed [`crate::react::ContentBlock::ImageRef`]
+    /// references using `blobs`, leaving blocks untouched if base64 decoding or
+    /// host storage fails.
+    pub fn externalize_inline_images(&mut self, blobs: &dyn crate::tools::BlobStore) {
+        use base64::Engine as _;
+
+        for msg in &mut self.history {
+            let Message::Observation { blocks, .. } = msg else {
+                continue;
+            };
+            for block in blocks.iter_mut() {
+                if let crate::react::ContentBlock::Image {
+                    mime_type,
+                    data_base64,
+                } = block
+                    && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&*data_base64)
+                    && let Ok(stored) = blobs.store_image(mime_type, &raw)
+                {
+                    *block = crate::react::ContentBlock::ImageRef {
+                        mime_type: stored.mime_type,
+                        sha256: stored.sha256,
+                        bytes: stored.bytes,
+                    };
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -172,5 +201,63 @@ mod tests {
             SessionState::decode(br#"{"state":{}}"#),
             Err(SessionError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn test_externalize_inline_images_migrates_legacy_blocks() {
+        use base64::Engine as _;
+
+        struct FakeBlobs;
+        impl crate::tools::BlobStore for FakeBlobs {
+            fn store_image(
+                &self,
+                _mime_type: &str,
+                data: &[u8],
+            ) -> Result<crate::tools::StoredImageBlob, String> {
+                Ok(crate::tools::StoredImageBlob {
+                    mime_type: "image/webp".to_string(),
+                    sha256: "a".repeat(64),
+                    bytes: data.len() as u64,
+                })
+            }
+        }
+
+        let mut state = SessionState {
+            history: vec![Message::Observation {
+                call_id: "c1".to_string(),
+                output: "[image]".to_string(),
+                blocks: vec![
+                    crate::react::ContentBlock::Text("caption".to_string()),
+                    crate::react::ContentBlock::Image {
+                        mime_type: "image/png".to_string(),
+                        data_base64: base64::engine::general_purpose::STANDARD
+                            .encode(b"\x89PNG\r\n\x1a\n1234"),
+                    },
+                ],
+                is_error: false,
+            }],
+            ..SessionState::default()
+        };
+
+        state.externalize_inline_images(&FakeBlobs);
+
+        assert_eq!(
+            state.history,
+            vec![Message::Observation {
+                call_id: "c1".to_string(),
+                output: "[image]".to_string(),
+                blocks: vec![
+                    crate::react::ContentBlock::Text("caption".to_string()),
+                    crate::react::ContentBlock::ImageRef {
+                        mime_type: "image/webp".to_string(),
+                        sha256: "a".repeat(64),
+                        bytes: 12,
+                    },
+                ],
+                is_error: false,
+            }]
+        );
+        // Round-trips cleanly through SessionState encode/decode.
+        assert_eq!(SessionState::decode(&state.encode()), Ok(state));
     }
 }

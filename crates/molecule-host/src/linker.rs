@@ -98,6 +98,8 @@ pub struct RunState {
     /// Absolute deadline of this run's session jobs. A background child is
     /// bounded by this, not by `deadline_at`, which is this reply's budget.
     pub job_deadline: Option<std::time::Instant>,
+    /// Bounded in-memory blob fallback for read-only workspaces.
+    pub in_memory_blobs: Arc<std::sync::Mutex<crate::blobs::MemoryBlobStore>>,
     resources: tokio::sync::Mutex<RunResources>,
 }
 
@@ -144,6 +146,9 @@ impl RunState {
             job_generation: None,
             foreground_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             job_deadline: None,
+            in_memory_blobs: Arc::new(std::sync::Mutex::new(
+                crate::blobs::MemoryBlobStore::default(),
+            )),
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
@@ -201,6 +206,9 @@ impl RunState {
             job_deadline: config.job_deadline,
             max_children,
             max_streams: DEFAULT_MAX_STREAMS,
+            in_memory_blobs: Arc::new(std::sync::Mutex::new(
+                crate::blobs::MemoryBlobStore::default(),
+            )),
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
@@ -249,6 +257,7 @@ impl RunState {
         child.parent_native_id = self.parent_native_id.clone();
         child.job_generation = self.job_generation.clone();
         child.job_deadline = self.job_deadline;
+        child.in_memory_blobs = self.in_memory_blobs.clone();
         child
     }
 
@@ -754,6 +763,25 @@ async fn finish_agent_job(jobs: crate::jobs::SessionJobs, native_id: String) {
 }
 
 // ---------------------------------------------------------------------------
+// 3b. molecule:agent/blobs
+// ---------------------------------------------------------------------------
+impl bindings::molecule::agent::blobs::Host for Arc<RunState> {
+    async fn store_image(
+        &mut self,
+        mime_type: String,
+        data: Vec<u8>,
+    ) -> Result<bindings::molecule::agent::blobs::ImageRefBlock, String> {
+        let workspace = self.workspace.clone();
+        let mem = self.in_memory_blobs.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::blobs::store_image_blob(&workspace, &mem, &mime_type, data)
+        })
+        .await
+        .map_err(|e| format!("blob storage task failed: {e}"))?
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 4. molecule:model/chat
 // ---------------------------------------------------------------------------
 impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
@@ -813,7 +841,7 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
 impl bindings::molecule::model::chat::Host for Arc<RunState> {
     async fn complete(
         &mut self,
-        req: bindings::molecule::model::chat::ChatRequest,
+        mut req: bindings::molecule::model::chat::ChatRequest,
     ) -> Result<Resource<bindings::molecule::model::chat::CompletionStream>, String> {
         let provider = match &self.model_provider {
             Some(p) => p.clone(),
@@ -829,6 +857,8 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
                 ));
             }
         }
+
+        prepare_chat_request_images(&self.workspace, &self.in_memory_blobs, &mut req).await?;
 
         match provider.complete(req).await {
             Ok(stream) => {
@@ -848,6 +878,83 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
             Err(e) => Err(e.to_string()),
         }
     }
+}
+
+/// Resolves `ContentBlock::ImageRef` entries into inline `ContentBlock::Image`
+/// blocks right before calling the model provider, and normalizes any oversized
+/// inline `ContentBlock::Image` blocks so legacy/custom agents still stay within
+/// vision pixel and payload budgets.
+async fn prepare_chat_request_images(
+    workspace: &Workspace,
+    mem_store: &Arc<std::sync::Mutex<crate::blobs::MemoryBlobStore>>,
+    req: &mut bindings::molecule::model::chat::ChatRequest,
+) -> Result<(), String> {
+    use crate::hooks::{ContentBlock, ImageBlock};
+    use base64::Engine as _;
+
+    let inline_b64_threshold = (crate::blobs::PASSTHROUGH_MAX_BYTES * 4) / 3;
+    let needs_work = req.messages.iter().any(|m| {
+        m.blocks.iter().any(|b| match b {
+            ContentBlock::ImageRef(_) => true,
+            ContentBlock::Image(img) => img.data_base64.len() > inline_b64_threshold,
+            _ => false,
+        })
+    });
+    if !needs_work {
+        return Ok(());
+    }
+
+    let workspace = workspace.clone();
+    let mem_store = mem_store.clone();
+    let mut messages = std::mem::take(&mut req.messages);
+    messages = tokio::task::spawn_blocking(move || {
+        for msg in &mut messages {
+            for block in &mut msg.blocks {
+                match block {
+                    ContentBlock::ImageRef(img_ref) => {
+                        match crate::blobs::load_blob(&workspace, &mem_store, &img_ref.sha256) {
+                            Ok(Some(bytes)) => {
+                                let data_base64 =
+                                    base64::engine::general_purpose::STANDARD.encode(&bytes);
+                                *block = ContentBlock::Image(ImageBlock {
+                                    mime_type: img_ref.mime_type.clone(),
+                                    data_base64,
+                                });
+                            }
+                            Ok(None) | Err(_) => {
+                                let short = &img_ref.sha256[..img_ref.sha256.len().min(12)];
+                                *block = ContentBlock::Text(format!(
+                                    "[image unavailable: sha256:{short}]"
+                                ));
+                            }
+                        }
+                    }
+                    ContentBlock::Image(img) if img.data_base64.len() > inline_b64_threshold => {
+                        if let Ok(raw) =
+                            base64::engine::general_purpose::STANDARD.decode(&img.data_base64)
+                        {
+                            match crate::blobs::normalize_image(&img.mime_type, raw) {
+                                Ok(norm) => {
+                                    img.mime_type = norm.mime_type;
+                                    img.data_base64 = base64::engine::general_purpose::STANDARD
+                                        .encode(&norm.bytes);
+                                }
+                                Err(e) => {
+                                    *block = ContentBlock::Text(format!("[image omitted: {e}]"));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        messages
+    })
+    .await
+    .map_err(|e| format!("image preparation task failed: {e}"))?;
+    req.messages = messages;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -955,13 +1062,61 @@ impl bindings::molecule::tools::call::Host for Arc<RunState> {
         args_json: String,
     ) -> Result<bindings::molecule::tools::call::ToolOutput, String> {
         if let Some(provider) = &self.tool_provider {
-            provider
+            let mut output = provider
                 .invoke_rich(name, args_json)
                 .await
-                .map_err(|e| format!("{e:#}"))
+                .map_err(|e| format!("{e:#}"))?;
+            externalize_tool_output_images(
+                &self.workspace,
+                &self.in_memory_blobs,
+                &mut output.blocks,
+            )
+            .await;
+            Ok(output)
         } else {
             Err("tool provider not configured".to_string())
         }
+    }
+}
+
+/// Normalizes and stores any inline `ContentBlock::Image` returned by an
+/// embedder/MCP tool into the content-addressed blob store, replacing it with
+/// a compact `ContentBlock::ImageRef`.
+async fn externalize_tool_output_images(
+    workspace: &Workspace,
+    mem_store: &Arc<std::sync::Mutex<crate::blobs::MemoryBlobStore>>,
+    blocks: &mut Vec<crate::hooks::ContentBlock>,
+) {
+    use crate::hooks::ContentBlock;
+    use base64::Engine as _;
+
+    if !blocks.iter().any(|b| matches!(b, ContentBlock::Image(_))) {
+        return;
+    }
+
+    let workspace = workspace.clone();
+    let mem_store = mem_store.clone();
+    let mut taken = std::mem::take(blocks);
+    let max_b64 = (crate::blobs::MAX_OUTPUT_BYTES * 4) / 3;
+    if let Ok(updated) = tokio::task::spawn_blocking(move || {
+        for block in &mut taken {
+            if let ContentBlock::Image(img) = block
+                && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&img.data_base64)
+            {
+                match crate::blobs::store_image_blob(&workspace, &mem_store, &img.mime_type, raw) {
+                    Ok(img_ref) => *block = ContentBlock::ImageRef(img_ref),
+                    Err(e) if img.data_base64.len() > max_b64 => {
+                        *block = ContentBlock::Text(format!("[image omitted: {e}]"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        taken
+    })
+    .await
+    {
+        *blocks = updated;
     }
 }
 
@@ -1001,6 +1156,7 @@ pub fn add_to_linker<T: Send + 'static>(
     bindings::molecule::agent::events::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::agent::spawn::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::agent::jobs::add_to_linker::<T, RunStateData>(linker, get)?;
+    bindings::molecule::agent::blobs::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::model::chat::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::process::spawn::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::tools::call::add_to_linker::<T, RunStateData>(linker, get)?;

@@ -557,32 +557,61 @@ impl Workspace {
         full: &Path,
         mime_type: &'static str,
         bytes: &[u8],
-    ) -> crate::react::ToolResultData {
+        blob_store: Option<&dyn BlobStore>,
+    ) -> Result<crate::react::ToolResultData, String> {
         use base64::Engine as _;
 
-        let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let summary = format!("[image: {path} ({mime_type}, {} bytes)]", bytes.len());
-        let text = match self.discover_scoped_agents_md(full) {
-            Some(scoped) => format!("{summary}\n\n{scoped}"),
-            None => summary,
-        };
-        crate::react::ToolResultData {
-            text: text.clone(),
-            blocks: vec![
-                crate::react::ContentBlock::Text(text),
+        let (summary_mime, summary_bytes, image_block) = if let Some(store) = blob_store {
+            let stored = store
+                .store_image(mime_type, bytes)
+                .map_err(|e| format!("read_file {}: {e}", full.display()))?;
+            (
+                stored.mime_type.clone(),
+                stored.bytes as usize,
+                crate::react::ContentBlock::ImageRef {
+                    mime_type: stored.mime_type,
+                    sha256: stored.sha256,
+                    bytes: stored.bytes,
+                },
+            )
+        } else {
+            let data_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            (
+                mime_type.to_owned(),
+                bytes.len(),
                 crate::react::ContentBlock::Image {
                     mime_type: mime_type.to_owned(),
                     data_base64,
                 },
-            ],
+            )
+        };
+        let summary = format!("[image: {path} ({summary_mime}, {summary_bytes} bytes)]");
+        let text = match self.discover_scoped_agents_md(full) {
+            Some(scoped) => format!("{summary}\n\n{scoped}"),
+            None => summary,
+        };
+        Ok(crate::react::ToolResultData {
+            text: text.clone(),
+            blocks: vec![crate::react::ContentBlock::Text(text), image_block],
             is_error: false,
-        }
+        })
     }
 
     /// Reads a text or image file, returning a multimodal `ContentBlock::Image`
     /// for magic-byte-verified PNG/JPEG/GIF/WebP files and plain text (recorded
     /// in the read ledger) for UTF-8 files.
     pub fn read_file_rich(&mut self, path: &str) -> Result<crate::react::ToolResultData, String> {
+        self.read_file_rich_with_blobs(path, None)
+    }
+
+    /// Reads a text or image file, storing image files via `blob_store` (emitting
+    /// compact `ContentBlock::ImageRef` blocks) when provided, or falling back to
+    /// inline `ContentBlock::Image` when `blob_store` is `None`.
+    pub fn read_file_rich_with_blobs(
+        &mut self,
+        path: &str,
+        blob_store: Option<&dyn BlobStore>,
+    ) -> Result<crate::react::ToolResultData, String> {
         let full = self.resolve(path)?;
         if let Some(ext) = image_extension(&full) {
             if let Ok(meta) = std::fs::metadata(&full)
@@ -610,7 +639,7 @@ impl Workspace {
                     bytes.len()
                 ));
             };
-            return Ok(self.image_result(path, &full, mime_type, &bytes));
+            return self.image_result(path, &full, mime_type, &bytes, blob_store);
         }
 
         match std::fs::read_to_string(&full) {
@@ -633,7 +662,7 @@ impl Workspace {
                     && bytes.len() <= MAX_IMAGE_FILE_BYTES
                     && let Some(mime_type) = sniff_image_mime(&bytes)
                 {
-                    return Ok(self.image_result(path, &full, mime_type, &bytes));
+                    return self.image_result(path, &full, mime_type, &bytes, blob_store);
                 }
                 Err(format!("read_file {}: {e}", full.display()))
             }
@@ -1062,12 +1091,30 @@ mod tests {
     }
 }
 
+/// Compact content-addressed reference returned by [`BlobStore::store_image`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredImageBlob {
+    pub mime_type: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+/// Optional host-backed content-addressed image blob store.
+///
+/// When wired into [`Builtins`], image reads store bytes through the host
+/// (allowing native normalization and deduplication on disk) and place only a
+/// compact [`crate::react::ContentBlock::ImageRef`] in session history.
+pub trait BlobStore: Send + Sync {
+    fn store_image(&self, mime_type: &str, data: &[u8]) -> Result<StoredImageBlob, String>;
+}
+
 /// Executes the built-in tools: the file tools against one `Workspace` and
 /// `bash` against one shell session that keeps its cwd and env across calls.
 pub struct Builtins {
     files: Workspace,
     host: std::sync::Arc<dyn crate::bash::CommandHost>,
     jobs: Option<std::sync::Arc<dyn crate::bash::BackgroundJobs>>,
+    blobs: Option<std::sync::Arc<dyn BlobStore>>,
     shell: Option<crate::bash::BashSession>,
     runtime: tokio::runtime::Runtime,
     bash_only: bool,
@@ -1098,6 +1145,7 @@ impl Builtins {
             files,
             host,
             jobs: None,
+            blobs: None,
             shell: None,
             runtime,
             bash_only,
@@ -1111,6 +1159,12 @@ impl Builtins {
     /// Whole-script jobs. Absent means `run_in_background` is refused.
     pub fn with_jobs(mut self, jobs: std::sync::Arc<dyn crate::bash::BackgroundJobs>) -> Self {
         self.jobs = Some(jobs);
+        self
+    }
+
+    /// Content-addressed image blob store. Absent falls back to inline base64.
+    pub fn with_blob_store(mut self, blobs: std::sync::Arc<dyn BlobStore>) -> Self {
+        self.blobs = Some(blobs);
         self
     }
 
@@ -1157,7 +1211,10 @@ impl Builtins {
                     is_error: true,
                 };
             };
-            return match self.files.read_file_rich(path) {
+            return match self
+                .files
+                .read_file_rich_with_blobs(path, self.blobs.as_deref())
+            {
                 Ok(data) => data,
                 Err(text) => crate::react::ToolResultData {
                     text,
@@ -2098,5 +2155,41 @@ mod builtin_dispatch_tests {
         assert_eq!(txt.text, "hello world");
         assert!(txt.blocks.is_empty());
         ws.edit_file("note.txt", "hello", "hi").unwrap();
+    }
+
+    #[test]
+    fn test_read_file_rich_with_blob_store_returns_image_ref() {
+        struct RecordingBlobs;
+        impl BlobStore for RecordingBlobs {
+            fn store_image(
+                &self,
+                _mime_type: &str,
+                data: &[u8],
+            ) -> Result<StoredImageBlob, String> {
+                Ok(StoredImageBlob {
+                    mime_type: "image/webp".to_string(),
+                    sha256: "b".repeat(64),
+                    bytes: data.len() as u64,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01";
+        std::fs::write(dir.path().join("big.png"), png).unwrap();
+
+        let mut ws = Workspace::new(dir.path());
+        let res = ws
+            .read_file_rich_with_blobs("big.png", Some(&RecordingBlobs))
+            .unwrap();
+        assert!(!res.is_error);
+        assert!(res.text.contains("image/webp"));
+        assert!(matches!(
+            res.blocks.as_slice(),
+            [
+                crate::react::ContentBlock::Text(_),
+                crate::react::ContentBlock::ImageRef { mime_type, sha256, bytes }
+            ] if mime_type == "image/webp" && sha256 == &"b".repeat(64) && *bytes == png.len() as u64
+        ));
     }
 }

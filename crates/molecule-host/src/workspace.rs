@@ -204,7 +204,7 @@ impl Workspace {
         &self.extra_mounts
     }
 
-    fn directory(&self) -> anyhow::Result<&fs::File> {
+    pub(crate) fn directory(&self) -> anyhow::Result<&fs::File> {
         match self.dir.as_ref() {
             Ok(file) => Ok(file),
             Err(e) => anyhow::bail!("workspace directory open failed: {e}"),

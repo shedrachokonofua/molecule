@@ -68,6 +68,12 @@ pub enum ContentBlock {
         mime_type: String,
         data_base64: String,
     },
+    ImageRef {
+        mime_type: String,
+        sha256: String,
+        #[serde(default)]
+        bytes: u64,
+    },
     Audio {
         mime_type: String,
         data_base64: String,

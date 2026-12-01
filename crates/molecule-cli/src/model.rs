@@ -270,6 +270,12 @@ fn openai_blocks_value(fallback_text: &str, blocks: &[ContentBlock]) -> serde_js
                     },
                 }));
             }
+            ContentBlock::ImageRef(img_ref) => {
+                parts.push(serde_json::json!({
+                    "type": "text",
+                    "text": format!("[image unavailable: {} ({} bytes)]", img_ref.mime_type, img_ref.bytes),
+                }));
+            }
             ContentBlock::Audio(aud) => {
                 let format = aud.mime_type.rsplit('/').next().unwrap_or("wav");
                 parts.push(serde_json::json!({
@@ -311,6 +317,12 @@ fn anthropic_blocks_value(fallback_text: &str, blocks: &[ContentBlock]) -> serde
                         "media_type": img.mime_type,
                         "data": img.data_base64,
                     },
+                }));
+            }
+            ContentBlock::ImageRef(img_ref) => {
+                parts.push(serde_json::json!({
+                    "type": "text",
+                    "text": format!("[image unavailable: {} ({} bytes)]", img_ref.mime_type, img_ref.bytes),
                 }));
             }
             ContentBlock::Audio(aud) => {

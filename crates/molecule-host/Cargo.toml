@@ -28,6 +28,9 @@ serde_json = { workspace = true }
 regex = { workspace = true }
 async-trait = { workspace = true }
 cap-primitives = "=4.0.3"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+webp = { version = "0.3", default-features = false }
 sha2 = "0.10"
 tempfile = "3"
 

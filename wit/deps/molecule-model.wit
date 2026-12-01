@@ -6,6 +6,12 @@ interface types {
         data-base64: string,
     }
 
+    record image-ref-block {
+        mime-type: string,
+        sha256: string,
+        bytes: u64,
+    }
+
     record audio-block {
         mime-type: string,
         data-base64: string,
@@ -21,6 +27,7 @@ interface types {
     variant content-block {
         text(string),
         image(image-block),
+        image-ref(image-ref-block),
         audio(audio-block),
         resource-link(resource-link-block),
     }

@@ -76,6 +76,7 @@ fn test_wit_contract() {
         ("molecule", "agent", "events"),
         ("molecule", "agent", "spawn"),
         ("molecule", "agent", "jobs"),
+        ("molecule", "agent", "blobs"),
     ];
 
     for (ns, pkg_name, iface_name) in required_interfaces {
