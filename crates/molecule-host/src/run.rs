@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
 use tracing::Instrument;
+use tracing::instrument::WithSubscriber;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -548,7 +549,8 @@ impl Host {
                 cancel_notify_inner.notify_waiters();
                 res
             }
-            .in_current_span(),
+            .in_current_span()
+            .with_current_subscriber(),
         );
 
         RunHandle {
