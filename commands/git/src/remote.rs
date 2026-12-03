@@ -23,6 +23,70 @@ fn arguments(args: &[String], ff_only: bool) -> Result<(bool, Vec<&str>)> {
     Ok((quiet, positional))
 }
 
+#[derive(Default)]
+struct FetchArgs<'a> {
+    quiet: bool,
+    depth: Option<i32>,
+    branch: Option<&'a str>,
+    single_branch: bool,
+    no_tags: bool,
+    positional: Vec<&'a str>,
+}
+
+fn fetch_arguments(args: &[String]) -> Result<FetchArgs<'_>> {
+    let mut result = FetchArgs::default();
+    let mut args = args.iter();
+    let mut options = true;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--" if options => options = false,
+            "-q" | "--quiet" if options => result.quiet = true,
+            "--single-branch" if options => result.single_branch = true,
+            "--no-tags" if options => result.no_tags = true,
+            "--depth" if options => {
+                let value = args.next().ok_or("--depth requires a value")?;
+                result.depth = Some(
+                    value
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--depth requires a positive integer")?,
+                );
+            }
+            "--branch" | "-b" if options => {
+                result.branch = Some(args.next().ok_or("--branch requires a value")?)
+            }
+            value if options && value.starts_with('-') => {
+                return Err(format!("unsupported option '{value}'").into())
+            }
+            value => result.positional.push(value),
+        }
+    }
+    Ok(result)
+}
+
+fn fetch_options(args: &FetchArgs<'_>) -> git2::FetchOptions<'static> {
+    let mut options = git2::FetchOptions::new();
+    if let Some(depth) = args.depth {
+        options.depth(depth);
+    }
+    if args.no_tags {
+        options.download_tags(git2::AutotagOption::None);
+    }
+    options
+}
+
+fn default_branch(remote: &mut git2::Remote<'_>) -> std::result::Result<String, git2::Error> {
+    remote.connect(git2::Direction::Fetch)?;
+    let branch = remote
+        .default_branch()?
+        .as_str()
+        .ok_or_else(|| git2::Error::from_str("remote branch is not UTF-8"))?
+        .to_owned();
+    remote.disconnect()?;
+    Ok(branch)
+}
+
 pub fn clone(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     let args = fetch_arguments(args)?;
     let (url, directory) = match args.positional.as_slice() {
@@ -40,8 +104,37 @@ pub fn clone(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     if directory.is_empty() {
         return Err("clone destination is empty".into());
     }
-    git2::build::RepoBuilder::new().clone(url, Path::new(directory))?;
-    if !quiet {
+    let mut builder = git2::build::RepoBuilder::new();
+    builder.fetch_options(fetch_options(&args));
+    if let Some(branch) = args.branch {
+        builder.branch(branch);
+    }
+    if args.single_branch || args.depth.is_some() {
+        builder.clone_local(git2::build::CloneLocal::None);
+        let branch = args.branch.map(str::to_owned);
+        builder.remote_create(move |repo, name, url| {
+            let reference = match &branch {
+                Some(branch) => format!("refs/heads/{branch}"),
+                None => default_branch(&mut repo.remote_anonymous(url)?)?,
+            };
+            let short = reference.strip_prefix("refs/heads/").unwrap_or(&reference);
+            repo.remote_with_fetch(
+                name,
+                url,
+                &format!("+{reference}:refs/remotes/{name}/{short}"),
+            )
+        });
+    }
+    let repo = builder.clone(url, Path::new(directory))?;
+    if args.no_tags {
+        // Stock libgit2 forces tags during clone; the WASI build patches this upstream behavior.
+        for reference in repo.references_glob("refs/tags/*")? {
+            reference?.delete()?;
+        }
+        repo.config()?
+            .set_str("remote.origin.tagOpt", "--no-tags")?;
+    }
+    if !args.quiet {
         writeln!(out, "Cloning into '{directory}'...")?;
     }
     Ok(())
@@ -52,8 +145,24 @@ pub fn fetch(args: &[String], out: &mut Vec<u8>) -> Result<()> {
     let repo = open()?;
     let name = args.positional.first().copied().unwrap_or("origin");
     let mut remote = repo.find_remote(name)?;
-    remote.fetch(&positional[1.min(positional.len())..], None, None)?;
-    if !quiet {
+    let branch = if let Some(branch) = args.branch {
+        Some(format!("refs/heads/{branch}"))
+    } else if args.single_branch {
+        Some(default_branch(&mut remote)?)
+    } else {
+        None
+    };
+    let reference = branch.as_ref().map(|branch| {
+        let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        format!("+{branch}:refs/remotes/{name}/{short}")
+    });
+    let refspecs = if let Some(reference) = reference.as_deref() {
+        vec![reference]
+    } else {
+        args.positional[1.min(args.positional.len())..].to_vec()
+    };
+    remote.fetch(&refspecs, Some(&mut fetch_options(&args)), None)?;
+    if !args.quiet {
         writeln!(out, "From {}", remote.url().unwrap_or(name))?;
     }
     Ok(())
@@ -169,4 +278,82 @@ pub fn push(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         writeln!(out, "To {}", remote.url().unwrap_or(name))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_accepts_shallow_branch_flags() {
+        let args = [
+            "--depth",
+            "1",
+            "--branch",
+            "main",
+            "--single-branch",
+            "--no-tags",
+            "missing-url",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        let err = clone(&args, &mut Vec::new()).unwrap_err().to_string();
+        assert!(!err.contains("unsupported option"), "{err}");
+    }
+
+    #[test]
+    fn fetch_accepts_shallow_and_no_tags_flags() {
+        let args = ["--depth", "1", "--no-tags", "missing-remote"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let err = fetch(&args, &mut Vec::new()).unwrap_err().to_string();
+        assert!(!err.contains("unsupported option"), "{err}");
+    }
+
+    #[test]
+    fn clone_single_branch_does_not_import_other_branches_or_tags() {
+        let root = std::env::temp_dir().join(format!("molecule-git-clone-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        let repo = Repository::init(&source).unwrap();
+        let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let signature = git2::Signature::now("test", "test@example.com").unwrap();
+        let id = repo
+            .commit(
+                Some("refs/heads/main"),
+                &signature,
+                &signature,
+                "first",
+                &tree,
+                &[],
+            )
+            .unwrap();
+        let commit = repo.find_commit(id).unwrap();
+        repo.branch("other", &commit, false).unwrap();
+        repo.tag_lightweight("v1", commit.as_object(), false)
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let args = vec![
+            "--branch".into(),
+            "other".into(),
+            "--single-branch".into(),
+            "--no-tags".into(),
+            source.to_str().unwrap().into(),
+            destination.to_str().unwrap().into(),
+        ];
+        clone(&args, &mut Vec::new()).unwrap();
+        let cloned = Repository::open(&destination).unwrap();
+        assert!(cloned.find_reference("refs/remotes/origin/other").is_ok());
+        assert!(cloned.find_reference("refs/remotes/origin/main").is_err());
+        assert!(cloned.find_reference("refs/tags/v1").is_err());
+        drop(cloned);
+        drop(commit);
+        drop(tree);
+        drop(repo);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

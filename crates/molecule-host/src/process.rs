@@ -750,6 +750,20 @@ struct ChunkWriter {
     sender: tokio::sync::mpsc::Sender<OutputChunk>,
     is_stderr: bool,
     output_failed: Arc<AtomicBool>,
+    reservation: std::sync::Mutex<
+        Option<
+            Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<
+                                tokio::sync::mpsc::OwnedPermit<OutputChunk>,
+                                tokio::sync::mpsc::error::SendError<()>,
+                            >,
+                        > + Send,
+                >,
+            >,
+        >,
+    >,
 }
 
 impl AsyncWrite for ChunkWriter {
@@ -766,11 +780,17 @@ impl AsyncWrite for ChunkWriter {
                 "command output buffer full or closed",
             )));
         }
-        match self.sender.try_reserve() {
-            Ok(permit) => {
+        let this = self.get_mut();
+        let mut reservation = this.reservation.lock().unwrap();
+        let future =
+            reservation.get_or_insert_with(|| Box::pin(this.sender.clone().reserve_owned()));
+        match future.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(permit)) => {
+                *reservation = None;
                 let n = buf.len().min(16 * 1024);
                 let bytes = buf[..n].to_vec();
-                permit.send(if self.is_stderr {
+                permit.send(if this.is_stderr {
                     OutputChunk::Stderr(bytes)
                 } else {
                     OutputChunk::Stdout(bytes)
@@ -843,6 +863,13 @@ impl ChildProcess {
     pub async fn wait(&mut self) -> i32 {
         if let Some(code) = self.exit_code {
             return code;
+        }
+        let mut sizes = (0usize, 0usize);
+        for chunk in &self.pending {
+            match chunk {
+                OutputChunk::Stdout(bytes) => sizes.0 += bytes.len(),
+                OutputChunk::Stderr(bytes) => sizes.1 += bytes.len(),
+            }
         }
         let mut closed = false;
         let mut overflow = false;
@@ -1269,21 +1296,55 @@ mod tests {
         }
         assert!(!output_failed.load(Ordering::Relaxed));
 
-        // 65th write should fail
-        let res = writer.write(&data).await;
-        assert!(res.is_err(), "65th write must error due to full buffer");
-        assert!(output_failed.load(Ordering::Relaxed));
+        let write = writer.write(&data);
+        tokio::pin!(write);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut write)
+                .await
+                .is_err(),
+            "a full queue must apply backpressure"
+        );
+        assert!(matches!(
+            receiver.recv().await,
+            Some(OutputChunk::Stdout(_))
+        ));
+        assert_eq!(write.await.unwrap(), 10);
+        assert!(!output_failed.load(Ordering::Relaxed));
+    }
 
-        // Enqueued items should be exactly 64
-        let mut count = 0;
-        while let Ok(chunk) = receiver.try_recv() {
-            match chunk {
-                OutputChunk::Stdout(b) => assert_eq!(b.len(), 10),
-                _ => panic!("expected stdout chunk"),
+    #[tokio::test]
+    async fn test_wait_drains_backpressured_output_without_losing_it() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let handle = tokio::spawn(async move {
+            for _ in 0..3 {
+                sender
+                    .send(OutputChunk::Stdout(b"line\n".to_vec()))
+                    .await
+                    .unwrap();
             }
-            count += 1;
+            0
+        });
+        let mut child = ChildProcess {
+            receiver,
+            pending: std::collections::VecDeque::new(),
+            join_handle: Some(handle),
+            exit_code: None,
+            start: Arc::new(tokio::sync::Notify::new()),
+            detach: false,
+        };
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), child.wait())
+                .await
+                .unwrap(),
+            0
+        );
+        let mut bytes = Vec::new();
+        while let Some(chunk) = child.read().await {
+            if let OutputChunk::Stdout(part) = chunk {
+                bytes.extend(part);
+            }
         }
-        assert_eq!(count, 64, "expected exactly 64 enqueued chunks");
+        assert_eq!(bytes, b"line\nline\nline\n");
     }
 
     const LOOPING_COMMAND_WAT: &str = r#"
