@@ -1129,7 +1129,14 @@ fn cap_tool_output(
             })
             .unwrap_or(false);
     if paged {
-        output
+        if output.chars().count() > tools::RESULT_CAP_CHARS {
+            format!(
+                "{}\n[Read the remainder with read_file using offset and column.]",
+                tools::cap_result(&output)
+            )
+        } else {
+            output
+        }
     } else {
         tools::cap_result_with_offload(&output, &call.id, offload)
     }
@@ -1289,10 +1296,12 @@ mod tests {
     }
 
     #[test]
-    fn paginated_read_keeps_oversized_lines() {
+    fn paginated_read_caps_oversized_lines_without_offloading() {
         let output = "x".repeat(crate::tools::RESULT_CAP_CHARS + 1);
         let paged = call("read_file", r#"{"path":"file","offset":1}"#);
-        assert_eq!(cap_tool_output(&paged, output.clone(), false, None), output);
+        let capped = cap_tool_output(&paged, output.clone(), false, None);
+        assert!(capped.contains("output truncated"));
+        assert!(capped.contains("offset and column"));
         assert_ne!(cap_tool_output(&paged, output.clone(), true, None), output);
         let unpaged = call("read_file", r#"{"path":"file"}"#);
         assert_ne!(
