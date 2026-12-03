@@ -42,6 +42,10 @@ pub fn enforce_summary_bound(summary: &str) -> String {
     }
 }
 
+/// Prefix shared by [`STUB_TEXT`] and offload elision notes, used to recognize
+/// observations that have already been elided so later stub passes skip them.
+const ELIDED_PREFIX: &str = "[output elided to save context";
+
 /// Text that replaces a stubbed tool output. It keeps the observation's place in
 /// the transcript, so the call and its result stay paired.
 pub const STUB_TEXT: &str = "[output elided to save context]";
@@ -117,8 +121,13 @@ pub(crate) fn stub_before_index(
                 output,
                 blocks,
                 is_error,
-            } if i < before_idx && (output.len() > STUB_TEXT.len() || !blocks.is_empty()) => {
-                let replacement = if let Some(dir) = offload_dir {
+            } if i < before_idx
+                && ((output.len() > STUB_TEXT.len() && !output.starts_with(ELIDED_PREFIX))
+                    || !blocks.is_empty()) =>
+            {
+                let replacement = if output.starts_with(ELIDED_PREFIX) {
+                    output.clone()
+                } else if let Some(dir) = offload_dir {
                     let fname = format!("elided-{}.txt", crate::tools::sanitize_handle_id(call_id));
                     let path = dir.join(fname);
                     let saved = std::fs::create_dir_all(dir)
@@ -126,7 +135,7 @@ pub(crate) fn stub_before_index(
                         .is_ok();
                     if saved {
                         let note = format!(
-                            "[output elided to save context; full {} bytes saved to {}]",
+                            "{ELIDED_PREFIX}; full {} bytes saved to {}]",
                             output.len(),
                             path.display()
                         );
@@ -866,5 +875,117 @@ mod tests {
             std::fs::read_to_string(offload.join("elided-c1.txt")).unwrap(),
             big
         );
+    }
+
+    #[test]
+    fn test_repeated_stub_passes_preserve_notes_and_offloaded_files() {
+        assert!(STUB_TEXT.starts_with(ELIDED_PREFIX));
+
+        for (bytes, window) in [(5_000usize, 40_000u32), (200usize, 4_000u32)] {
+            let dir = tempfile::tempdir().unwrap();
+            let offload = dir.path().join("outputs");
+            let mut history = vec![Message::User("task".to_string())];
+            let mut originals = Vec::new();
+            for i in 0..40 {
+                let id = format!("c{i}");
+                let body = format!("{id}:{}", "x".repeat(bytes.saturating_sub(id.len() + 1)));
+                originals.push((id.clone(), body.clone()));
+                history.push(assistant(&id));
+                history.push(observation(&id, &body));
+            }
+
+            let first_pass = stub_middle_with_offload(&history, window, Some(&offload));
+            assert_ne!(first_pass, history, "pass 1 must stub older observations");
+
+            let stubbed_ids: Vec<(usize, String, String)> = originals
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (id, orig))| {
+                    let msg_idx = 2 + 2 * i;
+                    match &first_pass[msg_idx] {
+                        Message::Observation { output, .. } if output != orig => {
+                            assert!(
+                                output.starts_with(ELIDED_PREFIX),
+                                "stubbed observation {id} must start with ELIDED_PREFIX, got {output:?}"
+                            );
+                            assert!(
+                                output.contains(&format!("elided-{id}.txt")),
+                                "stubbed observation {id} must point to its offload file, got {output:?}"
+                            );
+                            let saved = std::fs::read_to_string(
+                                offload.join(format!("elided-{id}.txt")),
+                            )
+                            .unwrap();
+                            assert_eq!(saved, *orig, "pass 1 must persist original for {id}");
+                            Some((msg_idx, id.clone(), output.clone()))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            assert!(!stubbed_ids.is_empty(), "expected stubbed observations");
+
+            let mut current = first_pass;
+            for pass in 2..=6 {
+                let next = stub_middle_with_offload(&current, window, Some(&offload));
+                assert_eq!(
+                    next, current,
+                    "pass {pass} must not rewrite already-stubbed observations (bytes={bytes}, window={window})"
+                );
+                current = next;
+                for (msg_idx, id, note) in &stubbed_ids {
+                    match &current[*msg_idx] {
+                        Message::Observation { output, .. } => {
+                            assert_eq!(output, note, "pass {pass} changed note for {id}");
+                        }
+                        other => panic!("expected observation, got {other:?}"),
+                    }
+                    let orig = &originals[(*msg_idx - 2) / 2].1;
+                    let saved =
+                        std::fs::read_to_string(offload.join(format!("elided-{id}.txt"))).unwrap();
+                    assert_eq!(
+                        saved, *orig,
+                        "pass {pass} overwrote saved original for {id}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_stub_before_index_does_not_overwrite_offload_for_elided_observation_with_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let offload = dir.path().join("outputs");
+        std::fs::create_dir_all(&offload).unwrap();
+        let path = offload.join("elided-c0.txt");
+        let original = "original payload".repeat(50);
+        std::fs::write(&path, &original).unwrap();
+        let note = format!(
+            "{ELIDED_PREFIX}; full {} bytes saved to {}]",
+            original.len(),
+            path.display()
+        );
+        let history = vec![
+            Message::User("task".to_string()),
+            assistant("c0"),
+            Message::Observation {
+                call_id: "c0".to_string(),
+                output: note.clone(),
+                blocks: vec![ContentBlock::Text("extra".to_string())],
+                is_error: false,
+            },
+        ];
+
+        let compacted = stub_before_index(&history, history.len(), Some(&offload));
+        assert_eq!(
+            compacted[2],
+            Message::Observation {
+                call_id: "c0".to_string(),
+                output: note,
+                blocks: Vec::new(),
+                is_error: false,
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 }
