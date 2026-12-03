@@ -5,6 +5,32 @@
 //! `wasm32`, so native builds compile this crate as an empty library and the
 //! SDK's unit tests run without a component toolchain.
 
+#[cfg(any(test, target_arch = "wasm32"))]
+const SUMMARY_PROMPT: &str = "Summarize the conversation for continuing the work. Use concise sections:\n\
+Request and goals: what the user asked for and constraints.\n\
+Current state: what has been completed and what is in progress.\n\
+Files and artifacts: exact paths, important changes, and where to find relevant information.\n\
+Decisions: choices made and their rationale.\n\
+Errors and unresolved issues: exact error messages, failed attempts, and remaining blockers.\n\
+Next steps: concrete actions to continue.\n\
+Preserve specific identifiers and facts; do not invent details. Plain text only; do not call tools.";
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn summary_prompt_preserves_continuation_details() {
+        for detail in [
+            "paths",
+            "Errors",
+            "Decisions",
+            "Current state",
+            "Next steps",
+        ] {
+            assert!(super::SUMMARY_PROMPT.contains(detail));
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod component {
     wit_bindgen::generate!({
@@ -186,12 +212,12 @@ mod component {
         fn respond(
             &mut self,
             history: &[react::Message],
-            plan: Option<&str>,
+            _plan: Option<&str>,
             pieces: &mut dyn FnMut(StreamPiece),
         ) -> Result<Turn, String> {
             let mut messages = vec![model_types::Message {
                 role: model_types::Role::System,
-                content: system_content(&self.system, plan),
+                content: self.system.clone(),
                 blocks: Vec::new(),
                 reasoning: None,
                 tool_calls: Vec::new(),
@@ -251,7 +277,7 @@ mod component {
             let messages = vec![
                 model_types::Message {
                     role: model_types::Role::System,
-                    content: SUMMARY_PROMPT.to_string(),
+                    content: super::SUMMARY_PROMPT.to_string(),
                     blocks: Vec::new(),
                     reasoning: None,
                     tool_calls: Vec::new(),
@@ -308,8 +334,6 @@ mod component {
         }
     }
 
-    const SUMMARY_PROMPT: &str = "Summarize the work so far in a few short paragraphs: what was asked, what was learned, what was changed, and what remains. Plain text only; do not call tools.";
-
     /// The configured prompt followed by the skill catalog under `/skills`, if the
     /// embedder mounted any. Only names and descriptions go in; the model reads a
     /// skill's files with its tools when a task calls for it.
@@ -320,12 +344,6 @@ mod component {
             system.to_string()
         } else {
             format!("{system}\n\n{catalog}")
-        }
-    }
-    fn system_content(system: &str, plan: Option<&str>) -> String {
-        match plan {
-            Some(plan) => format!("{system}\n\nCurrent plan:\n{plan}"),
-            None => system.to_string(),
         }
     }
 
