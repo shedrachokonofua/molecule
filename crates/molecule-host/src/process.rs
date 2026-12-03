@@ -871,35 +871,37 @@ impl ChildProcess {
         }
         let mut closed = false;
         let mut overflow = false;
+        let mut result = None;
         if let Some(handle) = self.join_handle.as_mut() {
-            loop {
+            while !closed || result.is_none() {
                 tokio::select! {
-                    result = &mut *handle => {
-                        let code = if overflow { -1 } else { result.unwrap_or(-1) };
-                        self.join_handle = None;
-                        self.exit_code = Some(code);
-                        return code;
+                    joined = &mut *handle, if result.is_none() => {
+                        result = Some(joined.unwrap_or(-1));
                     }
                     chunk = self.receiver.recv(), if !closed => {
                         match chunk {
-                            Some(chunk) => {
+                            Some(chunk) if !overflow => {
                                 let size = match &chunk {
                                     OutputChunk::Stdout(bytes) => { sizes.0 += bytes.len(); sizes.0 },
                                     OutputChunk::Stderr(bytes) => { sizes.1 += bytes.len(); sizes.1 },
                                 };
                                 if size > OUTPUT_CAP_BYTES {
                                     overflow = true;
-                                    closed = true;
                                     self.receiver.close();
                                 } else {
                                     self.pending.push_back(chunk);
                                 }
                             }
+                            Some(_) => {},
                             None => closed = true,
                         }
                     }
                 }
             }
+            let code = if overflow { -1 } else { result.unwrap_or(-1) };
+            self.join_handle = None;
+            self.exit_code = Some(code);
+            return code;
         }
         self.exit_code.unwrap_or(0)
     }
@@ -1343,6 +1345,32 @@ mod tests {
             }
         }
         assert_eq!(bytes, b"line\nline\nline\n");
+    }
+
+    #[tokio::test]
+    async fn test_wait_enforces_cap_after_child_has_exited() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender.send(OutputChunk::Stdout(vec![1])).await.unwrap();
+        drop(sender);
+        let handle = tokio::spawn(async { 0 });
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let retained = OutputChunk::Stdout(vec![0; OUTPUT_CAP_BYTES]);
+        let mut child = ChildProcess {
+            receiver,
+            pending: std::collections::VecDeque::from([retained]),
+            join_handle: Some(handle),
+            exit_code: None,
+            start: Arc::new(tokio::sync::Notify::new()),
+            detach: false,
+        };
+        assert_eq!(child.wait().await, -1);
+        match child.read().await {
+            Some(OutputChunk::Stdout(bytes)) => assert_eq!(bytes.len(), OUTPUT_CAP_BYTES),
+            _ => panic!("expected retained stdout"),
+        }
+        assert!(child.read().await.is_none());
     }
 
     const LOOPING_COMMAND_WAT: &str = r#"

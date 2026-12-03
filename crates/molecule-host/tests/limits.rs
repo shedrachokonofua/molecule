@@ -589,6 +589,7 @@ const LOOPING_AGENT_WAT: &str = r#"
             (type $limits (record
                 (field "max-turns" u32)
                 (field "deadline-ms" u64)
+                (field "child-max-turns" (option u32))
                 (field "context-window" u32)
                 (field "spawn-depth-remaining" u32)
                 (field "spawn-max-concurrency" u32)
@@ -601,6 +602,9 @@ const LOOPING_AGENT_WAT: &str = r#"
                 (field "answer-schema" (option string))
                 (field "plan" bool)
                 (field "reasoning-effort" (option string))
+                (field "cache-key" (option string))
+                (field "answer-repair-attempts" (option u32))
+                (field "max-identical-failures" (option u32))
             ))
             (type $u8-list (list u8))
             (type $request (record
@@ -611,8 +615,9 @@ const LOOPING_AGENT_WAT: &str = r#"
             (type $usage (record
                 (field "input-tokens" u64)
                 (field "output-tokens" u64)
+                (field "cached-input-tokens" (option u64))
             ))
-            (type $status (enum "completed" "canceled" "failed" "stuck"))
+            (type $status (enum "completed" "canceled" "failed" "stuck" "max-turns" "deadline"))
             (type $outcome (record
                 (field "status" $status)
                 (field "answer" string)
@@ -780,7 +785,8 @@ use std::io::Write;
 
 fn main() {
     let chunk = vec![b'a'; 8192];
-    for _ in 0..512 {
+    let count: usize = std::env::args().nth(1).unwrap().parse().unwrap();
+    for _ in 0..count {
         if std::io::stdout().write_all(&chunk).is_err() {
             break;
         }
@@ -807,43 +813,38 @@ fn main() {
     let temp_work = tempfile::tempdir()?;
     let ws = Workspace::new(temp_work.path().to_path_buf(), WorkspaceMode::ReadWrite);
 
-    let spec = CommandSpec::new("prolific", Vec::<String>::new());
-    let limits = Limits {
-        epoch_deadline: Duration::from_secs(2),
-        memory_bytes: 512 * 1024 * 1024,
-    };
-
-    let mut child = molecule_host::process::spawn_command(&registry, &ws, &spec, &limits, None);
-
-    // do not read until wait() completes under a 3 s timeout
-    let code = tokio::time::timeout(Duration::from_secs(3), child.wait())
-        .await
-        .expect("wait() timed out");
-    assert_eq!(
-        code, -1,
-        "expected exit code -1 due to output buffer overflow"
-    );
-
-    let mut total_chunks = 0;
-    let mut total_bytes = 0;
-    while let Some(chunk) = child.read().await {
-        total_chunks += 1;
-        let len = match chunk {
-            molecule_host::process::OutputChunk::Stdout(b) => b.len(),
-            molecule_host::process::OutputChunk::Stderr(b) => b.len(),
+    for (count, expected_code) in [(512, 0), (1536, -1)] {
+        let spec = CommandSpec::new("prolific", vec![count.to_string()]);
+        let limits = Limits {
+            epoch_deadline: Duration::from_secs(5),
+            memory_bytes: 512 * 1024 * 1024,
         };
-        assert!(len <= 16 * 1024, "chunk len {len} exceeds 16 KiB");
-        total_bytes += len;
-    }
 
-    assert!(
-        total_chunks <= 64,
-        "expected <=64 chunks, got {total_chunks}"
-    );
-    assert!(
-        total_bytes <= 1024 * 1024,
-        "expected combined <=1 MiB, got {total_bytes}"
-    );
+        let mut child = molecule_host::process::spawn_command(&registry, &ws, &spec, &limits, None);
+        let code = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("wait() timed out");
+        assert_eq!(code, expected_code, "unexpected exit for {count} chunks");
+
+        let mut total_bytes = 0;
+        while let Some(chunk) = child.read().await {
+            let len = match chunk {
+                molecule_host::process::OutputChunk::Stdout(b) => b.len(),
+                molecule_host::process::OutputChunk::Stderr(b) => b.len(),
+            };
+            assert!(len <= 16 * 1024, "chunk len {len} exceeds 16 KiB");
+            total_bytes += len;
+        }
+        assert!(
+            total_bytes <= molecule_host::process::OUTPUT_CAP_BYTES,
+            "output exceeded the retained stream cap: {total_bytes} bytes"
+        );
+        if expected_code == 0 {
+            assert_eq!(total_bytes, count * 8192, "successful output was lost");
+        } else {
+            assert!(total_bytes > 0, "overflow discarded all output");
+        }
+    }
 
     Ok(())
 }
