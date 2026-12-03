@@ -814,14 +814,15 @@ fn drain_control(
     history: &mut Vec<Message>,
     inbox: &mut Vec<Control>,
 ) -> Option<Status> {
+    let mut canceled = false;
     for msg in control.poll() {
         match msg {
             Control::Steer(text) => history.push(Message::User(text)),
-            Control::Cancel(_) => return Some(Status::Canceled),
+            Control::Cancel(_) => canceled = true,
             approval @ Control::Approval { .. } => inbox.push(approval),
         }
     }
-    None
+    canceled.then_some(Status::Canceled)
 }
 
 fn finish(
@@ -1112,12 +1113,16 @@ fn await_approval(
     can_run: &mut dyn FnMut() -> bool,
 ) -> Decision {
     loop {
+        let mut canceled = false;
         for msg in control.poll() {
             match msg {
-                Control::Cancel(_) => return Decision::Canceled,
+                Control::Cancel(_) => canceled = true,
                 Control::Steer(text) => steers.push(text),
                 approval @ Control::Approval { .. } => inbox.push(approval),
             }
+        }
+        if canceled {
+            return Decision::Canceled;
         }
         if !can_run() {
             return Decision::TimedOut;
@@ -2326,6 +2331,38 @@ mod loop_tests {
             );
             self.batches.pop_front().unwrap_or_default()
         }
+    }
+
+    #[test]
+    fn cancel_does_not_discard_later_steers_in_a_polled_batch() {
+        let batch = || {
+            vec![
+                Control::Cancel("stop".into()),
+                Control::Steer("keep this".into()),
+            ]
+        };
+        let mut source = Scripted {
+            batches: VecDeque::from([batch()]),
+            polls: 0,
+        };
+        let mut history = Vec::new();
+        let mut inbox = Vec::new();
+        assert_eq!(
+            drain_control(&mut source, &mut history, &mut inbox),
+            Some(Status::Canceled)
+        );
+        assert_eq!(history, vec![Message::User("keep this".into())]);
+
+        let mut source = Scripted {
+            batches: VecDeque::from([batch()]),
+            polls: 0,
+        };
+        let mut steers = Vec::new();
+        assert_eq!(
+            await_approval("id", &mut source, &mut inbox, &mut steers, &mut || true),
+            Decision::Canceled
+        );
+        assert_eq!(steers, vec!["keep this"]);
     }
 
     #[test]
