@@ -31,21 +31,24 @@ impl Visit for Fields {
     }
 }
 
-type Captured = Arc<Mutex<HashMap<u64, (String, Fields)>>>;
+type Captured = Arc<Mutex<(HashMap<u64, usize>, Vec<(String, Fields)>)>>;
 struct Capture(Captured);
 
 impl<S: Subscriber> Layer<S> for Capture {
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, _: Context<'_, S>) {
         let mut fields = Fields::default();
         attrs.record(&mut fields);
-        self.0
-            .lock()
-            .unwrap()
-            .insert(id.into_u64(), (attrs.metadata().name().to_owned(), fields));
+        let mut captured = self.0.lock().unwrap();
+        let index = captured.1.len();
+        captured
+            .1
+            .push((attrs.metadata().name().to_owned(), fields));
+        captured.0.insert(id.into_u64(), index);
     }
     fn on_record(&self, id: &Id, values: &Record<'_>, _: Context<'_, S>) {
-        if let Some((_, fields)) = self.0.lock().unwrap().get_mut(&id.into_u64()) {
-            values.record(fields);
+        let mut captured = self.0.lock().unwrap();
+        if let Some(&index) = captured.0.get(&id.into_u64()) {
+            values.record(&mut captured.1[index].1);
         }
     }
 }
@@ -134,7 +137,8 @@ async fn model_and_tool_spans_record_metadata_without_content() -> anyhow::Resul
     handle.join().await?;
     let spans = captured.lock().unwrap();
     let model = spans
-        .values()
+        .1
+        .iter()
         .find(|(name, fields)| {
             name == "gen_ai.model"
                 && fields
@@ -168,7 +172,8 @@ async fn model_and_tool_spans_record_metadata_without_content() -> anyhow::Resul
         Some("11")
     );
     let tool = spans
-        .values()
+        .1
+        .iter()
         .find(|(name, _)| name == "gen_ai.tool")
         .expect("tool span");
     assert_eq!(
@@ -183,7 +188,7 @@ async fn model_and_tool_spans_record_metadata_without_content() -> anyhow::Resul
         tool.1.0.get("gen_ai.tool.call.id").map(String::as_str),
         Some("call-1")
     );
-    for (_, fields) in spans.values() {
+    for (_, fields) in &spans.1 {
         for value in fields.0.values() {
             assert!(
                 !value.contains("private-"),
