@@ -10,13 +10,24 @@ pub use crate::bindings::molecule::agent::types::{
     Limits as AgentLimits, Outcome, Request as RunRequest, SpawnRequest, Status, TextEvent,
     ToolResult, WorkspaceMode as AgentWorkspaceMode,
 };
-pub use crate::bindings::molecule::model::chat::{ChatRequest, Completion, ModelDelta, ToolChoice};
+pub use crate::bindings::molecule::model::chat::{
+    ChatRequest, Completion, ErrorKind, ModelDelta, ToolChoice,
+};
 pub use crate::bindings::molecule::model::types::{
     AudioBlock, ContentBlock, ImageBlock, ImageRefBlock, Message, ResourceLinkBlock, Role,
     ToolCall, ToolSpec, Usage,
 };
 pub use crate::bindings::molecule::policy::check::Verdict;
 pub use crate::bindings::molecule::tools::call::ToolOutput;
+
+/// A provider failure with a machine-readable kind and optional partial output.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ModelFailure {
+    pub kind: ErrorKind,
+    pub message: String,
+    pub partial_text: Option<String>,
+}
 
 /// Stream of model deltas plus the final completion.
 #[async_trait]

@@ -72,6 +72,8 @@ pub struct RunState {
     pub max_streams: usize,
     /// Subagent levels this run may still start; a child of this run gets one less.
     pub depth_remaining: u32,
+    /// Resolved configuration inherited by children of this run.
+    pub agent_config: Option<crate::hooks::AgentConfig>,
     /// Absolute deadline shared with the parent: a child never runs past it.
     pub deadline_at: std::time::Instant,
     /// The component this run executes, set before the guest starts. Children
@@ -137,6 +139,7 @@ impl RunState {
             depth_remaining: 0,
             deadline_at: std::time::Instant::now() + limits.epoch_deadline,
             agent_component: std::sync::OnceLock::new(),
+            agent_config: None,
             concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
             usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
                 input_tokens: 0,
@@ -196,6 +199,7 @@ impl RunState {
             depth_remaining: config.spawn_policy.max_depth,
             deadline_at: std::time::Instant::now() + config.limits.epoch_deadline,
             agent_component: std::sync::OnceLock::new(),
+            agent_config: None,
             concurrency: Arc::new(tokio::sync::Semaphore::new(max_children)),
             usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
                 input_tokens: 0,
@@ -345,7 +349,11 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
                     gen_ai.tool.name = %call.name,
                     gen_ai.tool.call.id = %call.id,
                 );
-                self.resources.lock().await.tool_spans.insert(call.id.clone(), span);
+                self.resources
+                    .lock()
+                    .await
+                    .tool_spans
+                    .insert(call.id.clone(), span);
             }
             Event::ToolResult(result) => {
                 self.resources.lock().await.tool_spans.remove(&result.id);
@@ -821,6 +829,18 @@ fn model_error(message: impl ToString) -> bindings::molecule::model::chat::Model
     }
 }
 
+fn provider_model_error(error: anyhow::Error) -> bindings::molecule::model::chat::ModelError {
+    if let Some(failure) = error.downcast_ref::<crate::hooks::ModelFailure>() {
+        bindings::molecule::model::chat::ModelError {
+            kind: failure.kind,
+            message: failure.message.clone(),
+            partial_text: failure.partial_text.clone(),
+        }
+    } else {
+        model_error(error)
+    }
+}
+
 impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
     async fn next(
         &mut self,
@@ -833,7 +853,13 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         if let Some(stream) = stream {
             let mut stream_guard = stream.lock().await;
             let span = stream_guard.span.clone();
-            stream_guard.stream.next_delta().instrument(span).await.ok().flatten()
+            stream_guard
+                .stream
+                .next_delta()
+                .instrument(span)
+                .await
+                .ok()
+                .flatten()
         } else {
             None
         }
@@ -853,9 +879,17 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         if let Some(stream) = stream {
             let mut stream_guard = stream.lock().await;
             let span = stream_guard.span.clone();
-            let completion = stream_guard.stream.finish().instrument(span.clone()).await.map_err(model_error)?;
+            let completion = stream_guard
+                .stream
+                .finish()
+                .instrument(span.clone())
+                .await
+                .map_err(provider_model_error)?;
             span.record("gen_ai.usage.input_tokens", completion.usage.input_tokens);
             span.record("gen_ai.usage.output_tokens", completion.usage.output_tokens);
+            if let Some(cached) = completion.usage.cached_input_tokens {
+                span.record("gen_ai.usage.cache_read.input_tokens", cached);
+            }
             crate::spawn::add_usage(
                 &mut self.usage.lock().expect("usage lock"),
                 &completion.usage,
@@ -930,12 +964,13 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
                     )));
                 }
                 let id = guard.alloc_id();
-                guard
-                    .streams
-                    .insert(id, Arc::new(tokio::sync::Mutex::new(TracedModelStream { stream, span })));
+                guard.streams.insert(
+                    id,
+                    Arc::new(tokio::sync::Mutex::new(TracedModelStream { stream, span })),
+                );
                 Ok(Resource::new_own(id))
             }
-            Err(e) => Err(model_error(e)),
+            Err(e) => Err(provider_model_error(e)),
         }
     }
 }
@@ -1283,6 +1318,24 @@ mod tests {
     };
     use crate::workspace::WorkspaceMode;
     use std::time::Duration;
+
+    #[test]
+    fn provider_errors_preserve_kind_and_partial_text() {
+        let error = anyhow::Error::new(crate::hooks::ModelFailure {
+            kind: crate::hooks::ErrorKind::Truncated,
+            message: "output limit".into(),
+            partial_text: Some("partial".into()),
+        })
+        .context("provider failed");
+        let mapped = provider_model_error(error);
+        assert_eq!(mapped.kind, crate::hooks::ErrorKind::Truncated);
+        assert_eq!(mapped.message, "output limit");
+        assert_eq!(mapped.partial_text.as_deref(), Some("partial"));
+        assert_eq!(
+            provider_model_error(anyhow::anyhow!("other")).kind,
+            crate::hooks::ErrorKind::Other
+        );
+    }
 
     fn spawn_request() -> SpawnRequest {
         SpawnRequest {

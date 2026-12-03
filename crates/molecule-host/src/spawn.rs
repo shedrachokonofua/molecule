@@ -8,8 +8,7 @@ use tracing::Instrument;
 
 use crate::bindings::molecule::agent::spawn::SpawnRequest;
 use crate::bindings::molecule::agent::types::{
-    ActionSpace, Config, Limits as AgentLimits, Outcome, Request, Usage,
-    WorkspaceMode as WitWorkspaceMode,
+    Config, Limits as AgentLimits, Outcome, Request, Usage, WorkspaceMode as WitWorkspaceMode,
 };
 use crate::linker::RunState;
 use crate::run::{AgentExecution, execute_agent};
@@ -193,6 +192,7 @@ pub fn child_workspace(
 /// parent does.
 fn child_request(
     req: &SpawnRequest,
+    parent: &Config,
     depth_remaining: u32,
     max_concurrency: u32,
     deadline_ms: u64,
@@ -201,19 +201,22 @@ fn child_request(
         input: req.prompt.clone(),
         config: Config {
             system_prompt: String::new(),
-            action_space: ActionSpace::Tools,
+            action_space: parent.action_space,
             limits: AgentLimits {
-                max_turns: 40,
+                max_turns: parent
+                    .limits
+                    .child_max_turns
+                    .unwrap_or(parent.limits.max_turns),
                 deadline_ms,
-                context_window: 200_000,
+                context_window: parent.limits.context_window,
                 spawn_depth_remaining: depth_remaining,
                 spawn_max_concurrency: max_concurrency,
-                child_max_turns: None,
+                child_max_turns: parent.limits.child_max_turns,
             },
             answer_schema: None,
             plan: false,
             reasoning_effort: None,
-            cache_key: None,
+            cache_key: parent.cache_key.clone(),
             answer_repair_attempts: None,
             max_identical_failures: None,
         },
@@ -290,6 +293,10 @@ pub async fn spawn_child_at(
         .push(deadline_ms);
     let request = child_request(
         &req,
+        parent
+            .agent_config
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("parent agent configuration is not initialized"))?,
         depth_remaining,
         parent.spawn_policy.max_concurrency,
         deadline_ms,
@@ -298,6 +305,7 @@ pub async fn spawn_child_at(
         event_path.unwrap_or_else(|| format!("{}/child-{child_index}", parent.event_path));
     let child_deadline = parent_deadline;
     let mut child_state = parent.child_state(workspace.clone(), depth_remaining, child_path);
+    child_state.agent_config = Some(request.config.clone());
     child_state.deadline_at = child_deadline;
     let is_job = job.is_some();
     if let Some(job) = job {
@@ -322,62 +330,65 @@ pub async fn spawn_child_at(
         (parent.run_cancel.clone(), parent.cancel_called.clone())
     };
 
-    let join = tokio::spawn(async move {
-        if parent_canceled_for_gate.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(anyhow::anyhow!("parent run canceled"));
-        }
-        let canceled = parent_cancel_for_gate.notified();
-        tokio::pin!(canceled);
-        let started = child_start.notified();
-        tokio::pin!(started);
-        tokio::select! {
-            biased;
-            _ = &mut canceled => {
+    let join = tokio::spawn(
+        async move {
+            if parent_canceled_for_gate.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(anyhow::anyhow!("parent run canceled"));
             }
-            _ = &mut started => {}
-        }
-        if parent_canceled_for_gate.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(anyhow::anyhow!("parent run canceled"));
-        }
-        let permit = tokio::select! {
-            biased;
-            _ = &mut canceled => {
+            let canceled = parent_cancel_for_gate.notified();
+            tokio::pin!(canceled);
+            let started = child_start.notified();
+            tokio::pin!(started);
+            tokio::select! {
+                biased;
+                _ = &mut canceled => {
+                    return Err(anyhow::anyhow!("parent run canceled"));
+                }
+                _ = &mut started => {}
+            }
+            if parent_canceled_for_gate.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(anyhow::anyhow!("parent run canceled"));
             }
-            _ = tokio::time::sleep_until(child_deadline.into()) => {
-                return Err(anyhow::anyhow!("child deadline exceeded"));
-            }
-            permit = concurrency.acquire_owned() => permit?,
-        };
-        let _permit = permit;
-        let _scratch = scratch;
-        let execution = execute_agent(
-            &engine,
-            &component,
-            AgentExecution {
-                workspace,
-                skills_dir,
-                run_state: child_state,
-                limits,
-                request,
-                deadline_at: child_deadline,
-                cancel_flag: child_flag,
-            },
-        );
-        tokio::pin!(execution);
-        let joined = tokio::select! {
-            biased;
-            _ = tokio::time::sleep_until(child_deadline.into()) => {
-                return Err(anyhow::anyhow!("child deadline exceeded"));
-            }
-            result = &mut execution => result,
-        };
-        let used = *child_usage.lock().expect("usage lock");
-        let mut outcome = joined?;
-        outcome.usage = used;
-        Ok(outcome)
-    }.in_current_span());
+            let permit = tokio::select! {
+                biased;
+                _ = &mut canceled => {
+                    return Err(anyhow::anyhow!("parent run canceled"));
+                }
+                _ = tokio::time::sleep_until(child_deadline.into()) => {
+                    return Err(anyhow::anyhow!("child deadline exceeded"));
+                }
+                permit = concurrency.acquire_owned() => permit?,
+            };
+            let _permit = permit;
+            let _scratch = scratch;
+            let execution = execute_agent(
+                &engine,
+                &component,
+                AgentExecution {
+                    workspace,
+                    skills_dir,
+                    run_state: child_state,
+                    limits,
+                    request,
+                    deadline_at: child_deadline,
+                    cancel_flag: child_flag,
+                },
+            );
+            tokio::pin!(execution);
+            let joined = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(child_deadline.into()) => {
+                    return Err(anyhow::anyhow!("child deadline exceeded"));
+                }
+                result = &mut execution => result,
+            };
+            let used = *child_usage.lock().expect("usage lock");
+            let mut outcome = joined?;
+            outcome.usage = used;
+            Ok(outcome)
+        }
+        .in_current_span(),
+    );
     Ok(ChildHandle {
         join,
         parent_cancel: parent.run_cancel.clone(),
@@ -394,11 +405,57 @@ pub async fn spawn_child_at(
 pub fn add_usage(total: &mut Usage, child: &Usage) {
     total.input_tokens = total.input_tokens.saturating_add(child.input_tokens);
     total.output_tokens = total.output_tokens.saturating_add(child.output_tokens);
+    if let Some(cached) = child.cached_input_tokens {
+        total.cached_input_tokens = Some(
+            total
+                .cached_input_tokens
+                .unwrap_or(0)
+                .saturating_add(cached),
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_request_inherits_resolved_policy() {
+        let spawn = SpawnRequest {
+            description: String::new(),
+            prompt: "child".into(),
+            agent: None,
+            workspace: None,
+            subpath: None,
+        };
+        let mut parent = Config {
+            system_prompt: String::new(),
+            action_space: crate::hooks::ActionSpace::Bash,
+            limits: AgentLimits {
+                max_turns: 9,
+                deadline_ms: 1000,
+                child_max_turns: None,
+                context_window: 32_768,
+                spawn_depth_remaining: 2,
+                spawn_max_concurrency: 3,
+            },
+            answer_schema: None,
+            plan: false,
+            reasoning_effort: None,
+            cache_key: Some("session-key".into()),
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let child = child_request(&spawn, &parent, 1, 3, 500);
+        assert_eq!(child.config.action_space, crate::hooks::ActionSpace::Bash);
+        assert_eq!(child.config.limits.context_window, 32_768);
+        assert_eq!(child.config.limits.max_turns, 9);
+        assert_eq!(child.config.cache_key.as_deref(), Some("session-key"));
+        parent.limits.child_max_turns = Some(3);
+        let child = child_request(&spawn, &parent, 1, 3, 500);
+        assert_eq!(child.config.limits.max_turns, 3);
+        assert_eq!(child.config.limits.child_max_turns, Some(3));
+    }
 
     fn parent_in(dir: &std::path::Path) -> Workspace {
         Workspace::new(dir.to_path_buf(), WorkspaceMode::ReadWrite)

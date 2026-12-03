@@ -485,6 +485,7 @@ impl Host {
                 .min(Duration::from_millis(request.config.limits.deadline_ms));
         let mut run_state = RunState::from_config(&self.config, workspace.clone(), "root");
         run_state.deadline_at = budget_deadline_at;
+        run_state.agent_config = Some(request.config.clone());
         run_state.depth_remaining = self
             .config
             .spawn_policy
@@ -507,45 +508,48 @@ impl Host {
         let kill_deadline = tokio::time::Instant::from_std(deadline_at);
         let cleanup_state = run_state.clone();
         let cancel_flag_store = cancel_flag.clone();
-        let join_handle = tokio::spawn(async move {
-            let _kill_sender = kill_tx_for_task;
-            let execution = async {
-                let component = match cached_component {
-                    Some(c) => c,
-                    None => {
-                        let bytes = uncached_bytes.expect("uncached component bytes");
-                        let c = run_state.registry.component_from_bytes(&bytes)?;
-                        drop(bytes);
-                        c
-                    }
+        let join_handle = tokio::spawn(
+            async move {
+                let _kill_sender = kill_tx_for_task;
+                let execution = async {
+                    let component = match cached_component {
+                        Some(c) => c,
+                        None => {
+                            let bytes = uncached_bytes.expect("uncached component bytes");
+                            let c = run_state.registry.component_from_bytes(&bytes)?;
+                            drop(bytes);
+                            c
+                        }
+                    };
+                    execute_agent(
+                        &engine_for_task,
+                        &component,
+                        AgentExecution {
+                            workspace,
+                            skills_dir,
+                            run_state,
+                            limits,
+                            request,
+                            deadline_at,
+                            cancel_flag: cancel_flag_store,
+                        },
+                    )
+                    .await
                 };
-                execute_agent(
-                    &engine_for_task,
-                    &component,
-                    AgentExecution {
-                        workspace,
-                        skills_dir,
-                        run_state,
-                        limits,
-                        request,
-                        deadline_at,
-                        cancel_flag: cancel_flag_store,
-                    },
-                )
-                .await
-            };
-            let res = guard_execution(execution, kill_rx, kill_deadline)
-                .await
-                .map(|mut outcome| {
-                    outcome.usage = cleanup_state.metered_usage();
-                    outcome
-                });
+                let res = guard_execution(execution, kill_rx, kill_deadline)
+                    .await
+                    .map(|mut outcome| {
+                        outcome.usage = cleanup_state.metered_usage();
+                        outcome
+                    });
 
-            cleanup_state.shutdown_children().await;
-            finished_inner.store(true, Ordering::Release);
-            cancel_notify_inner.notify_waiters();
-            res
-        }.in_current_span());
+                cleanup_state.shutdown_children().await;
+                finished_inner.store(true, Ordering::Release);
+                cancel_notify_inner.notify_waiters();
+                res
+            }
+            .in_current_span(),
+        );
 
         RunHandle {
             control_tx,

@@ -1168,11 +1168,10 @@ async fn test_child_deadline_drops_stalled_import_and_releases_permit() {
             max_depth: 2,
             max_concurrency: 1,
         });
-    let parent = Arc::new(molecule_host::linker::RunState::from_config(
-        &config,
-        workspace_in(dir.path()),
-        "root",
-    ));
+    let mut parent_state =
+        molecule_host::linker::RunState::from_config(&config, workspace_in(dir.path()), "root");
+    parent_state.agent_config = Some(request("parent", 2).config);
+    let parent = Arc::new(parent_state);
     parent
         .agent_component
         .set(registry.component_from_bytes(&bytes).expect("component"))
@@ -1208,4 +1207,71 @@ async fn test_child_deadline_drops_stalled_import_and_releases_permit() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn child_inherits_action_space_cache_key_and_turn_cap() {
+    let Some(bytes) = agent_bytes() else { return };
+    for (child_cap, expected_turns) in [(None, 3), (Some(2), 2)] {
+        let mut child_turns = Vec::new();
+        for i in 0..5 {
+            child_turns.push(ScriptedTurn {
+                tool_calls: vec![ToolCall {
+                    id: format!("child-{i}"),
+                    name: format!("missing_{i}"),
+                    args_json: "{}".into(),
+                }],
+                ..Default::default()
+            });
+        }
+        child_turns.push(text_turn("child final", usage(0, 0)));
+        let model = ScriptedModel::new(vec![
+            task_turn(vec![task_call("task-1", "child-inherit", None)]),
+            text_turn("parent final", usage(0, 0)),
+        ])
+        .routing(vec![("child-inherit".into(), child_turns)]);
+        let observer = model.clone();
+        let host = host_with(
+            model,
+            SpawnPolicy {
+                max_depth: 1,
+                max_concurrency: 1,
+            },
+        )
+        .expect("host");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut req = request("parent-inherit", 1);
+        req.config.action_space = ActionSpace::Bash;
+        req.config.limits.max_turns = 3;
+        req.config.limits.child_max_turns = child_cap;
+        req.config.limits.context_window = 32_768;
+        req.config.cache_key = Some("shared-cache-key".into());
+        host.run_agent(&bytes, workspace_in(dir.path()), req)
+            .join()
+            .await
+            .expect("run");
+        let requests = observer.requests();
+        let child: Vec<_> = requests
+            .iter()
+            .filter(|r| {
+                r.messages.iter().any(|m| {
+                    m.role == molecule_host::hooks::Role::User
+                        && m.content.contains("child-inherit")
+                })
+            })
+            .collect();
+        assert!(!child.is_empty());
+        assert!(
+            child
+                .iter()
+                .all(|r| r.cache_key.as_deref() == Some("shared-cache-key"))
+        );
+        assert!(child[0].tools.iter().any(|t| t.name == "bash"));
+        assert!(!child[0].tools.iter().any(|t| t.name == "read_file"));
+        let ordinary = child
+            .iter()
+            .filter(|r| matches!(r.tool_choice, molecule_host::hooks::ToolChoice::Auto))
+            .count();
+        assert_eq!(ordinary, expected_turns, "child max turns: {child_cap:?}");
+    }
 }
