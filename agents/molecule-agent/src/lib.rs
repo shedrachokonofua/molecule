@@ -570,7 +570,7 @@ mod component {
                 r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","status","output","wait","stop"]},"job_id":{"type":"string"},"cursor":{"type":"integer"},"limit":{"type":"integer"}},"required":["action"]}"#
             }
             "read_file" => {
-                r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1,"description":"First line to read (1-based)"},"limit":{"type":"integer","minimum":1,"description":"Maximum lines to read"}},"required":["path"]}"#
+                r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1,"description":"First line to read (1-based)"},"limit":{"type":"integer","minimum":1,"description":"Maximum lines to read"},"column":{"type":"integer","minimum":1,"description":"First character of the first line (1-based); use to continue a split line"}},"required":["path"]}"#
             }
             "write_file" => {
                 r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#

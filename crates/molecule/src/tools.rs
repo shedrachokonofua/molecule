@@ -147,7 +147,7 @@ pub fn cap_result_with_offload(text: &str, call_id: &str, offload_dir: Option<&P
     let tail_line = text[..tail_start].bytes().filter(|b| *b == b'\n').count() + 1;
     let note = match saved_path {
         Some(path) => format!(
-            "full output ({} bytes, {lines} lines) saved to {}; preview reaches line {head_line} and resumes at line {tail_line}; use read_file with path, offset and limit to page it",
+            "full output ({} bytes, {lines} lines) saved to {}; preview reaches line {head_line} and resumes at line {tail_line}; use read_file with path, offset and limit to page it, and column to continue a split line",
             text.len(),
             path.display()
         ),
@@ -550,34 +550,66 @@ impl Workspace {
             Ok(content)
         }
     }
-    fn read_page(&mut self, path: &str, offset: usize, limit: usize) -> Result<String, String> {
+    fn read_page(
+        &mut self,
+        path: &str,
+        offset: usize,
+        limit: usize,
+        column: usize,
+    ) -> Result<String, String> {
         use std::fmt::Write as _;
         let full = self.resolve(path)?;
         let content = std::fs::read_to_string(&full)
             .map_err(|e| format!("read_file {}: {e}", full.display()))?;
         self.ledger.record_read(&full, &content);
         let total = content.lines().count();
-        let start = offset.max(1);
+        let start = offset;
         let mut output = String::new();
         let mut chars = 0;
         let mut end = start.saturating_sub(1);
+        let mut next = None;
         for (index, line) in content.lines().enumerate().skip(start - 1).take(limit) {
-            let entry = format!("{}: {}\n", index + 1, line);
-            let entry_chars = entry.chars().count();
-            if chars + entry_chars > OFFLOAD_HEAD_CHARS && !output.is_empty() {
+            let prefix = format!("{}: ", index + 1);
+            let prefix_chars = prefix.chars().count();
+            if chars + prefix_chars + 1 >= OFFLOAD_HEAD_CHARS {
+                next = Some((index + 1, 1));
                 break;
             }
-            chars += entry_chars;
-            output.push_str(&entry);
+            output.push_str(&prefix);
+            chars += prefix_chars;
+            let start_column = if index + 1 == start { column } else { 1 };
+            let mut remaining = line.chars().skip(start_column - 1);
+            let capacity = OFFLOAD_HEAD_CHARS - chars - 1;
+            let mut count = 0;
+            for character in remaining.by_ref().take(capacity) {
+                output.push(character);
+                count += 1;
+            }
+            chars += count + 1;
+            output.push('\n');
             end = index + 1;
+            if remaining.next().is_some() {
+                next = Some((index + 1, start_column + count));
+                break;
+            }
         }
-        let _ = write!(
-            output,
-            "[lines {start}-{end} of {total}; use offset and limit to page]"
-        );
+        let next = next.or_else(|| (end < total).then_some((end + 1, 1)));
+        let _ = write!(output, "[lines {start}-{end} of {total}");
+        if let Some((offset, column)) = next {
+            let _ = write!(
+                output,
+                "; continue with read_file offset={offset}, column={column}"
+            );
+        }
+        output.push(']');
         if let Some(scoped) = self.discover_scoped_agents_md(&full) {
             output.push_str("\n\n");
-            output.push_str(&scoped);
+            output.extend(scoped.chars().take(OFFLOAD_TAIL_CHARS));
+            if scoped.chars().count() > OFFLOAD_TAIL_CHARS {
+                output.push_str(
+                    "\n[scoped instructions truncated; read the AGENTS.md file for the rest]",
+                );
+            }
         }
         Ok(output)
     }
@@ -1139,7 +1171,7 @@ pub trait BlobStore: Send + Sync {
     fn store_image(&self, mime_type: &str, data: &[u8]) -> Result<StoredImageBlob, String>;
 }
 
-fn page_arguments(args: &serde_json::Value) -> Result<(usize, usize), String> {
+fn page_arguments(args: &serde_json::Value) -> Result<(usize, usize, usize), String> {
     let number = |name: &str, default: usize| -> Result<usize, String> {
         match args.get(name) {
             None => Ok(default),
@@ -1150,7 +1182,11 @@ fn page_arguments(args: &serde_json::Value) -> Result<(usize, usize), String> {
                 .ok_or_else(|| format!("read_file: `{name}` must be a positive integer")),
         }
     };
-    Ok((number("offset", 1)?, number("limit", usize::MAX)?))
+    Ok((
+        number("offset", 1)?,
+        number("limit", usize::MAX)?,
+        number("column", 1)?,
+    ))
 }
 
 /// Executes the built-in tools: the file tools against one `Workspace` and
@@ -1256,10 +1292,13 @@ impl Builtins {
                     is_error: true,
                 };
             };
-            if args.get("offset").is_some() || args.get("limit").is_some() {
-                return match page_arguments(&args)
-                    .and_then(|(offset, limit)| self.files.read_page(path, offset, limit))
-                {
+            if args.get("offset").is_some()
+                || args.get("limit").is_some()
+                || args.get("column").is_some()
+            {
+                return match page_arguments(&args).and_then(|(offset, limit, column)| {
+                    self.files.read_page(path, offset, limit, column)
+                }) {
                     Ok(text) => crate::react::ToolResultData {
                         text,
                         blocks: Vec::new(),
@@ -1323,9 +1362,12 @@ impl Builtins {
             BASH => self.run_bash_call(&args, tool_call_id),
             READ_FILE => {
                 let path = arg("path")?;
-                if args.get("offset").is_some() || args.get("limit").is_some() {
-                    let (offset, limit) = page_arguments(&args)?;
-                    return self.files.read_page(&path, offset, limit);
+                if args.get("offset").is_some()
+                    || args.get("limit").is_some()
+                    || args.get("column").is_some()
+                {
+                    let (offset, limit, column) = page_arguments(&args)?;
+                    return self.files.read_page(&path, offset, limit, column);
                 }
                 if self.bash_only && self.host.commands().iter().any(|c| c == CAT) {
                     self.run_cat(&path)
@@ -1686,6 +1728,30 @@ mod builtin_dispatch_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_read_page_recovers_long_line_by_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "{}MIDDLE{}",
+            "é".repeat(OFFLOAD_HEAD_CHARS),
+            "z".repeat(OFFLOAD_HEAD_CHARS)
+        );
+        std::fs::write(dir.path().join("long.txt"), text).unwrap();
+        let mut b = builtins_in(dir.path());
+        let first = b
+            .invoke(READ_FILE, r#"{"path":"long.txt","offset":1,"limit":1}"#)
+            .unwrap();
+        assert!(first.chars().count() <= RESULT_CAP_CHARS);
+        assert!(first.contains(&format!("column={}", OFFLOAD_HEAD_CHARS - 3)));
+        let args = format!(
+            r#"{{"path":"long.txt","offset":1,"limit":1,"column":{}}}"#,
+            OFFLOAD_HEAD_CHARS - 3
+        );
+        let second = b.invoke(READ_FILE, &args).unwrap();
+        assert!(second.contains("MIDDLE"));
+        assert!(second.chars().count() <= RESULT_CAP_CHARS);
     }
 
     #[test]
