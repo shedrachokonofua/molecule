@@ -180,13 +180,11 @@ async fn test_repeated_failing_call_ends_the_run_stuck() -> anyhow::Result<()> {
     let model = ScriptedModel::new(turns);
     let host = host_with(model.clone())?;
     let dir = tempfile::tempdir()?;
+    let mut req = request("keep failing", ActionSpace::Tools);
+    req.config.max_identical_failures = Some(8);
 
     let outcome = host
-        .run_agent(
-            &bytes,
-            workspace_in(dir.path()),
-            request("keep failing", ActionSpace::Tools),
-        )
+        .run_agent(&bytes, workspace_in(dir.path()), req)
         .join()
         .await?;
 

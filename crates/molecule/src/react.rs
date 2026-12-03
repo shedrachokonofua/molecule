@@ -20,8 +20,6 @@ pub const MODEL_MSG: &str = "model";
 
 /// Identical consecutive calls before a one-time nudge is injected.
 pub const NUDGE_AFTER_IDENTICAL_CALLS: usize = 5;
-/// Identical consecutive failing calls before the run stops as `stuck`.
-pub const STOP_AFTER_IDENTICAL_FAILURES: usize = 8;
 
 pub const STUCK_NUDGE: &str = "You have made the same call several times in a row without progress. Try a different approach.";
 /// The observation for a call a stop left unrun. It keeps the call paired with a
@@ -150,6 +148,14 @@ pub trait ModelClient {
     /// keeps the default, and a fold on it fails the run rather than skipping.
     fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
         Err("this model cannot summarize".to_string())
+    }
+
+    fn wrap_up(&mut self, _history: &[Message]) -> Result<String, String> {
+        Err("this model cannot produce a wrap-up".to_string())
+    }
+
+    fn last_input_tokens(&self) -> Option<u64> {
+        None
     }
 }
 
@@ -296,6 +302,7 @@ pub struct StuckTracker {
     repeats: usize,
     failing_repeats: usize,
     nudged: bool,
+    max_identical_failures: Option<u32>,
 }
 
 /// What stuck tracking asks the loop to do after a turn's calls.
@@ -309,6 +316,12 @@ pub enum StuckAction {
 impl StuckTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub fn with_failure_limit(limit: Option<u32>) -> Self {
+        Self {
+            max_identical_failures: limit,
+            ..Self::default()
+        }
     }
 
     /// Record one call and its outcome, returning the action to take.
@@ -328,7 +341,11 @@ impl StuckTracker {
             self.failing_repeats = 0;
         }
 
-        if self.failing_repeats >= STOP_AFTER_IDENTICAL_FAILURES {
+        if failed
+            && self
+                .max_identical_failures
+                .is_some_and(|limit| self.failing_repeats >= limit as usize)
+        {
             StuckAction::Stop
         } else if self.repeats >= NUDGE_AFTER_IDENTICAL_CALLS && !self.nudged {
             self.nudged = true;
@@ -355,14 +372,25 @@ pub fn check_answer(answer: &str, schema: Option<&Value>) -> Result<(), String> 
     let Some(schema) = schema else {
         return Ok(());
     };
+    let trimmed = answer.trim();
+    let json = trimmed
+        .strip_prefix("```json\n")
+        .or_else(|| trimmed.strip_prefix("```\n"))
+        .and_then(|text| text.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
     let instance: Value =
-        serde_json::from_str(answer).map_err(|e| format!("answer is not JSON: {e}"))?;
+        serde_json::from_str(json).map_err(|e| format!("answer is not JSON: {e}"))?;
     let validator =
         jsonschema::validator_for(schema).map_err(|e| format!("invalid schema: {e}"))?;
-    if validator.is_valid(&instance) {
+    let errors: Vec<String> = validator
+        .iter_errors(&instance)
+        .map(|error| format!("{}: {error}", error.instance_path))
+        .collect();
+    if errors.is_empty() {
         Ok(())
     } else {
-        Err("answer does not match schema".to_string())
+        Err(errors.join("\n"))
     }
 }
 
@@ -371,6 +399,8 @@ pub struct RunConfig<'a> {
     pub bounds: Bounds,
     pub plan_enabled: bool,
     pub answer_schema: Option<&'a Value>,
+    pub answer_repair_attempts: Option<u32>,
+    pub max_identical_failures: Option<u32>,
 }
 
 /// The result of a run.
@@ -450,9 +480,14 @@ pub fn run_resumed(
     let start = now_ms();
     let mut history = stored.history;
     history.push(Message::User(input.to_string()));
-    let mut stuck = StuckTracker::new();
+    if let Some(schema) = config.answer_schema {
+        history.push(Message::Nudge(format!(
+            "Answer using JSON matching this schema:\n{schema}"
+        )));
+    }
+    let mut stuck = StuckTracker::with_failure_limit(config.max_identical_failures);
     let mut plan: Option<String> = stored.plan;
-    let mut retries_left = 1usize;
+    let mut retries_left = config.answer_repair_attempts.unwrap_or(1);
     let mut compaction =
         Compaction::from_session(&stored.summary, stored.stub_passes, stored.fold_passes);
     let mut canceled = false;
@@ -469,9 +504,8 @@ pub fn run_resumed(
         if let Some(status) = drain_control(control, &mut history, &mut inbox) {
             return finish(status, String::new(), history, plan, &compaction);
         }
-        let mut bounds = config.bounds;
-        bounds.fixed_overhead_tokens +=
-            crate::compaction::estimate_bytes_as_tokens(plan.as_ref().map_or(0, String::len));
+        ensure_plan_in_history(&mut history, plan.as_deref());
+        let bounds = config.bounds;
         let offload_dir = tools.offload_dir().map(std::path::Path::to_path_buf);
         match compact_if_needed(
             &mut history,
@@ -499,6 +533,7 @@ pub fn run_resumed(
                 );
             }
         }
+        ensure_plan_in_history(&mut history, plan.as_deref());
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
             return finish(Status::Deadline, String::new(), history, plan, &compaction);
         }
@@ -513,8 +548,7 @@ pub fn run_resumed(
         let turn = loop {
             let mut coalescer = DeltaCoalescer::default();
             text_block = None;
-            let request_view =
-                crate::compaction::evict_images_chunked(&history, image_budget, image_chunk);
+            history = crate::compaction::evict_images_chunked(&history, image_budget, image_chunk);
             let res = {
                 let mut on_piece = |piece: StreamPiece| {
                     let now = Instant::now();
@@ -529,8 +563,13 @@ pub fn run_resumed(
                         sink.delta(delta);
                     }
                 };
-                model.respond(&request_view, plan.as_deref(), &mut on_piece)
+                model.respond(&history, plan.as_deref(), &mut on_piece)
             };
+            if res.is_ok() {
+                compaction.last_usage = model
+                    .last_input_tokens()
+                    .map(|usage| (usage, history.clone()));
+            }
             for delta in coalescer.flush_all() {
                 sink.delta(delta);
             }
@@ -610,14 +649,14 @@ pub fn run_resumed(
         if turn.tool_calls.is_empty() {
             match check_answer(&turn.text, config.answer_schema) {
                 Ok(()) => return finish(Status::Completed, turn.text, history, plan, &compaction),
-                Err(_) if retries_left > 0 => {
+                Err(error) if retries_left > 0 => {
                     retries_left -= 1;
                     history.push(Message::Assistant {
                         text: turn.text,
                         reasoning: turn.reasoning,
                         tool_calls: Vec::new(),
                     });
-                    history.push(Message::Nudge(SCHEMA_RETRY.to_string()));
+                    history.push(Message::Nudge(format!("{SCHEMA_RETRY}\n{error}")));
                     continue;
                 }
                 Err(e) => return finish(Status::Failed, e, history, plan, &compaction),
@@ -699,7 +738,25 @@ pub fn run_resumed(
         }
     }
 
-    finish(Status::MaxTurns, String::new(), history, plan, &compaction)
+    let answer = if !past_deadline(now_ms(), start, config.bounds.deadline_ms) {
+        model.wrap_up(&history).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    finish(Status::MaxTurns, answer, history, plan, &compaction)
+}
+
+fn ensure_plan_in_history(history: &mut Vec<Message>, plan: Option<&str>) {
+    if let Some(plan) = plan {
+        let note = format!("Current plan:\n{plan}");
+        let latest = history.iter().rev().find_map(|message| match message {
+            Message::Nudge(text) if text.starts_with("Current plan:\n") => Some(text),
+            _ => None,
+        });
+        if latest != Some(&note) {
+            history.push(Message::Nudge(note));
+        }
+    }
 }
 
 fn past_deadline(now: u64, start: u64, deadline_ms: u64) -> bool {
@@ -713,6 +770,7 @@ struct Compaction {
     stub_passes: u32,
     fold_passes: u32,
     summary: String,
+    last_usage: Option<(u64, Vec<Message>)>,
 }
 
 impl Compaction {
@@ -721,6 +779,7 @@ impl Compaction {
             stub_passes,
             fold_passes,
             summary: crate::compaction::enforce_summary_bound(summary),
+            last_usage: None,
         }
     }
 
@@ -754,7 +813,14 @@ fn compact_if_needed(
     check_stop: &mut dyn FnMut(&mut Vec<Message>) -> Option<Status>,
 ) -> Result<Option<Status>, String> {
     let window = bounds.context_window;
-    let used = crate::compaction::estimate_tokens(history) + bounds.fixed_overhead_tokens;
+    let used = crate::compaction::estimate_context_tokens(
+        history,
+        compaction
+            .last_usage
+            .as_ref()
+            .map(|(tokens, history)| (*tokens, history.as_slice())),
+        bounds.fixed_overhead_tokens,
+    );
     match crate::compaction::pressure(used, u64::from(window)) {
         crate::compaction::Pressure::None => Ok(None),
         crate::compaction::Pressure::Stub => {
@@ -841,7 +907,9 @@ fn finish(
             tool_calls: Vec::new(),
         });
     }
-    outcome.answer = answer;
+    if !answer.is_empty() || !matches!(outcome.status, Status::MaxTurns | Status::Deadline) {
+        outcome.answer = answer;
+    }
     outcome
 }
 
@@ -854,9 +922,21 @@ fn finish_pending(
     compaction: &Compaction,
     pending: Vec<String>,
 ) -> Outcome {
+    let answer = if matches!(status, Status::MaxTurns | Status::Deadline) {
+        history
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                Message::Assistant { text, .. } if !text.is_empty() => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     Outcome {
         status,
-        answer: String::new(),
+        answer,
         session: SessionState {
             history: history.clone(),
             summary: compaction.summary.clone(),
@@ -1191,6 +1271,24 @@ fn plan_text(args_json: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn deadline_retains_last_assistant_text() {
+        let history = vec![Message::Assistant {
+            text: "work completed so far".into(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+        }];
+        let outcome = finish_pending(
+            Status::Deadline,
+            history,
+            None,
+            &Compaction::default(),
+            Vec::new(),
+        );
+        assert_eq!(outcome.status, Status::Deadline);
+        assert_eq!(outcome.answer, "work completed so far");
+    }
+
+    #[test]
     fn paginated_read_keeps_oversized_lines() {
         let output = "x".repeat(crate::tools::RESULT_CAP_CHARS + 1);
         let paged = call("read_file", r#"{"path":"file","offset":1}"#);
@@ -1228,7 +1326,7 @@ mod tests {
 
     #[test]
     fn test_eighth_identical_failing_call_stops_run() {
-        let mut t = StuckTracker::new();
+        let mut t = StuckTracker::with_failure_limit(Some(8));
         let c = call("bash", r#"{"command":"false"}"#);
         let mut last = StuckAction::None;
         for i in 0..8 {
@@ -1238,6 +1336,15 @@ mod tests {
             }
         }
         assert_eq!(last, StuckAction::Stop);
+    }
+
+    #[test]
+    fn repeated_failures_do_not_stop_without_a_limit() {
+        let mut tracker = StuckTracker::new();
+        let call = call("bash", "{}");
+        for _ in 0..20 {
+            assert_ne!(tracker.record(&call, true), StuckAction::Stop);
+        }
     }
 
     #[test]
@@ -1255,7 +1362,7 @@ mod tests {
 
     #[test]
     fn test_key_reordered_args_count_as_identical() {
-        let mut t = StuckTracker::new();
+        let mut t = StuckTracker::with_failure_limit(Some(8));
         let mut last = StuckAction::None;
         for i in 0..8 {
             let args = if i % 2 == 0 {
@@ -1415,6 +1522,14 @@ mod tests {
         assert!(check_answer(r#"{"nope": 1}"#, Some(&schema)).is_err());
         assert!(check_answer("plain text", Some(&schema)).is_err());
     }
+
+    #[test]
+    fn schema_accepts_one_fence_and_reports_instance_paths() {
+        let schema = serde_json::json!({"properties": {"count": {"type": "integer"}}});
+        assert!(check_answer("```json\n{\"count\":1}\n```", Some(&schema)).is_ok());
+        let error = check_answer(r#"{"count":"bad"}"#, Some(&schema)).unwrap_err();
+        assert!(error.contains("/count"), "{error}");
+    }
 }
 
 #[cfg(test)]
@@ -1573,6 +1688,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -1605,6 +1722,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -1648,6 +1767,8 @@ mod loop_tests {
             bounds: bounds(2),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -1656,7 +1777,7 @@ mod loop_tests {
     }
 
     #[test]
-    fn test_plan_is_injected_each_turn_but_not_kept_in_history() {
+    fn test_plan_is_appended_to_history() {
         let mut model = ScriptedModel {
             turns: VecDeque::from([
                 turn_call("update_plan", r#"{"plan":"1. read 2. edit"}"#),
@@ -1675,6 +1796,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: true,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -1683,9 +1806,9 @@ mod loop_tests {
         assert_eq!(model.seen_plans[0], None);
         assert_eq!(model.seen_plans[1].as_deref(), Some("1. read 2. edit"));
         assert!(
-            !out.history
+            out.history
                 .iter()
-                .any(|m| matches!(m, Message::Nudge(n) if n.contains("plan")))
+                .any(|m| matches!(m, Message::Nudge(n) if n == "Current plan:\n1. read 2. edit"))
         );
     }
 
@@ -1729,6 +1852,8 @@ mod loop_tests {
             },
             plan_enabled: true,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let mut clock = 0u64;
@@ -1776,6 +1901,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -1868,6 +1995,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let mut clock = 0u64;
         run(
@@ -1935,6 +2064,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let mut clock = 0u64;
         run(
@@ -1973,6 +2104,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -2022,6 +2155,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let clock = model.clock.clone();
         run(
@@ -2096,6 +2231,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let mut clock = 0u64;
         let out = run(
@@ -2145,6 +2282,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: true,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -2178,6 +2317,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -2203,6 +2344,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -2241,6 +2384,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -2274,6 +2419,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: true,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -2307,6 +2454,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -2333,6 +2482,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: Some(&schema),
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
@@ -2341,7 +2492,45 @@ mod loop_tests {
         assert!(
             out.history
                 .iter()
-                .any(|m| matches!(m, Message::Nudge(n) if n == SCHEMA_RETRY))
+                .any(|m| matches!(m, Message::Nudge(n) if n.starts_with(SCHEMA_RETRY)))
+        );
+    }
+
+    #[test]
+    fn schema_repair_limit_and_validation_feedback_reach_model() {
+        let schema = serde_json::json!({"properties": {"count": {"type": "integer"}}});
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                final_turn(r#"{"count":"bad"}"#),
+                final_turn(r#"{"count":1}"#),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: Some(&schema),
+            answer_repair_attempts: Some(1),
+            max_identical_failures: None,
+        };
+        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+        assert_eq!(out.status, Status::Completed);
+        assert!(
+            model.seen[0]
+                .iter()
+                .any(|m| matches!(m, Message::Nudge(text) if text.contains("\"count\"")))
+        );
+        assert!(
+            model.seen[1]
+                .iter()
+                .any(|m| matches!(m, Message::Nudge(text) if text.contains("/count")))
         );
     }
 
@@ -2422,6 +2611,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_steered(
@@ -2467,6 +2658,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_steered(
@@ -2512,6 +2705,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_steered(
@@ -2560,6 +2755,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_steered(
@@ -2605,6 +2802,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_steered(
@@ -2671,6 +2870,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_steered(
@@ -2728,6 +2929,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_steered(
@@ -2794,6 +2997,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_steered(
@@ -2847,6 +3052,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_steered(
@@ -2954,6 +3161,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let clock = now.clone();
 
@@ -3035,6 +3244,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let clock = now.clone();
 
@@ -3115,6 +3326,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_with_control(
@@ -3181,6 +3394,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let started = Instant::now();
 
@@ -3338,6 +3553,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let mut clock = 0u64;
 
@@ -3456,6 +3673,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let out = run_resumed(
             "new input",
@@ -3530,6 +3749,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let read_clock = clock.clone();
 
@@ -3584,6 +3805,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let mut clock = 0u64;
 
@@ -3640,6 +3863,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let mut clock = 0u64;
 
@@ -3708,6 +3933,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let mut clock = 0u64;
 
@@ -3844,6 +4071,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let mut clock = 0u64;
 
@@ -3895,6 +4124,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
 
         let out = run_steered(
@@ -3931,6 +4162,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let first_out = run_with_control(
             "first task",
@@ -4014,6 +4247,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let mut control = NoControl;
         let mut clock = 0u64;
@@ -4071,6 +4306,8 @@ mod loop_tests {
             bounds: bounds(5),
             plan_enabled: true,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let mut control = NoControl;
         let mut clock = 0u64;
@@ -4200,6 +4437,8 @@ mod loop_tests {
             },
             plan_enabled: false,
             answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         };
         let out = run(
             "go",
@@ -4439,6 +4678,8 @@ mod loop_tests {
                 },
                 plan_enabled: false,
                 answer_schema: None,
+                answer_repair_attempts: None,
+                max_identical_failures: None,
             };
             let mut clock = 0u64;
 

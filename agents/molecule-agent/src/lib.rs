@@ -69,6 +69,8 @@ mod component {
                 },
                 plan_enabled: req.config.plan,
                 answer_schema: schema.as_ref(),
+                answer_repair_attempts: req.config.answer_repair_attempts,
+                max_identical_failures: req.config.max_identical_failures,
             };
 
             let mut model = WitModel {
@@ -128,7 +130,8 @@ mod component {
                     react::Status::Failed => WitStatus::Failed,
                     react::Status::Stuck => WitStatus::Stuck,
                     react::Status::Canceled => WitStatus::Canceled,
-                    react::Status::MaxTurns | react::Status::Deadline => WitStatus::Stuck,
+                    react::Status::MaxTurns => WitStatus::MaxTurns,
+                    react::Status::Deadline => WitStatus::Deadline,
                 },
                 answer: outcome.answer,
                 session,
@@ -275,6 +278,33 @@ mod component {
             .map_err(model_error_text)?;
             let completion = stream.finish().map_err(model_error_text)?;
             Ok(completion.message.content)
+        }
+
+        fn wrap_up(&mut self, history: &[react::Message]) -> Result<String, String> {
+            let mut messages = vec![model_types::Message {
+                role: model_types::Role::System,
+                content: self.system.clone(),
+                blocks: Vec::new(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }];
+            messages.extend(history.iter().map(to_wit_message));
+            messages.push(model_types::Message {
+                role: model_types::Role::User,
+                content: "The run is ending. Provide the best partial answer, describing what was completed and what remains. Do not call tools.".to_string(),
+                blocks: Vec::new(), reasoning: None, tool_calls: Vec::new(), tool_call_id: None,
+            });
+            let stream = chat::complete(&chat::ChatRequest {
+                messages,
+                tools: Vec::new(),
+                max_tokens: None,
+                tool_choice: chat::ToolChoice::None,
+                reasoning_effort: self.reasoning_effort.clone(),
+                cache_key: self.cache_key.clone(),
+            })
+            .map_err(model_error_text)?;
+            Ok(stream.finish().map_err(model_error_text)?.message.content)
         }
     }
 
