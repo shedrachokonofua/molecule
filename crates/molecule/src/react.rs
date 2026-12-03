@@ -1793,9 +1793,10 @@ mod loop_tests {
                 turn_call("image", "4"),
                 turn_call("image", "10"),
                 turn_call("image", "0"),
+                turn_call("image", "0"),
                 final_turn("done"),
             ]),
-            usage: VecDeque::from([None, None, None, Some(70_000), None]),
+            usage: VecDeque::from([None, None, None, Some(70_000), Some(1), None]),
             last_usage: None,
             requests: Vec::new(),
         };
@@ -1823,6 +1824,7 @@ mod loop_tests {
         assert!(model.requests[2].starts_with(&model.requests[1]));
         let before = &model.requests[3];
         let after = &model.requests[4];
+        assert!(model.requests[5].starts_with(after));
         let placeholder = |history: &[Message]| {
             history
                 .iter()
