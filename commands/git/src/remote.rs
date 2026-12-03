@@ -24,8 +24,8 @@ fn arguments(args: &[String], ff_only: bool) -> Result<(bool, Vec<&str>)> {
 }
 
 pub fn clone(args: &[String], out: &mut Vec<u8>) -> Result<()> {
-    let (quiet, positional) = arguments(args, false)?;
-    let (url, directory) = match positional.as_slice() {
+    let args = fetch_arguments(args)?;
+    let (url, directory) = match args.positional.as_slice() {
         [url] => (*url, None),
         [url, directory] => (*url, Some(*directory)),
         _ => return Err("usage: git clone [-q] <url> [<directory>]".into()),
@@ -48,9 +48,9 @@ pub fn clone(args: &[String], out: &mut Vec<u8>) -> Result<()> {
 }
 
 pub fn fetch(args: &[String], out: &mut Vec<u8>) -> Result<()> {
-    let (quiet, positional) = arguments(args, false)?;
+    let args = fetch_arguments(args)?;
     let repo = open()?;
-    let name = positional.first().copied().unwrap_or("origin");
+    let name = args.positional.first().copied().unwrap_or("origin");
     let mut remote = repo.find_remote(name)?;
     remote.fetch(&positional[1.min(positional.len())..], None, None)?;
     if !quiet {

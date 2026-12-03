@@ -37,4 +37,9 @@ if ! grep -q "molecule-wasi-socket" "$L/src/libgit2/streams/socket.c"; then
   mv "$L/src/libgit2/streams/socket.c.molecule" "$L/src/libgit2/streams/socket.c"
 fi
 
+# Preserve an explicit no-tags fetch option; upstream clone otherwise forces all tags.
+if ! grep -q 'molecule-preserve-tag-option' "$L/src/libgit2/clone.c"; then
+  perl -0pi -e 's/if \(!options\.fetch_opts\.depth\)/if (!options.fetch_opts.depth \&\& options.fetch_opts.download_tags == GIT_REMOTE_DOWNLOAD_TAGS_UNSPECIFIED) \/* molecule-preserve-tag-option *\//' "$L/src/libgit2/clone.c"
+fi
+
 grep -c "molecule-wasi" "$L/src/libgit2/sysdir.c" "$L/src/libgit2/streams/socket.c" "$L/src/util/unix/process.c"
