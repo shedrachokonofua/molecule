@@ -1124,8 +1124,11 @@ fn cap_tool_output(
         && serde_json::from_str::<Value>(&call.args_json)
             .ok()
             .and_then(|args| {
-                args.as_object()
-                    .map(|obj| obj.contains_key("offset") || obj.contains_key("limit"))
+                args.as_object().map(|obj| {
+                    obj.contains_key("offset")
+                        || obj.contains_key("limit")
+                        || obj.contains_key("column")
+                })
             })
             .unwrap_or(false);
     if paged {
@@ -1303,6 +1306,11 @@ mod tests {
         assert!(capped.contains("output truncated"));
         assert!(capped.contains("offset and column"));
         assert_ne!(cap_tool_output(&paged, output.clone(), true, None), output);
+        let column_page = call("read_file", r#"{"path":"file","column":2}"#);
+        assert!(
+            cap_tool_output(&column_page, output.clone(), false, None)
+                .contains("offset and column")
+        );
         let unpaged = call("read_file", r#"{"path":"file"}"#);
         assert_ne!(
             cap_tool_output(&unpaged, output.clone(), false, None),
