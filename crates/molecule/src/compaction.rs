@@ -374,6 +374,35 @@ pub fn estimate_tokens(history: &[Message]) -> u64 {
     estimate_bytes_as_tokens(history.iter().map(message_bytes).sum())
 }
 
+/// Estimates the current request from the last provider input count and the
+/// change in history since that request. With no usage, includes fixed overhead
+/// in the byte-based estimate instead.
+pub fn estimate_context_tokens(
+    history: &[Message],
+    prior: Option<(u64, &[Message])>,
+    fixed_overhead: u64,
+) -> u64 {
+    let Some((input_tokens, previous)) = prior else {
+        return estimate_tokens(history).saturating_add(fixed_overhead);
+    };
+    let prefix = history
+        .iter()
+        .zip(previous)
+        .take_while(|(current, old)| current == old)
+        .count();
+    let current = &history[prefix..];
+    let old = &previous[prefix..];
+    let suffix = current
+        .iter()
+        .rev()
+        .zip(old.iter().rev())
+        .take_while(|(current, old)| current == old)
+        .count();
+    input_tokens
+        .saturating_sub(estimate_tokens(&old[..old.len() - suffix]))
+        .saturating_add(estimate_tokens(&current[..current.len() - suffix]))
+}
+
 /// The token estimate for `bytes` of request text outside the history, such as
 /// the system prompt and tool schemas. Uses the same rule as [`estimate_tokens`].
 pub fn estimate_bytes_as_tokens(bytes: usize) -> u64 {
@@ -442,6 +471,26 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn context_estimate_uses_usage_and_tracks_history_changes() {
+        let original = vec![
+            Message::User("a".repeat(400)),
+            observation("x", &"b".repeat(800)),
+        ];
+        assert_eq!(estimate_context_tokens(&original, None, 50), 350);
+        let mut appended = original.clone();
+        appended.push(Message::User("c".repeat(40)));
+        assert_eq!(
+            estimate_context_tokens(&appended, Some((900, &original)), 50),
+            910
+        );
+        appended[1] = observation("x", &"b".repeat(80));
+        assert_eq!(
+            estimate_context_tokens(&appended, Some((900, &original)), 50),
+            730
+        );
     }
 
     #[test]
