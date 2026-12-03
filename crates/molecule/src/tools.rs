@@ -125,17 +125,13 @@ pub fn cap_result_with_offload(text: &str, call_id: &str, offload_dir: Option<&P
     if total <= RESULT_CAP_CHARS {
         return text.to_string();
     }
-    let Some(dir) = offload_dir else {
-        return cap_result(text);
-    };
-    let filename = format!("{}.txt", sanitize_handle_id(call_id));
-    let full_path = dir.join(&filename);
-    let saved = std::fs::create_dir_all(dir)
-        .and_then(|_| std::fs::write(&full_path, text))
-        .is_ok();
-    if !saved {
-        return cap_result(text);
-    }
+    let saved_path = offload_dir.and_then(|dir| {
+        let full_path = dir.join(format!("{}.txt", sanitize_handle_id(call_id)));
+        std::fs::create_dir_all(dir)
+            .and_then(|_| std::fs::write(&full_path, text))
+            .ok()
+            .map(|_| full_path)
+    });
     let head_end = text
         .char_indices()
         .nth(OFFLOAD_HEAD_CHARS)
@@ -147,16 +143,20 @@ pub fn cap_result_with_offload(text: &str, call_id: &str, offload_dir: Option<&P
         .map_or(text.len(), |(i, _)| i);
     let elided = total.saturating_sub(OFFLOAD_HEAD_CHARS + OFFLOAD_TAIL_CHARS);
     let lines = text.lines().count();
+    let head_line = text[..head_end].bytes().filter(|b| *b == b'\n').count() + 1;
+    let tail_line = text[..tail_start].bytes().filter(|b| *b == b'\n').count() + 1;
+    let note = match saved_path {
+        Some(path) => format!(
+            "full output ({} bytes, {lines} lines) saved to {}; preview reaches line {head_line} and resumes at line {tail_line}; use read_file with path, offset and limit to page it",
+            text.len(),
+            path.display()
+        ),
+        None => "full output not saved".to_string(),
+    };
     format!(
-        "{}
-
-[... {elided} chars elided; full output ({} bytes, {lines} lines) saved to {} — inspect with read_file or bash ...]
-
-{}",
+        "{}\n\n[... {elided} chars elided; {note} ...]\n\n{}",
         &text[..head_end],
-        text.len(),
-        full_path.display(),
-        &text[tail_start..],
+        &text[tail_start..]
     )
 }
 
@@ -549,6 +549,37 @@ impl Workspace {
         } else {
             Ok(content)
         }
+    }
+    fn read_page(&mut self, path: &str, offset: usize, limit: usize) -> Result<String, String> {
+        use std::fmt::Write as _;
+        let full = self.resolve(path)?;
+        let content = std::fs::read_to_string(&full)
+            .map_err(|e| format!("read_file {}: {e}", full.display()))?;
+        self.ledger.record_read(&full, &content);
+        let total = content.lines().count();
+        let start = offset.max(1);
+        let mut output = String::new();
+        let mut chars = 0;
+        let mut end = start.saturating_sub(1);
+        for (index, line) in content.lines().enumerate().skip(start - 1).take(limit) {
+            let entry = format!("{}: {}\n", index + 1, line);
+            let entry_chars = entry.chars().count();
+            if chars + entry_chars > OFFLOAD_HEAD_CHARS && !output.is_empty() {
+                break;
+            }
+            chars += entry_chars;
+            output.push_str(&entry);
+            end = index + 1;
+        }
+        let _ = write!(
+            output,
+            "[lines {start}-{end} of {total}; use offset and limit to page]"
+        );
+        if let Some(scoped) = self.discover_scoped_agents_md(&full) {
+            output.push_str("\n\n");
+            output.push_str(&scoped);
+        }
+        Ok(output)
     }
 
     fn image_result(
@@ -1108,6 +1139,20 @@ pub trait BlobStore: Send + Sync {
     fn store_image(&self, mime_type: &str, data: &[u8]) -> Result<StoredImageBlob, String>;
 }
 
+fn page_arguments(args: &serde_json::Value) -> Result<(usize, usize), String> {
+    let number = |name: &str, default: usize| -> Result<usize, String> {
+        match args.get(name) {
+            None => Ok(default),
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("read_file: `{name}` must be a positive integer")),
+        }
+    };
+    Ok((number("offset", 1)?, number("limit", usize::MAX)?))
+}
+
 /// Executes the built-in tools: the file tools against one `Workspace` and
 /// `bash` against one shell session that keeps its cwd and env across calls.
 pub struct Builtins {
@@ -1211,6 +1256,22 @@ impl Builtins {
                     is_error: true,
                 };
             };
+            if args.get("offset").is_some() || args.get("limit").is_some() {
+                return match page_arguments(&args)
+                    .and_then(|(offset, limit)| self.files.read_page(path, offset, limit))
+                {
+                    Ok(text) => crate::react::ToolResultData {
+                        text,
+                        blocks: Vec::new(),
+                        is_error: false,
+                    },
+                    Err(text) => crate::react::ToolResultData {
+                        text,
+                        blocks: Vec::new(),
+                        is_error: true,
+                    },
+                };
+            }
             return match self
                 .files
                 .read_file_rich_with_blobs(path, self.blobs.as_deref())
@@ -1262,6 +1323,10 @@ impl Builtins {
             BASH => self.run_bash_call(&args, tool_call_id),
             READ_FILE => {
                 let path = arg("path")?;
+                if args.get("offset").is_some() || args.get("limit").is_some() {
+                    let (offset, limit) = page_arguments(&args)?;
+                    return self.files.read_page(&path, offset, limit);
+                }
                 if self.bash_only && self.host.commands().iter().any(|c| c == CAT) {
                     self.run_cat(&path)
                 } else {
@@ -1590,6 +1655,48 @@ mod builtin_dispatch_tests {
         let mut b = builtins_in(dir.path());
         let err = b.invoke(BASH, r#"{"command":"exit 4"}"#).unwrap_err();
         assert!(err.contains("exit code 4"), "got: {err}");
+    }
+
+    #[test]
+    fn test_offloaded_output_pages_and_read_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = (1..=5000)
+            .map(|n| format!("line {n}\n"))
+            .collect::<String>();
+        let offload = dir.path().join("outputs");
+        let banner = cap_result_with_offload(&output, "child", Some(&offload));
+        assert!(banner.contains("read_file"));
+        let mut b = builtins_in(dir.path());
+        let page = b
+            .invoke(
+                READ_FILE,
+                r#"{"path":"outputs/child.txt","offset":2500,"limit":1}"#,
+            )
+            .unwrap();
+        assert!(
+            page.contains("2500") && page.contains("line 2500"),
+            "{page}"
+        );
+        assert!(!page.contains("line 2499"), "{page}");
+        std::fs::write(offload.join("child.txt"), "changed").unwrap();
+        assert!(
+            b.invoke(
+                WRITE_FILE,
+                r#"{"path":"outputs/child.txt","content":"bad"}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_failed_offload_keeps_tail_and_reports_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        let text = format!("start{}end", "x".repeat(RESULT_CAP_CHARS));
+        let result = cap_result_with_offload(&text, "id", Some(&blocker));
+        assert!(result.contains("not saved"), "{result}");
+        assert!(result.ends_with("end"));
     }
 
     #[test]

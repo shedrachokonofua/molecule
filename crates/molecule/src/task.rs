@@ -6,7 +6,6 @@
 //! through `ToolHost::invoke_group`, so a fan-out of children starts together.
 
 use crate::react::ToolCall;
-use crate::tools::cap_result;
 
 /// Whether a `task` tool is available at all: only when the run may still spawn.
 /// The tool-list builder adds the spec only when this returns `Some`.
@@ -226,7 +225,7 @@ pub fn observation(outcome: &SubagentOutcome) -> (String, bool) {
         "{status}{}(usage: {} input tokens, {} output tokens)",
         outcome.answer, outcome.usage.input_tokens, outcome.usage.output_tokens
     );
-    (cap_result(&text), outcome.status != ChildStatus::Completed)
+    (text, outcome.status != ChildStatus::Completed)
 }
 
 /// Run `task` calls as one concurrent group: parse every call, spawn every
@@ -392,6 +391,16 @@ mod tests {
         });
         assert!(is_error);
         assert!(text.contains("stuck:"), "got: {text}");
+    }
+    #[test]
+    fn test_observation_preserves_full_child_answer_for_offload() {
+        let answer = format!("{}middle{}tail", "a".repeat(24_000), "b".repeat(24_000));
+        let (text, _) = observation(&SubagentOutcome {
+            answer: answer.clone(),
+            status: ChildStatus::Completed,
+            usage: SubagentUsage::default(),
+        });
+        assert!(text.starts_with(&answer));
     }
 
     /// A fake seam recording the spawn/wait order the loop actually drove.
