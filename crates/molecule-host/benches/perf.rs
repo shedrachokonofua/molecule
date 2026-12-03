@@ -184,10 +184,14 @@ fn agent_request(input: &str, spawn_depth_remaining: u32) -> RunRequest {
                 context_window: 100_000,
                 spawn_depth_remaining,
                 spawn_max_concurrency: if spawn_depth_remaining > 0 { 4 } else { 0 },
+                child_max_turns: None,
             },
             answer_schema: None,
             plan: false,
             reasoning_effort: None,
+            cache_key: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         },
         session: None,
     }
@@ -207,6 +211,7 @@ fn text_turn(text: &str) -> ScriptedTurn {
         usage: Usage {
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: None,
         },
     }
 }
@@ -227,6 +232,7 @@ fn task_turn(prompt: &str) -> ScriptedTurn {
         usage: Usage {
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: None,
         },
     }
 }

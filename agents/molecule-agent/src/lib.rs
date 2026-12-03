@@ -134,6 +134,7 @@ mod component {
                 usage: model_types::Usage {
                     input_tokens: 0,
                     output_tokens: 0,
+                    cached_input_tokens: None,
                 },
             })
         }
@@ -192,7 +193,9 @@ mod component {
                 max_tokens: None,
                 tool_choice: chat::ToolChoice::Auto,
                 reasoning_effort: self.reasoning_effort.clone(),
-            })?;
+                cache_key: None,
+            })
+            .map_err(|error| error.message)?;
             while let Some(delta) = stream.next() {
                 let kind = match delta.kind {
                     chat::DeltaKind::Text => DeltaKind::Text,
@@ -205,7 +208,7 @@ mod component {
                     text: delta.text,
                 });
             }
-            let completion = stream.finish()?;
+            let completion = stream.finish().map_err(|error| error.message)?;
             Ok(Turn {
                 text: completion.message.content,
                 reasoning: completion.message.reasoning,
@@ -258,8 +261,10 @@ mod component {
                 max_tokens: Some(1024),
                 tool_choice: chat::ToolChoice::None,
                 reasoning_effort: None,
-            })?;
-            let completion = stream.finish()?;
+                cache_key: None,
+            })
+            .map_err(|error| error.message)?;
+            let completion = stream.finish().map_err(|error| error.message)?;
             Ok(completion.message.content)
         }
     }
@@ -278,7 +283,6 @@ mod component {
             format!("{system}\n\n{catalog}")
         }
     }
-
     fn system_content(system: &str, plan: Option<&str>) -> String {
         match plan {
             Some(plan) => format!("{system}\n\nCurrent plan:\n{plan}"),
@@ -839,7 +843,9 @@ mod component {
                     WitStatus::Completed => ::molecule::task::ChildStatus::Completed,
                     WitStatus::Canceled => ::molecule::task::ChildStatus::Canceled,
                     WitStatus::Failed => ::molecule::task::ChildStatus::Failed,
-                    WitStatus::Stuck => ::molecule::task::ChildStatus::Stuck,
+                    WitStatus::Stuck | WitStatus::MaxTurns | WitStatus::Deadline => {
+                        ::molecule::task::ChildStatus::Stuck
+                    }
                 },
                 usage: ::molecule::task::SubagentUsage {
                     input_tokens: outcome.usage.input_tokens,

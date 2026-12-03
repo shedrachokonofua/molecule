@@ -36,10 +36,14 @@ fn request(input: &str, spawn_depth_remaining: u32) -> RunRequest {
                 context_window: 100_000,
                 spawn_depth_remaining,
                 spawn_max_concurrency: 4,
+                child_max_turns: None,
             },
             answer_schema: None,
             plan: false,
             reasoning_effort: None,
+            cache_key: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         },
         session: None,
     }
@@ -91,6 +95,7 @@ fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
     Usage {
         input_tokens,
         output_tokens,
+        cached_input_tokens: None,
     }
 }
 

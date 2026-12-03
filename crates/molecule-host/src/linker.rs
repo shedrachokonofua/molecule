@@ -134,6 +134,7 @@ impl RunState {
             usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: None,
             })),
             usage_ancestors: Vec::new(),
             run_cancel: Arc::new(tokio::sync::Notify::new()),
@@ -192,6 +193,7 @@ impl RunState {
             usage: Arc::new(std::sync::Mutex::new(crate::hooks::Usage {
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: None,
             })),
             usage_ancestors: Vec::new(),
             run_cancel: Arc::new(tokio::sync::Notify::new()),
@@ -736,7 +738,9 @@ async fn finish_agent_job(jobs: crate::jobs::SessionJobs, native_id: String) {
             let state = match outcome.status {
                 Status::Completed => JobState::Succeeded,
                 Status::Canceled => JobState::Canceled,
-                Status::Failed | Status::Stuck => JobState::Failed,
+                Status::Failed | Status::Stuck | Status::MaxTurns | Status::Deadline => {
+                    JobState::Failed
+                }
             };
             let result = serde_json::json!({
                 "status": match outcome.status {
@@ -744,6 +748,8 @@ async fn finish_agent_job(jobs: crate::jobs::SessionJobs, native_id: String) {
                     Status::Canceled => "canceled",
                     Status::Failed => "failed",
                     Status::Stuck => "stuck",
+                    Status::MaxTurns => "max-turns",
+                    Status::Deadline => "deadline",
                 },
                 "answer": outcome.answer,
             });
@@ -784,6 +790,14 @@ impl bindings::molecule::agent::blobs::Host for Arc<RunState> {
 // ---------------------------------------------------------------------------
 // 4. molecule:model/chat
 // ---------------------------------------------------------------------------
+fn model_error(message: impl ToString) -> bindings::molecule::model::chat::ModelError {
+    bindings::molecule::model::chat::ModelError {
+        kind: bindings::molecule::model::chat::ErrorKind::Other,
+        message: message.to_string(),
+        partial_text: None,
+    }
+}
+
 impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
     async fn next(
         &mut self,
@@ -804,14 +818,17 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
     async fn finish(
         &mut self,
         self_: Resource<bindings::molecule::model::chat::CompletionStream>,
-    ) -> Result<bindings::molecule::model::chat::Completion, String> {
+    ) -> Result<
+        bindings::molecule::model::chat::Completion,
+        bindings::molecule::model::chat::ModelError,
+    > {
         let stream = {
             let guard = self.resources.lock().await;
             guard.streams.get(&self_.rep()).cloned()
         };
         if let Some(stream) = stream {
             let mut stream_guard = stream.lock().await;
-            let completion = stream_guard.finish().await.map_err(|e| e.to_string())?;
+            let completion = stream_guard.finish().await.map_err(model_error)?;
             crate::spawn::add_usage(
                 &mut self.usage.lock().expect("usage lock"),
                 &completion.usage,
@@ -824,7 +841,7 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
             }
             Ok(completion)
         } else {
-            Err("completion stream not found".to_string())
+            Err(model_error("completion stream not found"))
         }
     }
 
@@ -842,32 +859,37 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
     async fn complete(
         &mut self,
         mut req: bindings::molecule::model::chat::ChatRequest,
-    ) -> Result<Resource<bindings::molecule::model::chat::CompletionStream>, String> {
+    ) -> Result<
+        Resource<bindings::molecule::model::chat::CompletionStream>,
+        bindings::molecule::model::chat::ModelError,
+    > {
         let provider = match &self.model_provider {
             Some(p) => p.clone(),
-            None => return Err("model provider not configured".to_string()),
+            None => return Err(model_error("model provider not configured")),
         };
 
         {
             let guard = self.resources.lock().await;
             if guard.streams.len() >= self.max_streams {
-                return Err(format!(
+                return Err(model_error(format!(
                     "maximum concurrent completion streams ({}) exceeded",
                     self.max_streams
-                ));
+                )));
             }
         }
 
-        prepare_chat_request_images(&self.workspace, &self.in_memory_blobs, &mut req).await?;
+        prepare_chat_request_images(&self.workspace, &self.in_memory_blobs, &mut req)
+            .await
+            .map_err(model_error)?;
 
         match provider.complete(req).await {
             Ok(stream) => {
                 let mut guard = self.resources.lock().await;
                 if guard.streams.len() >= self.max_streams {
-                    return Err(format!(
+                    return Err(model_error(format!(
                         "maximum concurrent completion streams ({}) exceeded",
                         self.max_streams
-                    ));
+                    )));
                 }
                 let id = guard.alloc_id();
                 guard
@@ -875,7 +897,7 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
                     .insert(id, Arc::new(tokio::sync::Mutex::new(stream)));
                 Ok(Resource::new_own(id))
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(model_error(e)),
         }
     }
 }

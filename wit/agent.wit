@@ -6,6 +6,7 @@ interface types {
     record limits {
         max-turns: u32,
         deadline-ms: u64,
+        child-max-turns: option<u32>,
         context-window: u32,
         spawn-depth-remaining: u32,
         spawn-max-concurrency: u32,
@@ -23,6 +24,9 @@ interface types {
         answer-schema: option<string>,
         plan: bool,
         reasoning-effort: option<string>,
+        cache-key: option<string>,
+        answer-repair-attempts: option<u32>,
+        max-identical-failures: option<u32>,
     }
 
     record request {
@@ -36,6 +40,8 @@ interface types {
         canceled,
         failed,
         stuck,
+        max-turns,
+        deadline,
     }
 
     record outcome {

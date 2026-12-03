@@ -29,6 +29,7 @@ fn turn(name: &str, args: &str) -> ScriptedTurn {
         usage: molecule_host::hooks::Usage {
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: None,
         },
     }
 }
@@ -40,6 +41,7 @@ fn text(text: &str) -> ScriptedTurn {
         usage: molecule_host::hooks::Usage {
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: None,
         },
     }
 }
@@ -153,10 +155,14 @@ async fn wash_runtime_runs_the_agent_through_one_work_directory() -> anyhow::Res
                         context_window: 100_000,
                         spawn_depth_remaining: 0,
                         spawn_max_concurrency: 0,
+                        child_max_turns: None,
                     },
                     answer_schema: None,
                     plan: false,
                     reasoning_effort: None,
+                    cache_key: None,
+                    answer_repair_attempts: None,
+                    max_identical_failures: None,
                 },
                 session: None,
             },
@@ -185,10 +191,14 @@ async fn wash_runtime_runs_the_agent_through_one_work_directory() -> anyhow::Res
                         context_window: 100_000,
                         spawn_depth_remaining: 0,
                         spawn_max_concurrency: 0,
+                        child_max_turns: None,
                     },
                     answer_schema: None,
                     plan: false,
                     reasoning_effort: None,
+                    cache_key: None,
+                    answer_repair_attempts: None,
+                    max_identical_failures: None,
                 },
                 session: None,
             },

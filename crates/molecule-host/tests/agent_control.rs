@@ -38,10 +38,14 @@ fn request(input: &str, context_window: u32, session: Option<Vec<u8>>) -> RunReq
                 context_window,
                 spawn_depth_remaining: 0,
                 spawn_max_concurrency: 0,
+                child_max_turns: None,
             },
             answer_schema: None,
             plan: false,
             reasoning_effort: None,
+            cache_key: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         },
         session,
     }
@@ -118,6 +122,7 @@ fn text_turn(text: &str) -> ScriptedTurn {
         usage: molecule_host::hooks::Usage {
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: None,
         },
     }
 }
@@ -134,6 +139,7 @@ fn call_turn(id: &str, name: &str, args_json: &str) -> ScriptedTurn {
         usage: molecule_host::hooks::Usage {
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: None,
         },
     }
 }

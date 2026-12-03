@@ -512,6 +512,7 @@ impl Accumulated {
             usage: Usage {
                 input_tokens: self.input_tokens,
                 output_tokens: self.output_tokens,
+                cached_input_tokens: None,
             },
         }
     }

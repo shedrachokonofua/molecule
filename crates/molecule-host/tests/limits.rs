@@ -663,10 +663,14 @@ fn dummy_run_request() -> RunRequest {
                 context_window: 1000,
                 spawn_depth_remaining: 0,
                 spawn_max_concurrency: 0,
+                child_max_turns: None,
             },
             answer_schema: None,
             plan: false,
             reasoning_effort: None,
+            cache_key: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         },
         session: None,
     }
@@ -923,6 +927,7 @@ async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> 
                 usage: molecule_host::hooks::Usage {
                     input_tokens: 0,
                     output_tokens: 0,
+                    cached_input_tokens: None,
                 },
             })
         }
@@ -952,6 +957,7 @@ async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> 
         max_tokens: None,
         tool_choice: molecule_host::hooks::ToolChoice::Auto,
         reasoning_effort: None,
+        cache_key: None,
     };
 
     let stream1 = ChatHost::complete(&mut state_with_streams, dummy_chat_req.clone())
@@ -966,8 +972,8 @@ async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> 
         .await
         .expect_err("stream3 should exceed cap");
     assert!(
-        stream3_err.contains("maximum concurrent completion streams (2) exceeded"),
-        "expected cap error, got: {stream3_err}"
+        stream3_err.message.contains("maximum concurrent completion streams (2) exceeded"),
+        "expected cap error, got: {stream3_err:?}"
     );
 
     // Drop stream1 to release capacity

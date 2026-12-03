@@ -60,6 +60,7 @@ impl ModelCompletionStream for BarrierStream {
             usage: Usage {
                 input_tokens: 1,
                 output_tokens: 1,
+                cached_input_tokens: None,
             },
         })
     }
@@ -123,10 +124,14 @@ async fn main() -> anyhow::Result<()> {
                         context_window: 200_000,
                         spawn_depth_remaining: 0,
                         spawn_max_concurrency: 1,
+                        child_max_turns: None,
                     },
                     answer_schema: None,
                     plan: false,
                     reasoning_effort: None,
+                    cache_key: None,
+                    answer_repair_attempts: None,
+                    max_identical_failures: None,
                 },
                 session: None,
             };

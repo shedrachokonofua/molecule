@@ -45,10 +45,14 @@ fn request_with_schema(
                 context_window: 100_000,
                 spawn_depth_remaining: 0,
                 spawn_max_concurrency: 0,
+                child_max_turns: None,
             },
             answer_schema: answer_schema.map(str::to_string),
             plan: false,
             reasoning_effort: None,
+            cache_key: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
         },
         session: None,
     }
@@ -81,6 +85,7 @@ fn text_turn(text: &str) -> ScriptedTurn {
         usage: molecule_host::hooks::Usage {
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: None,
         },
     }
 }
@@ -97,6 +102,7 @@ fn call_turn(name: &str, args_json: &str) -> ScriptedTurn {
         usage: molecule_host::hooks::Usage {
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: None,
         },
     }
 }
@@ -299,6 +305,7 @@ async fn test_deltas_stream_and_are_delivered_before_the_run_finishes() -> anyho
         usage: molecule_host::hooks::Usage {
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: None,
         },
     };
     let model = ScriptedModel::new(vec![streamed]);
@@ -744,6 +751,7 @@ async fn test_agent_file_tools_access_preopened_extra_mounts_with_wasi_perms() -
         usage: molecule_host::hooks::Usage {
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: None,
         },
     };
 
@@ -868,6 +876,7 @@ async fn test_agent_read_file_returns_multimodal_image_block_to_model() -> anyho
         usage: molecule_host::hooks::Usage {
             input_tokens: 0,
             output_tokens: 0,
+            cached_input_tokens: None,
         },
     };
 
@@ -970,6 +979,7 @@ async fn test_agent_externalizes_and_downscales_large_images_across_turns() -> a
             usage: molecule_host::hooks::Usage {
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: None,
             },
         },
         text_turn("looks like a colorful pattern"),

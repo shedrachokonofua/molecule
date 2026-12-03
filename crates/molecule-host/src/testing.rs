@@ -100,6 +100,7 @@ impl Default for ScriptedTurn {
             usage: crate::hooks::Usage {
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: None,
             },
         }
     }
@@ -243,6 +244,7 @@ mod tests {
             max_tokens: None,
             tool_choice: ToolChoice::Auto,
             reasoning_effort: None,
+            cache_key: None,
         }
     }
 
@@ -259,6 +261,7 @@ mod tests {
             usage: crate::hooks::Usage {
                 input_tokens: 0,
                 output_tokens: 0,
+                cached_input_tokens: None,
             },
         }]);
         let mut stream = model.complete(request()).await.unwrap();
@@ -305,6 +308,7 @@ mod tests {
                     usage: crate::hooks::Usage {
                         input_tokens: 3,
                         output_tokens: 4,
+                        cached_input_tokens: None,
                     },
                     ..Default::default()
                 }],

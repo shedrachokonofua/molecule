@@ -66,6 +66,7 @@ interface types {
     record usage {
         input-tokens: u64,
         output-tokens: u64,
+        cached-input-tokens: option<u64>,
     }
 }
 
@@ -78,6 +79,7 @@ interface chat {
         max-tokens: option<u32>,
         tool-choice: tool-choice,
         reasoning-effort: option<string>,
+        cache-key: option<string>,
     }
 
     enum tool-choice {
@@ -102,11 +104,25 @@ interface chat {
         message: message,
         usage: usage,
     }
+    enum error-kind {
+        throttled,
+        overflow,
+        network,
+        truncated,
+        other,
+    }
+
+    record model-error {
+        kind: error-kind,
+        message: string,
+        partial-text: option<string>,
+    }
+
 
     resource completion-stream {
         next: func() -> option<model-delta>;
-        finish: func() -> result<completion, string>;
+        finish: func() -> result<completion, model-error>;
     }
 
-    complete: func(req: chat-request) -> result<completion-stream, string>;
+    complete: func(req: chat-request) -> result<completion-stream, model-error>;
 }

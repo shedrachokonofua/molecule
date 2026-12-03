@@ -733,10 +733,14 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
             context_window: run_limits.context_window,
             spawn_depth_remaining: subagents.max_depth,
             spawn_max_concurrency: subagents.max_concurrency,
+            child_max_turns: None,
         },
         answer_schema: None,
         plan,
         reasoning_effort,
+        cache_key: None,
+        answer_repair_attempts: None,
+        max_identical_failures: None,
     };
 
     let trajectory_path = match opts.output {
@@ -1459,6 +1463,8 @@ fn status_text(status: &Status) -> &'static str {
         Status::Canceled => "canceled",
         Status::Failed => "failed",
         Status::Stuck => "stuck",
+        Status::MaxTurns => "max-turns",
+        Status::Deadline => "deadline",
     }
 }
 

@@ -216,6 +216,8 @@ fn status_label(status: &Status) -> &'static str {
         Status::Canceled => "canceled",
         Status::Failed => "failed",
         Status::Stuck => "stuck",
+        Status::MaxTurns => "max-turns",
+        Status::Deadline => "deadline",
     }
 }
 
@@ -370,6 +372,7 @@ mod tests {
             Event::Usage(Usage {
                 input_tokens: 1_000,
                 output_tokens: 500,
+                cached_input_tokens: None,
             }),
         )
         .await;
