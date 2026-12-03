@@ -565,7 +565,9 @@ pub fn run_resumed(
                 };
                 model.respond(&history, plan.as_deref(), &mut on_piece)
             };
-            if res.is_ok() && let Some(usage) = model.last_input_tokens() {
+            if res.is_ok()
+                && let Some(usage) = model.last_input_tokens()
+            {
                 compaction.last_usage = Some((usage, history.clone()));
             }
             for delta in coalescer.flush_all() {
