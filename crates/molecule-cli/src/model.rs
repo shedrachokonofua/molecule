@@ -681,6 +681,14 @@ impl Wire for AnthropicWire {
                 acc.cached_input_tokens = data
                     .pointer("/message/usage/cache_read_input_tokens")
                     .and_then(as_u64);
+                acc.input_tokens = acc
+                    .input_tokens
+                    .saturating_add(acc.cached_input_tokens.unwrap_or(0))
+                    .saturating_add(
+                        data.pointer("/message/usage/cache_creation_input_tokens")
+                            .and_then(as_u64)
+                            .unwrap_or(0),
+                    );
                 Mapped::Nothing
             }
             Some("message_delta") => {
