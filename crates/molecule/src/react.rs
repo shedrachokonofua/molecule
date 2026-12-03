@@ -1688,6 +1688,165 @@ mod loop_tests {
         })
     }
 
+    struct UsageModel {
+        turns: VecDeque<Turn>,
+        usage: VecDeque<Option<u64>>,
+        last_usage: Option<u64>,
+        requests: Vec<Vec<Message>>,
+    }
+
+    impl ModelClient for UsageModel {
+        fn respond(
+            &mut self,
+            history: &[Message],
+            _plan: Option<&str>,
+            _pieces: &mut dyn FnMut(StreamPiece),
+        ) -> Result<Turn, String> {
+            self.requests.push(history.to_vec());
+            self.last_usage = self.usage.pop_front().unwrap_or(None);
+            Ok(self.turns.pop_front().unwrap())
+        }
+
+        fn last_input_tokens(&self) -> Option<u64> {
+            self.last_usage
+        }
+    }
+
+    struct ImageTools;
+
+    impl ToolHost for ImageTools {
+        fn specs(&self) -> Vec<String> {
+            vec!["image".into()]
+        }
+
+        fn is_read_only(&self, _: &str) -> bool {
+            false
+        }
+
+        fn invoke(&mut self, _: &ToolCall) -> Result<String, String> {
+            unreachable!()
+        }
+
+        fn invoke_rich(&mut self, call: &ToolCall) -> ToolResultData {
+            let count = call.args_json.parse::<usize>().unwrap();
+            ToolResultData {
+                text: "output".repeat(20),
+                blocks: (0..count)
+                    .map(|i| ContentBlock::ImageRef {
+                        mime_type: "image/png".into(),
+                        sha256: format!("{}-{i}", call.id),
+                        bytes: 100,
+                    })
+                    .collect(),
+                is_error: false,
+            }
+        }
+    }
+
+    #[test]
+    fn reported_usage_drives_pressure_across_loop_turns() {
+        let mut model = UsageModel {
+            turns: VecDeque::from([
+                turn_call("image", "0"),
+                turn_call("image", "0"),
+                turn_call("image", "0"),
+                final_turn("done"),
+            ]),
+            usage: VecDeque::from([Some(700), None, None, None]),
+            last_usage: None,
+            requests: Vec::new(),
+        };
+        let config = RunConfig {
+            bounds: Bounds {
+                context_window: 1_000,
+                ..bounds(5)
+            },
+            plan_enabled: false,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let out = run(
+            "task",
+            &config,
+            &mut model,
+            &mut ImageTools,
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert!(
+            out.session.stub_passes > 0,
+            "reported usage remains the baseline when later responses omit usage"
+        );
+        assert!(
+            matches!(&model.requests[3][2], Message::Observation { output, .. } if output == crate::compaction::STUB_TEXT)
+        );
+    }
+
+    #[test]
+    fn plan_and_evicted_images_remain_stable_through_stubbing() {
+        let mut model = UsageModel {
+            turns: VecDeque::from([
+                turn_call("update_plan", r#"{"plan":"inspect"}"#),
+                turn_call("image", "4"),
+                turn_call("image", "10"),
+                turn_call("image", "0"),
+                final_turn("done"),
+            ]),
+            usage: VecDeque::from([None, None, None, Some(70_000), None]),
+            last_usage: None,
+            requests: Vec::new(),
+        };
+        let config = RunConfig {
+            bounds: Bounds {
+                context_window: 100_000,
+                ..bounds(6)
+            },
+            plan_enabled: true,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let out = run(
+            "task",
+            &config,
+            &mut model,
+            &mut ImageTools,
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert!(model.requests[1].starts_with(&model.requests[0]));
+        assert!(model.requests[2].starts_with(&model.requests[1]));
+        let before = &model.requests[3];
+        let after = &model.requests[4];
+        let placeholder = |history: &[Message]| {
+            history
+                .iter()
+                .find_map(|m| match m {
+                    Message::Observation { blocks, .. } if blocks.len() == 10 => {
+                        Some(blocks.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let before_blocks = placeholder(before);
+        let after_blocks = placeholder(after);
+        assert_eq!(
+            before_blocks[0],
+            ContentBlock::Text(crate::compaction::IMAGE_EVICTED_TEXT.into())
+        );
+        assert_eq!(
+            before_blocks, after_blocks,
+            "stub passes must not restore an evicted recent image"
+        );
+        assert!(out.session.stub_passes > 0);
+    }
+
     #[test]
     fn test_unknown_tool_is_observed_and_run_continues() {
         let mut model = ScriptedModel {
