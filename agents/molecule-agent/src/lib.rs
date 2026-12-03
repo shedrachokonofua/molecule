@@ -75,6 +75,7 @@ mod component {
                 system,
                 tools,
                 reasoning_effort: req.config.reasoning_effort.clone(),
+                cache_key: req.config.cache_key.clone(),
             };
             let builtins = if matches!(req.config.action_space, ActionSpace::Bash) {
                 ::molecule::tools::Builtins::bash_only(workspace(), std::sync::Arc::new(WitHost))
@@ -164,10 +165,18 @@ mod component {
         ::molecule::compaction::estimate_bytes_as_tokens(system.len() + tool_bytes)
     }
 
+    fn model_error_text(error: chat::ModelError) -> String {
+        match error.partial_text {
+            Some(text) => format!("{}\nPartial response:\n{text}", error.message),
+            None => error.message,
+        }
+    }
+
     struct WitModel {
         system: String,
         tools: Vec<model_types::ToolSpec>,
         reasoning_effort: Option<String>,
+        cache_key: Option<String>,
     }
 
     impl ModelClient for WitModel {
@@ -193,9 +202,9 @@ mod component {
                 max_tokens: None,
                 tool_choice: chat::ToolChoice::Auto,
                 reasoning_effort: self.reasoning_effort.clone(),
-                cache_key: None,
+                cache_key: self.cache_key.clone(),
             })
-            .map_err(|error| error.message)?;
+            .map_err(model_error_text)?;
             while let Some(delta) = stream.next() {
                 let kind = match delta.kind {
                     chat::DeltaKind::Text => DeltaKind::Text,
@@ -208,7 +217,7 @@ mod component {
                     text: delta.text,
                 });
             }
-            let completion = stream.finish().map_err(|error| error.message)?;
+            let completion = stream.finish().map_err(model_error_text)?;
             Ok(Turn {
                 text: completion.message.content,
                 reasoning: completion.message.reasoning,
@@ -261,10 +270,10 @@ mod component {
                 max_tokens: Some(1024),
                 tool_choice: chat::ToolChoice::None,
                 reasoning_effort: None,
-                cache_key: None,
+                cache_key: self.cache_key.clone(),
             })
-            .map_err(|error| error.message)?;
-            let completion = stream.finish().map_err(|error| error.message)?;
+            .map_err(model_error_text)?;
+            let completion = stream.finish().map_err(model_error_text)?;
             Ok(completion.message.content)
         }
     }

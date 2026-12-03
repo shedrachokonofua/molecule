@@ -9,10 +9,10 @@
 use std::sync::Arc;
 
 use futures::{StreamExt, stream};
-use molecule_host::bindings::molecule::model::chat::DeltaKind as ModelDeltaKind;
+use molecule_host::bindings::molecule::model::chat::{DeltaKind as ModelDeltaKind, ErrorKind};
 use molecule_host::hooks::{
     ChatRequest, Completion, ContentBlock, Message, ModelCompletionStream, ModelDelta,
-    ModelProvider, Role, ToolCall, ToolSpec, Usage,
+    ModelFailure, ModelProvider, Role, ToolCall, ToolSpec, Usage,
 };
 
 /// How long a request may take to connect. The stream itself has no total
@@ -120,6 +120,9 @@ impl ModelProvider for OpenAi {
             "stream": true,
             "stream_options": { "include_usage": true },
         });
+        if let Some(key) = &request.cache_key {
+            body["prompt_cache_key"] = serde_json::Value::String(key.clone());
+        }
         if !request.tools.is_empty() {
             body["tools"] = openai_tools(&request.tools);
         }
@@ -136,7 +139,7 @@ impl ModelProvider for OpenAi {
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
-        let response = check_status(req.send().await?).await?;
+        let response = check_status(req.send().await.map_err(network_error)?).await?;
         Ok(Box::new(SseStream::new(
             response.bytes_stream(),
             OpenAiWire,
@@ -200,7 +203,7 @@ impl ModelProvider for Anthropic {
         if let Some(key) = &self.api_key {
             req = req.header("x-api-key", key);
         }
-        let response = check_status(req.send().await?).await?;
+        let response = check_status(req.send().await.map_err(network_error)?).await?;
         Ok(Box::new(SseStream::new(
             response.bytes_stream(),
             AnthropicWire,
@@ -216,7 +219,33 @@ async fn check_status(response: reqwest::Response) -> anyhow::Result<reqwest::Re
     }
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    anyhow::bail!("model endpoint returned {status}: {}", body.trim())
+    let message = format!("model endpoint returned {status}: {}", body.trim());
+    let lower = body.to_ascii_lowercase();
+    let kind = if status.as_u16() == 429 {
+        ErrorKind::Throttled
+    } else if lower.contains("context_length")
+        || lower.contains("context length")
+        || lower.contains("prompt is too long")
+    {
+        ErrorKind::Overflow
+    } else {
+        ErrorKind::Other
+    };
+    Err(ModelFailure {
+        kind,
+        message,
+        partial_text: None,
+    }
+    .into())
+}
+
+fn network_error(error: impl std::fmt::Display) -> anyhow::Error {
+    ModelFailure {
+        kind: ErrorKind::Network,
+        message: error.to_string(),
+        partial_text: None,
+    }
+    .into()
 }
 
 fn openai_tools(tools: &[ToolSpec]) -> serde_json::Value {
@@ -473,6 +502,8 @@ struct Accumulated {
     tool_calls: Vec<ToolCall>,
     input_tokens: u64,
     output_tokens: u64,
+    cached_input_tokens: Option<u64>,
+    truncated: bool,
     /// One still-open call per stream position: Chat Completions streams
     /// parallel calls by `tool_calls[].index` (later fragments of a call omit
     /// its id and name), and Anthropic numbers its content blocks the same way.
@@ -520,7 +551,7 @@ impl Accumulated {
             usage: Usage {
                 input_tokens: self.input_tokens,
                 output_tokens: self.output_tokens,
-                cached_input_tokens: None,
+                cached_input_tokens: self.cached_input_tokens,
             },
         }
     }
@@ -547,10 +578,16 @@ impl Wire for OpenAiWire {
         if let Some(usage) = data.get("usage").filter(|u| !u.is_null()) {
             acc.input_tokens = usage.get("prompt_tokens").and_then(as_u64).unwrap_or(0);
             acc.output_tokens = usage.get("completion_tokens").and_then(as_u64).unwrap_or(0);
+            acc.cached_input_tokens = usage
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(as_u64);
         }
         let Some(choice) = data.get("choices").and_then(|c| c.get(0)) else {
             return Mapped::Nothing;
         };
+        if choice.get("finish_reason").and_then(|v| v.as_str()) == Some("length") {
+            acc.truncated = true;
+        }
         let block = choice.get("index").and_then(as_u32).unwrap_or(0);
         // The whole chunk is consumed before any delta is returned: the
         // tool_calls array is a list of per-call fragments and content can
@@ -641,6 +678,9 @@ impl Wire for AnthropicWire {
                     .pointer("/message/usage/input_tokens")
                     .and_then(as_u64)
                     .unwrap_or(0);
+                acc.cached_input_tokens = data
+                    .pointer("/message/usage/cache_read_input_tokens")
+                    .and_then(as_u64);
                 Mapped::Nothing
             }
             Some("message_delta") => {
@@ -648,6 +688,10 @@ impl Wire for AnthropicWire {
                     .pointer("/usage/output_tokens")
                     .and_then(as_u64)
                     .unwrap_or(0);
+                if data.pointer("/delta/stop_reason").and_then(|v| v.as_str()) == Some("max_tokens")
+                {
+                    acc.truncated = true;
+                }
                 Mapped::Nothing
             }
             Some("content_block_start") => {
@@ -869,7 +913,7 @@ impl<W: Wire> SseStream<W> {
         E: std::error::Error + Send + Sync + 'static,
     {
         let bytes = bytes
-            .map(|chunk| chunk.map(|b| b.to_vec()).map_err(Into::into))
+            .map(|chunk| chunk.map(|b| b.to_vec()).map_err(network_error))
             .boxed();
         Self {
             bytes: tokio::sync::Mutex::new(bytes),
@@ -953,6 +997,12 @@ impl<W: Wire> ModelCompletionStream for SseStream<W> {
         }
         match self.error.take() {
             Some(err) => Err(err),
+            None if self.acc.truncated => Err(ModelFailure {
+                kind: ErrorKind::Truncated,
+                message: "model stopped at its output limit".to_string(),
+                partial_text: Some(std::mem::take(&mut self.acc.text)),
+            }
+            .into()),
             None => Ok(self.acc.completion()),
         }
     }
@@ -1033,6 +1083,46 @@ mod tests {
         }
         let completion = stream.finish().await;
         (deltas, completion)
+    }
+
+    #[tokio::test]
+    async fn provider_output_limits_return_partial_text() {
+        let cases = [
+            (
+                true,
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ),
+            ),
+            (
+                false,
+                concat!(
+                    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                ),
+            ),
+        ];
+        for (openai, sse) in cases {
+            let (_, result) = if openai {
+                run_wire(OpenAiWire, sse).await
+            } else {
+                run_wire(AnthropicWire, sse).await
+            };
+            let error = result.unwrap_err();
+            let failure = error.downcast_ref::<ModelFailure>().unwrap();
+            assert!(matches!(failure.kind, ErrorKind::Truncated));
+            assert_eq!(failure.partial_text.as_deref(), Some("partial"));
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_cached_input_usage_is_reported() {
+        let (_, openai) = run_wire(OpenAiWire, "data: {\"usage\":{\"prompt_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":12}}}\n\ndata: [DONE]\n\n").await;
+        assert_eq!(openai.unwrap().usage.cached_input_tokens, Some(12));
+        let (_, anthropic) = run_wire(AnthropicWire, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8,\"cache_read_input_tokens\":12}}}\n\ndata: {\"type\":\"message_stop\"}\n\n").await;
+        assert_eq!(anthropic.unwrap().usage.cached_input_tokens, Some(12));
     }
 
     #[tokio::test]
