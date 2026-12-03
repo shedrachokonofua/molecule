@@ -32,9 +32,8 @@ _SIDE_EFFECT_MODULES = {"antigravity", "this"}
 # package). A package's entry is its `__main__` submodule's code.
 _MAIN_CODE: dict[str, tuple[types.CodeType, str, str]] = {}
 
-# Options that change nothing here: output is flushed at exit, there is no
-# bytecode cache or user site, and the environment is the host's.
-_IGNORED_FLAGS = set("bBEIOqsSuR")
+# Options that change nothing here: there is no bytecode cache or user site.
+_IGNORED_FLAGS = set("bBEIOqsSR")
 # Options that take a value, as `-X dev` or `-Xdev`.
 _VALUE_FLAGS = set("WX")
 
@@ -144,9 +143,37 @@ def _run_main_module(name: str, args: list[str]) -> None:
             sys.modules["__main__"] = previous
 
 
+class _Unbuffered:
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, data):
+        result = self._stream.write(data)
+        self._stream.flush()
+        return result
+
+    @property
+    def buffer(self):
+        return _Unbuffered(self._stream.buffer)
+
+    @property
+    def write_through(self):
+        return True
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def _unbuffer_output():
+    sys.stdout = _Unbuffered(sys.stdout)
+    sys.stderr = _Unbuffered(sys.stderr)
+
+
 def _execute(args: list[str]) -> int:
     try:
         _enter_cwd()
+        if os.environ.get("PYTHONUNBUFFERED") not in (None, "", "0"):
+            _unbuffer_output()
         index = 0
         while index < len(args):
             arg = args[index]
@@ -189,7 +216,9 @@ def _execute(args: list[str]) -> int:
                         process([value])
                 index += 1 if rest else 2
                 continue
-            if all(f in _IGNORED_FLAGS for f in arg[1:]):
+            if all(f in _IGNORED_FLAGS or f == "u" for f in arg[1:]):
+                if "u" in arg[1:]:
+                    _unbuffer_output()
                 index += 1
                 continue
             raise _Usage(f"python3: option {arg} is not supported")

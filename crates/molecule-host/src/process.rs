@@ -755,7 +755,7 @@ struct ChunkWriter {
 impl AsyncWrite for ChunkWriter {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         if buf.is_empty() {
@@ -777,11 +777,10 @@ impl AsyncWrite for ChunkWriter {
                 });
                 Poll::Ready(Ok(n))
             }
-            Err(_) => {
-                self.output_failed.store(true, Ordering::Relaxed);
-                Poll::Ready(Err(std::io::Error::other(
-                    "command output buffer full or closed",
-                )))
+            Poll::Ready(Err(_)) => {
+                *reservation = None;
+                this.output_failed.store(true, Ordering::Relaxed);
+                Poll::Ready(Err(std::io::Error::other("command output closed")))
             }
         }
     }
@@ -813,6 +812,7 @@ impl StdoutStream for StreamingPipe {
             sender: self.sender.clone(),
             is_stderr: self.is_stderr,
             output_failed: self.output_failed.clone(),
+            reservation: std::sync::Mutex::new(None),
         })
     }
 }
@@ -820,6 +820,7 @@ impl StdoutStream for StreamingPipe {
 /// A running child command process providing streaming chunks and exit code.
 pub struct ChildProcess {
     receiver: tokio::sync::mpsc::Receiver<OutputChunk>,
+    pending: std::collections::VecDeque<OutputChunk>,
     join_handle: Option<tokio::task::JoinHandle<i32>>,
     exit_code: Option<i32>,
     /// The command task creates its store only after this notification. The
@@ -832,22 +833,48 @@ pub struct ChildProcess {
 
 impl ChildProcess {
     pub async fn read(&mut self) -> Option<OutputChunk> {
-        self.receiver.recv().await
+        match self.pending.pop_front() {
+            Some(chunk) => Some(chunk),
+            None => self.receiver.recv().await,
+        }
     }
 
-    /// Wait for the child process to complete and return its exit code.
-    ///
-    /// Wait-before-read never blocks on a full channel; overflow is a command failure,
-    /// and buffered chunks remain readable. No output loss is reported as successful execution.
+    /// Wait while retaining unread output up to the existing per-stream cap.
     pub async fn wait(&mut self) -> i32 {
         if let Some(code) = self.exit_code {
             return code;
         }
+        let mut closed = false;
+        let mut overflow = false;
         if let Some(handle) = self.join_handle.as_mut() {
-            let code = handle.await.unwrap_or(-1);
-            self.join_handle = None;
-            self.exit_code = Some(code);
-            return code;
+            loop {
+                tokio::select! {
+                    result = &mut *handle => {
+                        let code = if overflow { -1 } else { result.unwrap_or(-1) };
+                        self.join_handle = None;
+                        self.exit_code = Some(code);
+                        return code;
+                    }
+                    chunk = self.receiver.recv(), if !closed => {
+                        match chunk {
+                            Some(chunk) => {
+                                let size = match &chunk {
+                                    OutputChunk::Stdout(bytes) => { sizes.0 += bytes.len(); sizes.0 },
+                                    OutputChunk::Stderr(bytes) => { sizes.1 += bytes.len(); sizes.1 },
+                                };
+                                if size > OUTPUT_CAP_BYTES {
+                                    overflow = true;
+                                    closed = true;
+                                    self.receiver.close();
+                                } else {
+                                    self.pending.push_back(chunk);
+                                }
+                            }
+                            None => closed = true,
+                        }
+                    }
+                }
+            }
         }
         self.exit_code.unwrap_or(0)
     }
@@ -885,6 +912,7 @@ impl ChildProcess {
         drop(sender);
         Self {
             receiver,
+            pending: std::collections::VecDeque::new(),
             join_handle: None,
             exit_code: Some(code),
             start: Arc::new(tokio::sync::Notify::new()),
@@ -899,6 +927,7 @@ impl ChildProcess {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         Self {
             receiver,
+            pending: std::collections::VecDeque::new(),
             join_handle: Some(tokio::spawn(async move {
                 // The sender lives with the task so the job's reader parks
                 // instead of reaching end-of-input and reporting an exit.
@@ -1076,6 +1105,7 @@ fn prepare_command_at_depth(
             drop(sender);
             return ChildProcess {
                 receiver,
+                pending: std::collections::VecDeque::new(),
                 join_handle: None,
                 exit_code: Some(127),
                 start,
@@ -1203,6 +1233,7 @@ fn prepare_command_at_depth(
 
     ChildProcess {
         receiver,
+        pending: std::collections::VecDeque::new(),
         join_handle: Some(join_handle),
         exit_code: None,
         start,
@@ -1225,6 +1256,7 @@ mod tests {
             sender,
             is_stderr: false,
             output_failed: output_failed.clone(),
+            reservation: std::sync::Mutex::new(None),
         };
 
         let data = vec![1u8; 10];
