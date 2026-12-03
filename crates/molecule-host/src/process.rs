@@ -746,24 +746,22 @@ impl StdoutStream for CapturePipe {
 // Streaming Process / Child for molecule:process/spawn
 // ---------------------------------------------------------------------------
 
+type ChunkReservation = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    tokio::sync::mpsc::OwnedPermit<OutputChunk>,
+                    tokio::sync::mpsc::error::SendError<()>,
+                >,
+            > + Send,
+    >,
+>;
+
 struct ChunkWriter {
     sender: tokio::sync::mpsc::Sender<OutputChunk>,
     is_stderr: bool,
     output_failed: Arc<AtomicBool>,
-    reservation: std::sync::Mutex<
-        Option<
-            Pin<
-                Box<
-                    dyn Future<
-                            Output = Result<
-                                tokio::sync::mpsc::OwnedPermit<OutputChunk>,
-                                tokio::sync::mpsc::error::SendError<()>,
-                            >,
-                        > + Send,
-                >,
-            >,
-        >,
-    >,
+    reservation: std::sync::Mutex<Option<ChunkReservation>>,
 }
 
 impl AsyncWrite for ChunkWriter {
