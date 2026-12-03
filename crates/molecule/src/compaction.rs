@@ -77,7 +77,7 @@ pub fn recent_start(history: &[Message], window: u32) -> usize {
 /// Index of the assistant message that opens the last [`MIN_RECENT_TURNS`] turns.
 /// Turns are counted by assistant messages because one turn may hold several
 /// calls and their observations.
-fn recent_turns_floor(history: &[Message]) -> usize {
+pub(crate) fn recent_turns_floor(history: &[Message]) -> usize {
     history
         .iter()
         .enumerate()

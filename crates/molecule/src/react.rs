@@ -551,7 +551,7 @@ pub fn run_resumed(
                             cut,
                             offload_dir.as_deref(),
                         );
-                        history = if compacted == history {
+                        let next = if compacted == history {
                             crate::compaction::stub_before_index(
                                 &history,
                                 history.len(),
@@ -560,7 +560,10 @@ pub fn run_resumed(
                         } else {
                             compacted
                         };
-                        compaction.stub_passes += 1;
+                        if next != history {
+                            history = next;
+                            compaction.stub_passes += 1;
+                        }
                         image_budget = 2;
                         image_chunk = 2;
                     } else {
@@ -755,8 +758,12 @@ fn compact_if_needed(
     match crate::compaction::pressure(used, u64::from(window)) {
         crate::compaction::Pressure::None => Ok(None),
         crate::compaction::Pressure::Stub => {
-            *history = crate::compaction::stub_middle_with_offload(history, window, offload_dir);
-            compaction.stub_passes += 1;
+            let before_idx = crate::compaction::recent_turns_floor(history);
+            let stubbed = crate::compaction::stub_before_index(history, before_idx, offload_dir);
+            if stubbed != *history {
+                *history = stubbed;
+                compaction.stub_passes += 1;
+            }
             Ok(None)
         }
         crate::compaction::Pressure::Fold => {
@@ -1651,14 +1658,32 @@ mod loop_tests {
         let plan = "p".repeat(80_000);
         let args = serde_json::json!({ "plan": plan }).to_string();
         let mut model = ScriptedModel {
-            turns: VecDeque::from([turn_call("update_plan", &args), final_turn("done")]),
+            turns: VecDeque::from([
+                Turn {
+                    text: String::new(),
+                    reasoning: None,
+                    tool_calls: vec![ToolCall {
+                        id: "c0".to_string(),
+                        name: "bash".to_string(),
+                        args_json: r#"{"cmd":"one"}"#.to_string(),
+                    }],
+                },
+                Turn {
+                    text: String::new(),
+                    reasoning: None,
+                    tool_calls: vec![ToolCall {
+                        id: "c1".to_string(),
+                        name: "bash".to_string(),
+                        args_json: r#"{"cmd":"two"}"#.to_string(),
+                    }],
+                },
+                turn_call("update_plan", &args),
+                final_turn("done"),
+            ]),
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = Tools {
-            known: vec!["bash"],
-            fail_with: None,
-        };
+        let mut tools = SizedTools { bytes: 2_000 };
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let config = RunConfig {
@@ -1670,12 +1695,31 @@ mod loop_tests {
             answer_schema: None,
         };
 
-        let out = run_with(&mut model, &mut tools, &mut policy, &mut sink, &config);
+        let mut clock = 0u64;
+        let out = run(
+            "task",
+            &config,
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
 
         assert_eq!(out.status, Status::Completed);
         assert_eq!(out.session.stub_passes, 1);
         assert_eq!(model.seen_plans[0], None);
-        assert_eq!(model.seen_plans[1].as_deref(), Some(plan.as_str()));
+        assert_eq!(model.seen_plans[3].as_deref(), Some(plan.as_str()));
+        assert!(
+            matches!(
+                &out.history[2],
+                Message::Observation { output, .. } if output == crate::compaction::STUB_TEXT
+            ),
+            "fresh large plan overhead must trigger stubbing of the turn before recent_turns_floor"
+        );
         assert_eq!(config.bounds.fixed_overhead_tokens, 0);
     }
 
@@ -4105,5 +4149,317 @@ mod loop_tests {
             "mid-turn checkpoint must fire after tool batch"
         );
         assert_eq!(sink.reasonings, vec!["thinking step 1"]);
+    }
+
+    #[test]
+    fn test_noop_stub_pass_does_not_increment_stub_passes() {
+        struct NoSummarize;
+        impl ModelClient for NoSummarize {
+            fn respond(
+                &mut self,
+                _h: &[Message],
+                _p: Option<&str>,
+                _s: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, String> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let offload = dir.path().join("outputs");
+        // Tight window where fixed overhead alone leaves only 16k tokens below STUB_AT (60k),
+        // so pressure crosses Pressure::Stub even when only MIN_RECENT_TURNS exist or right
+        // after a stub pass leaves nothing stubbable before recent_turns_floor.
+        let bounds = Bounds {
+            max_turns: 1,
+            deadline_ms: u64::MAX,
+            context_window: 100_000,
+            fixed_overhead_tokens: 44_000,
+        };
+        let mut history = vec![Message::User("task".to_string())];
+        let mut originals = std::collections::HashMap::new();
+        let mut compaction = Compaction::default();
+        let mut noop_under_pressure = 0usize;
+
+        for t in 0..40 {
+            let id = format!("c{t}");
+            let body = format!("{id}:{}", "x".repeat(12_000 - id.len() - 1));
+            originals.insert(id.clone(), body.clone());
+            history.push(Message::Assistant {
+                text: String::new(),
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: id.clone(),
+                    name: "read_file".to_string(),
+                    args_json: "{}".to_string(),
+                }],
+            });
+            history.push(Message::Observation {
+                call_id: id,
+                output: body,
+                blocks: Vec::new(),
+                is_error: false,
+            });
+
+            let used = crate::compaction::estimate_tokens(&history) + bounds.fixed_overhead_tokens;
+            let pressure = crate::compaction::pressure(used, u64::from(bounds.context_window));
+            let before = history.clone();
+            let passes_before = compaction.stub_passes;
+            compact_if_needed(
+                &mut history,
+                bounds,
+                &mut NoSummarize,
+                &mut compaction,
+                Some(&offload),
+                &mut |_| None,
+            )
+            .unwrap();
+
+            let changed = history != before;
+            assert_eq!(
+                compaction.stub_passes,
+                passes_before + u32::from(changed),
+                "turn {t}: stub_passes must increment iff history changed"
+            );
+            if pressure == crate::compaction::Pressure::Stub && !changed {
+                noop_under_pressure += 1;
+            }
+        }
+
+        // Calling compact_if_needed again immediately at Pressure::Stub with nothing left to stub
+        // must also be a no-op that does not increment stub_passes.
+        let mut stub_at_floor = vec![Message::User("task".to_string())];
+        for t in 0..crate::compaction::MIN_RECENT_TURNS {
+            let id = format!("r{t}");
+            stub_at_floor.push(Message::Assistant {
+                text: String::new(),
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: id.clone(),
+                    name: "read_file".to_string(),
+                    args_json: "{}".to_string(),
+                }],
+            });
+            stub_at_floor.push(Message::Observation {
+                call_id: id,
+                output: "z".repeat(40_000),
+                blocks: Vec::new(),
+                is_error: false,
+            });
+        }
+        let mut noop_compaction = Compaction::default();
+        compact_if_needed(
+            &mut stub_at_floor,
+            bounds,
+            &mut NoSummarize,
+            &mut noop_compaction,
+            Some(&offload),
+            &mut |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            noop_compaction.stub_passes, 0,
+            "Pressure::Stub with only MIN_RECENT_TURNS must not increment stub_passes"
+        );
+        assert!(
+            compaction.stub_passes > 0 && compaction.stub_passes < 40,
+            "floor stubbing must free enough room to avoid thrashing every turn, got {} passes (noop_under_pressure={noop_under_pressure})",
+            compaction.stub_passes
+        );
+
+        for entry in std::fs::read_dir(&offload).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let id = name.trim_start_matches("elided-").trim_end_matches(".txt");
+            assert_eq!(
+                std::fs::read_to_string(entry.path()).unwrap(),
+                originals[id],
+                "offloaded file for {id} must retain its original output"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pressure_stub_cadence_first_diff_and_offload_integrity() {
+        struct RecordingLoopModel {
+            reqs: Vec<Vec<Message>>,
+            turns: usize,
+            sent: usize,
+        }
+        impl ModelClient for RecordingLoopModel {
+            fn respond(
+                &mut self,
+                history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, String> {
+                self.reqs.push(history.to_vec());
+                if self.sent >= self.turns {
+                    return Ok(final_turn("done"));
+                }
+                self.sent += 1;
+                Ok(Turn {
+                    text: String::new(),
+                    reasoning: None,
+                    tool_calls: vec![ToolCall {
+                        id: format!("call-{}", self.sent),
+                        name: "read_file".to_string(),
+                        args_json: format!("{{\"n\":{}}}", self.sent),
+                    }],
+                })
+            }
+        }
+        struct OffloadSizedTools {
+            seed: u64,
+            offload: std::path::PathBuf,
+            originals: std::collections::HashMap<String, String>,
+        }
+        impl ToolHost for OffloadSizedTools {
+            fn specs(&self) -> Vec<String> {
+                vec!["read_file".to_string()]
+            }
+            fn is_read_only(&self, _: &str) -> bool {
+                true
+            }
+            fn invoke(&mut self, call: &ToolCall) -> Result<String, String> {
+                self.seed = self
+                    .seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let len = 2_000 + ((self.seed >> 33) % 22_000) as usize;
+                let body = format!("{}:{}", call.id, "y".repeat(len - call.id.len() - 1));
+                self.originals.insert(call.id.clone(), body.clone());
+                Ok(body)
+            }
+            fn offload_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.offload)
+            }
+        }
+
+        let first_diff = |a: &[Message], b: &[Message]| -> usize {
+            let n = a.len().min(b.len());
+            (0..n).find(|&i| a[i] != b[i]).unwrap_or(n)
+        };
+
+        // Compare the two regimes from the cache-break findings:
+        //   400k window: old = 11 passes, avg uncached ~119.7k, 240/263 files destroyed;
+        //                new = <= 6 passes, avg uncached < 12k, 0 files destroyed.
+        //   200k window: old = 51 passes, avg uncached ~58.4k, 274/280 files destroyed;
+        //                new = <= 16 passes, avg uncached < 12k, 0 files destroyed.
+        for (window, max_passes) in [(400_000u32, 6u32), (200_000u32, 16u32)] {
+            let overhead = 44_000u64;
+            let dir = tempfile::tempdir().unwrap();
+            let offload = dir.path().join("outputs");
+            let mut model = RecordingLoopModel {
+                reqs: Vec::new(),
+                turns: 300,
+                sent: 0,
+            };
+            let mut tools = OffloadSizedTools {
+                seed: 7,
+                offload: offload.clone(),
+                originals: std::collections::HashMap::new(),
+            };
+            let mut policy = Policy { deny: None };
+            let mut sink = Recorder::default();
+            let mut control = NoControl;
+            let config = RunConfig {
+                bounds: Bounds {
+                    max_turns: 10_000,
+                    deadline_ms: u64::MAX,
+                    context_window: window,
+                    fixed_overhead_tokens: overhead,
+                },
+                plan_enabled: false,
+                answer_schema: None,
+            };
+            let mut clock = 0u64;
+
+            let out = run_with_control(
+                "task",
+                &config,
+                RunIo {
+                    model: &mut model,
+                    tools: &mut tools,
+                    policy: &mut policy,
+                    sink: &mut sink,
+                    control: &mut control,
+                },
+                &mut || {
+                    clock += 1;
+                    clock
+                },
+            );
+
+            assert_eq!(out.status, Status::Completed);
+            assert_eq!(out.session.fold_passes, 0);
+            assert!(
+                out.session.stub_passes >= 2 && out.session.stub_passes <= max_passes,
+                "window={window}: expected 2..={max_passes} stub passes, got {}",
+                out.session.stub_passes
+            );
+
+            let mut break_diffs = Vec::new();
+            let mut break_uncached = Vec::new();
+            for k in 1..model.reqs.len() {
+                let prev = &model.reqs[k - 1];
+                let curr = &model.reqs[k];
+                let fd = first_diff(prev, curr);
+                if fd < prev.len() {
+                    // Never rewrite an already-stubbed observation on a later pass.
+                    for (a, b) in prev.iter().zip(curr.iter()) {
+                        if a != b
+                            && let Message::Observation { output, .. } = a
+                        {
+                            assert!(
+                                !output.starts_with("[output elided to save context"),
+                                "window={window} req {k}: rewrote already-stubbed observation {output:?}"
+                            );
+                        }
+                    }
+                    let used = crate::compaction::estimate_tokens(curr) + overhead;
+                    let cached = overhead + crate::compaction::estimate_tokens(&curr[..fd]);
+                    break_diffs.push(fd);
+                    break_uncached.push(used.saturating_sub(cached.min(used)));
+                }
+            }
+
+            assert_eq!(
+                break_diffs.len(),
+                out.session.stub_passes as usize,
+                "window={window}: each counted stub pass must correspond to one rewrite event"
+            );
+            assert_eq!(
+                break_diffs[0], 2,
+                "first pass stubs from the oldest observation"
+            );
+            for pair in break_diffs.windows(2) {
+                assert!(
+                    pair[1] > pair[0],
+                    "window={window}: first_diff must strictly advance past already-stubbed prefix: {break_diffs:?}"
+                );
+            }
+            let avg_uncached = break_uncached.iter().sum::<u64>() / break_uncached.len() as u64;
+            assert!(
+                avg_uncached < 12_000,
+                "window={window}: expected small uncached re-read after floor stubbing, got avg {avg_uncached} (per break: {break_uncached:?})"
+            );
+
+            // Every offloaded file must retain its exact original output.
+            let mut file_count = 0usize;
+            for entry in std::fs::read_dir(&offload).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let id = name.trim_start_matches("elided-").trim_end_matches(".txt");
+                assert_eq!(
+                    std::fs::read_to_string(entry.path()).unwrap(),
+                    tools.originals[id],
+                    "window={window}: elided-{id}.txt lost its original content"
+                );
+                file_count += 1;
+            }
+            assert!(
+                file_count > 250,
+                "window={window}: expected >250 offloaded observations across 300 turns, got {file_count}"
+            );
+        }
     }
 }
