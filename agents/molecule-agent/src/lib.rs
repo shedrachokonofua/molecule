@@ -104,6 +104,7 @@ mod component {
                 tools,
                 reasoning_effort: req.config.reasoning_effort.clone(),
                 cache_key: req.config.cache_key.clone(),
+                last_input_tokens: None,
             };
             let builtins = if matches!(req.config.action_space, ActionSpace::Bash) {
                 ::molecule::tools::Builtins::bash_only(workspace(), std::sync::Arc::new(WitHost))
@@ -206,6 +207,7 @@ mod component {
         tools: Vec<model_types::ToolSpec>,
         reasoning_effort: Option<String>,
         cache_key: Option<String>,
+        last_input_tokens: Option<u64>,
     }
 
     impl ModelClient for WitModel {
@@ -247,6 +249,8 @@ mod component {
                 });
             }
             let completion = stream.finish().map_err(model_error_text)?;
+            self.last_input_tokens =
+                (completion.usage.input_tokens != 0).then_some(completion.usage.input_tokens);
             Ok(Turn {
                 text: completion.message.content,
                 reasoning: completion.message.reasoning,
@@ -261,6 +265,10 @@ mod component {
                     })
                     .collect(),
             })
+        }
+
+        fn last_input_tokens(&self) -> Option<u64> {
+            self.last_input_tokens
         }
 
         fn summarize(&mut self, history: &[react::Message]) -> Result<String, String> {
