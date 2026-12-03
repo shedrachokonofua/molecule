@@ -972,7 +972,9 @@ async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> 
         .await
         .expect_err("stream3 should exceed cap");
     assert!(
-        stream3_err.message.contains("maximum concurrent completion streams (2) exceeded"),
+        stream3_err
+            .message
+            .contains("maximum concurrent completion streams (2) exceeded"),
         "expected cap error, got: {stream3_err:?}"
     );
 
