@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use tracing::Instrument;
 
 use crate::bindings::molecule::agent::spawn::SpawnRequest;
 use crate::bindings::molecule::agent::types::{
@@ -376,7 +377,7 @@ pub async fn spawn_child_at(
         let mut outcome = joined?;
         outcome.usage = used;
         Ok(outcome)
-    });
+    }.in_current_span());
     Ok(ChildHandle {
         join,
         parent_cancel: parent.run_cancel.clone(),

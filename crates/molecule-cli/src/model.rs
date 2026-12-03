@@ -106,6 +106,10 @@ struct OpenAi {
 
 #[async_trait::async_trait]
 impl ModelProvider for OpenAi {
+    fn model_name(&self) -> Option<&str> {
+        Some(&self.model_name)
+    }
+
     async fn complete(
         &self,
         request: ChatRequest,
@@ -151,6 +155,10 @@ struct Anthropic {
 
 #[async_trait::async_trait]
 impl ModelProvider for Anthropic {
+    fn model_name(&self) -> Option<&str> {
+        Some(&self.model_name)
+    }
+
     async fn complete(
         &self,
         request: ChatRequest,

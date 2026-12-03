@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc, watch};
+use tracing::Instrument;
 use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -544,7 +545,7 @@ impl Host {
             finished_inner.store(true, Ordering::Release);
             cancel_notify_inner.notify_waiters();
             res
-        });
+        }.in_current_span());
 
         RunHandle {
             control_tx,

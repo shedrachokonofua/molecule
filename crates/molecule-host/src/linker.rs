@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use tracing::Instrument;
 use wasmtime::component::{HasData, Linker, Resource, ResourceTable};
 use wasmtime_wasi::WasiView;
 use wasmtime_wasi::cli::{WasiCli, WasiCliView as _};
@@ -22,6 +23,11 @@ use crate::workspace::Workspace;
 pub const DEFAULT_MAX_CHILDREN: usize = 16;
 pub const DEFAULT_MAX_STREAMS: usize = 16;
 
+struct TracedModelStream {
+    stream: Box<dyn ModelCompletionStream>,
+    span: tracing::Span,
+}
+
 /// Internal storage for host-managed resources in a run.
 #[derive(Default)]
 struct RunResources {
@@ -30,9 +36,10 @@ struct RunResources {
     /// child does not reuse a sibling's path.
     next_child: u32,
     children: HashMap<u32, Arc<tokio::sync::Mutex<ChildProcess>>>,
-    streams: HashMap<u32, Arc<tokio::sync::Mutex<Box<dyn ModelCompletionStream>>>>,
+    streams: HashMap<u32, Arc<tokio::sync::Mutex<TracedModelStream>>>,
     subagents: HashMap<u32, crate::spawn::ChildHandle>,
     jobs: HashMap<u32, String>,
+    tool_spans: HashMap<String, tracing::Span>,
 }
 
 impl RunResources {
@@ -329,6 +336,22 @@ impl bindings::molecule::agent::control::Host for Arc<RunState> {
 // ---------------------------------------------------------------------------
 impl bindings::molecule::agent::events::Host for Arc<RunState> {
     async fn emit(&mut self, e: bindings::molecule::agent::events::Event) {
+        use bindings::molecule::agent::types::Event;
+        match &e {
+            Event::ToolCall(call) => {
+                let span = tracing::info_span!(
+                    "gen_ai.tool",
+                    gen_ai.operation.name = "execute_tool",
+                    gen_ai.tool.name = %call.name,
+                    gen_ai.tool.call.id = %call.id,
+                );
+                self.resources.lock().await.tool_spans.insert(call.id.clone(), span);
+            }
+            Event::ToolResult(result) => {
+                self.resources.lock().await.tool_spans.remove(&result.id);
+            }
+            _ => {}
+        }
         // A run executing as a job narrates into that job's output. Its text
         // is the job's, never the parent reply's: forwarding it would render
         // child progress as the parent's assistant text.
@@ -809,7 +832,8 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         };
         if let Some(stream) = stream {
             let mut stream_guard = stream.lock().await;
-            stream_guard.next_delta().await.ok().flatten()
+            let span = stream_guard.span.clone();
+            stream_guard.stream.next_delta().instrument(span).await.ok().flatten()
         } else {
             None
         }
@@ -828,7 +852,10 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         };
         if let Some(stream) = stream {
             let mut stream_guard = stream.lock().await;
-            let completion = stream_guard.finish().await.map_err(model_error)?;
+            let span = stream_guard.span.clone();
+            let completion = stream_guard.stream.finish().instrument(span.clone()).await.map_err(model_error)?;
+            span.record("gen_ai.usage.input_tokens", completion.usage.input_tokens);
+            span.record("gen_ai.usage.output_tokens", completion.usage.output_tokens);
             crate::spawn::add_usage(
                 &mut self.usage.lock().expect("usage lock"),
                 &completion.usage,
@@ -882,7 +909,18 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
             .await
             .map_err(model_error)?;
 
-        match provider.complete(req).await {
+        let span = tracing::info_span!(
+            "gen_ai.model",
+            gen_ai.operation.name = "chat",
+            gen_ai.request.model = tracing::field::Empty,
+            gen_ai.usage.input_tokens = tracing::field::Empty,
+            gen_ai.usage.output_tokens = tracing::field::Empty,
+            gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
+        );
+        if let Some(model) = provider.model_name() {
+            span.record("gen_ai.request.model", model);
+        }
+        match provider.complete(req).instrument(span.clone()).await {
             Ok(stream) => {
                 let mut guard = self.resources.lock().await;
                 if guard.streams.len() >= self.max_streams {
@@ -894,7 +932,7 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
                 let id = guard.alloc_id();
                 guard
                     .streams
-                    .insert(id, Arc::new(tokio::sync::Mutex::new(stream)));
+                    .insert(id, Arc::new(tokio::sync::Mutex::new(TracedModelStream { stream, span })));
                 Ok(Resource::new_own(id))
             }
             Err(e) => Err(model_error(e)),

@@ -28,6 +28,11 @@ pub trait ModelCompletionStream: Send + Sync {
 /// Model provider trait.
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
+    /// The model identifier configured for requests, if known.
+    fn model_name(&self) -> Option<&str> {
+        None
+    }
+
     async fn complete(
         &self,
         request: ChatRequest,
