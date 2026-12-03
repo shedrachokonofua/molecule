@@ -953,11 +953,7 @@ fn run_calls(
         for (&idx, (output, is_error)) in admitted.iter().zip(outputs) {
             emit_tool_output(gate.sink, &calls[idx], &output);
             results[idx] = Some(ToolResultData {
-                text: tools::cap_result_with_offload(
-                    &output,
-                    &calls[idx].id,
-                    offload_dir.as_deref(),
-                ),
+                text: cap_tool_output(&calls[idx], output, is_error, offload_dir.as_deref()),
                 blocks: Vec::new(),
                 is_error,
             });
@@ -1033,8 +1029,30 @@ fn run_one(
     let offload_dir = gate.tools.offload_dir().map(std::path::Path::to_path_buf);
     let mut res = gate.tools.invoke_rich(call);
     emit_tool_output(gate.sink, call, &res.text);
-    res.text = tools::cap_result_with_offload(&res.text, &call.id, offload_dir.as_deref());
+    res.text = cap_tool_output(call, res.text, res.is_error, offload_dir.as_deref());
     res
+}
+
+fn cap_tool_output(
+    call: &ToolCall,
+    output: String,
+    is_error: bool,
+    offload: Option<&std::path::Path>,
+) -> String {
+    let paged = call.name == "read_file"
+        && !is_error
+        && serde_json::from_str::<Value>(&call.args_json)
+            .ok()
+            .and_then(|args| {
+                args.as_object()
+                    .map(|obj| obj.contains_key("offset") || obj.contains_key("limit"))
+            })
+            .unwrap_or(false);
+    if paged {
+        output
+    } else {
+        tools::cap_result_with_offload(&output, &call.id, offload)
+    }
 }
 
 /// Whether a call may execute: it must name an available tool, and the policy
@@ -1172,6 +1190,19 @@ fn plan_text(args_json: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paginated_read_keeps_oversized_lines() {
+        let output = "x".repeat(crate::tools::RESULT_CAP_CHARS + 1);
+        let paged = call("read_file", r#"{"path":"file","offset":1}"#);
+        assert_eq!(cap_tool_output(&paged, output.clone(), false, None), output);
+        assert_ne!(cap_tool_output(&paged, output.clone(), true, None), output);
+        let unpaged = call("read_file", r#"{"path":"file"}"#);
+        assert_ne!(
+            cap_tool_output(&unpaged, output.clone(), false, None),
+            output
+        );
+    }
+
     use super::*;
 
     fn call(name: &str, args: &str) -> ToolCall {
