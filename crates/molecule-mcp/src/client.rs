@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use futures::future::Either;
 use molecule_host::hooks::{
-    CommandCapabilities, ControlSource, PolicyHook, ToolOutput, ToolProvider, ToolSpec,
+    CommandCapabilities, ControlSource, JobIdentity, PolicyHook, ToolOutput, ToolProvider, ToolSpec,
 };
 use molecule_host::http::HttpHandler;
-use molecule_host::limits::Limits;
+use molecule_host::limits::{Limits, SharedMemoryBudget};
 use molecule_host::process::{CommandHostContext, CommandSpec, run_command_with_context};
 use molecule_host::registry::Registry;
 use molecule_host::workspace::{ExtraMount, Workspace, WorkspaceMode};
@@ -538,9 +538,30 @@ struct Usage {
     last_used: tokio::time::Instant,
 }
 
+/// Short TCP/TLS connect timeout for MCP upstreams so one unhealthy server
+/// fails fast instead of stalling session readiness for tens of seconds.
+const MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn shared_mcp_http_client() -> anyhow::Result<reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .connect_timeout(MCP_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(MCP_CALL_TIMEOUT)
+        .build()?;
+    let _ = CLIENT.set(built.clone());
+    Ok(CLIENT.get().cloned().unwrap_or(built))
+}
+
 struct McpSlot {
     state: Mutex<McpState>,
     listing: Mutex<()>,
+    /// Serializes explicitly mutating tool calls on THIS MCP server only, so
+    /// concurrent calls across distinct servers never block each other.
+    exclusive: Mutex<()>,
     key: std::sync::Mutex<McpCacheKey>,
     capabilities: std::sync::Mutex<Option<ServerCapabilities>>,
     private_tools: std::sync::Mutex<Option<PrivateCache>>,
@@ -589,6 +610,7 @@ impl McpSlot {
                 client: None,
             }),
             listing: Mutex::new(()),
+            exclusive: Mutex::new(()),
             key: std::sync::Mutex::new(key),
             capabilities: std::sync::Mutex::new(None),
             private_tools: std::sync::Mutex::new(None),
@@ -734,11 +756,7 @@ impl McpSlot {
                 http::HeaderValue::try_from(credential.value.as_str())?,
             );
         }
-        let http = reqwest::Client::builder()
-            .pool_max_idle_per_host(0)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(MCP_CALL_TIMEOUT)
-            .build()?;
+        let http = shared_mcp_http_client()?;
         let config = StreamableHttpClientTransportConfig::with_uri(target.upstream.to_string())
             .custom_headers(headers);
         let transport =
@@ -824,11 +842,12 @@ impl McpSlot {
                         .private_tools
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    cache.insert_with_hint(
+                    cache.insert_with_capabilities(
                         key.clone(),
                         tools.clone(),
                         merged.ttl_ms,
                         merged.cache_scope,
+                        self.capabilities(),
                     );
                 }
                 Ok(tools)
@@ -858,12 +877,13 @@ pub struct McpToolProvider {
     direct_max: usize,
     direct_server_max: usize,
     slots: std::sync::Mutex<HashMap<String, Arc<McpSlot>>>,
-    exclusive: Arc<Mutex<()>>,
     interceptor: Option<Arc<dyn CallInterceptor>>,
     skills_dir: Option<PathBuf>,
     progress_cb: Arc<std::sync::Mutex<Option<ProgressCallback>>>,
     traceparent: std::sync::Mutex<Option<String>>,
     code_mode: std::sync::Mutex<Option<CodeModeContext>>,
+    job_identity: std::sync::Mutex<Option<JobIdentity>>,
+    memory_budget: std::sync::Mutex<Option<SharedMemoryBudget>>,
     elicitation_cb: std::sync::Mutex<Option<ElicitationCallback>>,
     event_hub: Arc<McpEventHub>,
 }
@@ -881,12 +901,13 @@ impl McpToolProvider {
             direct_max: MCP_DIRECT_MAX,
             direct_server_max: MCP_DIRECT_SERVER_MAX,
             slots: std::sync::Mutex::new(HashMap::new()),
-            exclusive: Arc::new(Mutex::new(())),
             interceptor: None,
             skills_dir: None,
             progress_cb: Arc::new(std::sync::Mutex::new(None)),
             traceparent: std::sync::Mutex::new(None),
             code_mode: std::sync::Mutex::new(None),
+            job_identity: std::sync::Mutex::new(None),
+            memory_budget: std::sync::Mutex::new(None),
             elicitation_cb: std::sync::Mutex::new(None),
             event_hub: Arc::new(McpEventHub::new()),
         }
@@ -977,9 +998,29 @@ impl McpToolProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = elicitation_cb;
     }
 
+    /// Sets the active [`JobIdentity`] propagated into Code Mode child runs
+    /// when a caller invokes [`Self::handle_code_mode`] without an explicit job.
+    pub fn set_job_identity(&self, job: Option<JobIdentity>) {
+        *self
+            .job_identity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = job;
+    }
+
+    /// Sets an optional shared [`SharedMemoryBudget`] charged by Code Mode
+    /// `js.wasm` runs.
+    pub fn set_memory_budget(&self, budget: Option<SharedMemoryBudget>) {
+        *self
+            .memory_budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = budget;
+    }
+
     /// Clears per-turn hooks once a turn ends.
     pub fn clear_turn_context(&self) {
         self.set_turn_context(None, None, None, None);
+        self.set_job_identity(None);
+        self.set_memory_budget(None);
     }
 
     /// Access to the SEP-3415 event hub.
@@ -1113,26 +1154,32 @@ impl McpToolProvider {
 
     fn capability_servers(&self) -> CapabilityServers {
         let mut out = CapabilityServers::default();
+        let targets = self.source.servers();
         let slots = self.slots();
-        for (name, slot) in slots.iter() {
-            let Some(caps) = slot.capabilities() else {
+        for target in &targets {
+            let key = self.key(target);
+            let caps = slots
+                .get(&target.name)
+                .and_then(|slot| slot.capabilities())
+                .or_else(|| self.cache.capabilities(&key));
+            let Some(caps) = caps else {
                 continue;
             };
             if caps.resources.is_some() {
-                out.resources.push(name.clone());
+                out.resources.push(target.name.clone());
             }
             if caps.prompts.is_some() {
-                out.prompts.push(name.clone());
+                out.prompts.push(target.name.clone());
             }
             if caps.supports_skills() {
-                out.skills.push(name.clone());
+                out.skills.push(target.name.clone());
             }
             if caps
                 .extensions
                 .as_ref()
                 .is_some_and(|ext| ext.contains_key(EVENTS_EXTENSION_ID))
             {
-                out.events.push(name.clone());
+                out.events.push(target.name.clone());
             }
         }
         out.resources.sort();
@@ -1575,6 +1622,18 @@ impl McpToolProvider {
         args_json: &str,
         tools_provider: Option<Arc<dyn ToolProvider>>,
     ) -> anyhow::Result<ToolOutput> {
+        self.handle_code_mode_for_job(args_json, tools_provider, None)
+            .await
+    }
+
+    /// Like [`Self::handle_code_mode`], propagating an explicit [`JobIdentity`]
+    /// into the sandboxed `js.wasm` command's policy and approval hooks.
+    pub async fn handle_code_mode_for_job(
+        self: &Arc<Self>,
+        args_json: &str,
+        tools_provider: Option<Arc<dyn ToolProvider>>,
+        job_identity: Option<JobIdentity>,
+    ) -> anyhow::Result<ToolOutput> {
         #[derive(serde::Deserialize)]
         struct Args {
             code: String,
@@ -1591,10 +1650,8 @@ impl McpToolProvider {
         let mut ws = Workspace::new(cm.work_dir.clone(), WorkspaceMode::ReadWrite)
             .with_workspace_alias(cm.workspace_alias)
             .with_mounts(cm.extra_mounts.clone());
-        if let Some(skills) = &self.skills_dir
-            && let Ok(mount) = ExtraMount::new("/skills", skills.clone(), WorkspaceMode::ReadOnly)
-        {
-            ws = ws.with_mount(mount);
+        if let Some(skills) = &self.skills_dir {
+            ws = ws.with_skills_dir(Some(skills.clone()));
         }
         let mut cmd_args = vec!["-e".to_owned(), args.code];
         cmd_args.extend(args.args);
@@ -1613,12 +1670,25 @@ impl McpToolProvider {
         let provider = tools_provider.unwrap_or_else(|| {
             Arc::new(CommandMcpTools(Arc::clone(self))) as Arc<dyn ToolProvider>
         });
+        let effective_job = job_identity.or_else(|| {
+            self.job_identity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
+        let memory_budget = self
+            .memory_budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let ctx = CommandHostContext {
             http_handler: cm.http_handler.clone(),
             tool_provider: Some(provider),
             policy_hook: cm.policy.clone(),
             control_source: cm.control.clone(),
+            job_identity: effective_job,
             command_capabilities,
+            memory_budget,
             ..CommandHostContext::default()
         };
         let out = run_command_with_context(
@@ -1977,7 +2047,7 @@ impl McpToolProvider {
         let slot = self.slot(&target, &key);
 
         let _exclusive_guard = if self.is_explicitly_mutating(&key, &slot, tool) {
-            Some(self.exclusive.lock().await)
+            Some(slot.exclusive.lock().await)
         } else {
             None
         };
@@ -1996,13 +2066,7 @@ impl McpToolProvider {
             return Ok(intercepted);
         }
 
-        let client = match slot.lease(&target).await {
-            Ok(client) => client,
-            Err(error) => {
-                self.cache.remove(&key);
-                return Err(error);
-            }
-        };
+        let client = slot.lease(&target).await?;
 
         let args_value = Value::Object(arguments.clone());
         let mut request_state: Option<String> = None;
@@ -2023,7 +2087,8 @@ impl McpToolProvider {
             let response = match client.call_tool_once(params).await {
                 Ok(resp) => resp,
                 Err(error) => {
-                    self.cache.remove(&key);
+                    // Drop the broken transport without evicting the shared
+                    // runner-wide tool-schema cache on transient tool errors.
                     slot.evict(&client.client).await;
                     return Err(error.into());
                 }
@@ -2086,8 +2151,17 @@ impl ToolProvider for SharedMcpTools {
     }
 
     async fn invoke_rich(&self, name: String, args_json: String) -> anyhow::Result<ToolOutput> {
+        self.invoke_rich_for_job(name, args_json, None).await
+    }
+
+    async fn invoke_rich_for_job(
+        &self,
+        name: String,
+        args_json: String,
+        job: Option<JobIdentity>,
+    ) -> anyhow::Result<ToolOutput> {
         if name == self.0.meta_names.code_mode {
-            return self.0.handle_code_mode(&args_json, None).await;
+            return self.0.handle_code_mode_for_job(&args_json, None, job).await;
         }
         self.0.invoke_rich(name, args_json).await
     }
@@ -3023,5 +3097,97 @@ mod tests {
 
         let top_fifteen = search_tools_with_limit(&granted, "cart", 15);
         assert_eq!(top_fifteen.len(), 15);
+    }
+
+    #[tokio::test]
+    async fn warm_cache_preserves_capability_meta_tools_and_per_server_exclusive_locks() {
+        let cache = Arc::new(McpToolCache::default());
+        let scope = McpScope::new("org/test");
+        let url_a = url::Url::parse("http://127.0.0.1:1/mcp-a").unwrap();
+        let url_b = url::Url::parse("http://127.0.0.1:1/mcp-b").unwrap();
+
+        let key_a = McpCacheKey::new(scope.clone(), "srv_a", &url_a);
+        let key_b = McpCacheKey::new(scope.clone(), "srv_b", &url_b);
+        let mut caps_a = ServerCapabilities::default();
+        caps_a.resources = Some(Default::default());
+        caps_a.prompts = Some(Default::default());
+
+        let tool_a = fake_granted("srv_a", "ping", "ping tool").tool;
+        let tool_b = fake_granted("srv_b", "pong", "pong tool").tool;
+        cache.insert_with_capabilities(
+            key_a.clone(),
+            Arc::new(vec![tool_a]),
+            Some(60_000),
+            None,
+            Some(caps_a),
+        );
+        cache.insert_with_capabilities(
+            key_b.clone(),
+            Arc::new(vec![tool_b]),
+            Some(60_000),
+            None,
+            Some(ServerCapabilities::default()),
+        );
+
+        let servers = vec![
+            McpServerConfig {
+                name: "srv_a".to_owned(),
+                upstream: url_a,
+                credential: None,
+                allowed_tools: None,
+            },
+            McpServerConfig {
+                name: "srv_b".to_owned(),
+                upstream: url_b,
+                credential: None,
+                allowed_tools: None,
+            },
+        ];
+
+        // Brand-new provider hitting warm cache (never connected) must advertise
+        // `mcp_resources` and `mcp_prompts` from cached capabilities.
+        let provider = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(servers.clone())),
+            scope,
+            cache.clone(),
+        );
+        let specs = provider.list().await.expect("warm list");
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            names.contains(&provider.meta_names.resources.as_str()),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&provider.meta_names.prompts.as_str()),
+            "{names:?}"
+        );
+
+        // Distinct servers have independent per-server exclusive mutexes.
+        let slot_a = provider.slot(&servers[0], &key_a);
+        let slot_b = provider.slot(&servers[1], &key_b);
+        let _guard_a = slot_a.exclusive.lock().await;
+        assert!(
+            slot_b.exclusive.try_lock().is_ok(),
+            "exclusive lock on srv_a must not block srv_b"
+        );
+
+        // Failed tool call (unreachable port) must NOT evict shared McpToolCache.
+        let err = provider
+            .invoke_rich("mcp__srv_a__ping".to_owned(), "{}".to_owned())
+            .await;
+        assert!(err.is_err());
+        assert!(
+            cache.peek(&key_a).is_some(),
+            "transient call failure must not evict shared tool cache"
+        );
+    }
+
+    #[test]
+    fn code_mode_skills_mount_uses_with_skills_dir() {
+        let work = tempfile::tempdir().unwrap();
+        let skills = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadWrite)
+            .with_skills_dir(Some(skills.path().to_path_buf()));
+        assert_eq!(ws.skills_dir(), Some(skills.path()));
     }
 }

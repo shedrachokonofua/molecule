@@ -149,6 +149,7 @@ async fn wash_runtime_runs_the_agent_through_one_work_directory() -> anyhow::Res
                 config: AgentConfig {
                     system_prompt: "edit carefully".into(),
                     action_space: ActionSpace::Tools,
+                    shell_enabled: true,
                     limits: AgentLimits {
                         max_turns: 12,
                         deadline_ms: 600_000,
@@ -185,6 +186,7 @@ async fn wash_runtime_runs_the_agent_through_one_work_directory() -> anyhow::Res
                 config: AgentConfig {
                     system_prompt: "edit carefully".into(),
                     action_space: ActionSpace::Tools,
+                    shell_enabled: true,
                     limits: AgentLimits {
                         max_turns: 12,
                         deadline_ms: 600_000,

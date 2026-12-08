@@ -39,6 +39,13 @@ impl ErrorFormatter for CommandErrorFormatter {
     }
 }
 
+/// One incremental output chunk from a spawned child command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamChunk<'a> {
+    Stdout(&'a [u8]),
+    Stderr(&'a [u8]),
+}
+
 /// Host side of `molecule:process`. The agent binds this to WIT imports; tests
 /// bind it to an in-memory fake.
 pub trait CommandHost: Send + Sync {
@@ -55,6 +62,34 @@ pub trait CommandHost: Send + Sync {
         cwd: String,
         stdin: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Result<SpawnOutput, String>> + Send + 'a>>;
+
+    /// Run `name` with `args` in `cwd`, delivering stdout and stderr chunks to
+    /// `on_chunk` as they arrive and returning the exit code.
+    ///
+    /// The default implementation delegates to [`CommandHost::spawn`] and emits
+    /// the buffered output once the command completes. Streaming hosts (such as
+    /// the WASI `molecule:process/spawn` bridge) override this to forward
+    /// chunks live while the child is still running.
+    fn spawn_streamed<'a>(
+        &'a self,
+        name: &'a str,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: String,
+        stdin: Vec<u8>,
+        on_chunk: &'a mut (dyn FnMut(StreamChunk<'_>) + Send),
+    ) -> Pin<Box<dyn Future<Output = Result<i32, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let output = self.spawn(name, args, env, cwd, stdin).await?;
+            if !output.stdout.is_empty() {
+                on_chunk(StreamChunk::Stdout(&output.stdout));
+            }
+            if !output.stderr.is_empty() {
+                on_chunk(StreamChunk::Stderr(&output.stderr));
+            }
+            Ok(output.exit_code)
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -77,6 +112,10 @@ pub enum ScriptDisposition {
 pub struct BackgroundScript {
     pub script: String,
     pub cwd: String,
+    /// Snapshot of exported shell variables at the moment the background job
+    /// was launched, so variables exported earlier in the foreground shell
+    /// remain visible inside the background script.
+    pub env: Vec<(String, String)>,
     pub tool_call_id: String,
     pub label: String,
     pub disposition: ScriptDisposition,
@@ -316,6 +355,17 @@ impl BashSession {
     /// Build a shell rooted at `working_dir`, with every host command
     /// registered as a forwarding builtin.
     pub async fn new(host: Arc<dyn CommandHost>, working_dir: &Path) -> Result<Self, String> {
+        Self::new_with_args(host, working_dir, None, Vec::new()).await
+    }
+
+    /// Build a shell rooted at `working_dir` with explicit `$0` (`shell_name`)
+    /// and positional parameters (`$1`, `$2`, ...).
+    pub async fn new_with_args(
+        host: Arc<dyn CommandHost>,
+        working_dir: &Path,
+        shell_name: Option<String>,
+        shell_args: Vec<String>,
+    ) -> Result<Self, String> {
         let mut builtins =
             brush_builtins::default_builtins::<ShellExt>(brush_builtins::BuiltinSet::BashMode);
         for name in host.commands() {
@@ -327,6 +377,8 @@ impl BashSession {
         let shell = Shell::builder_with_extensions::<ShellExt>()
             .builtins(builtins)
             .working_dir(working_dir.to_path_buf())
+            .maybe_shell_name(shell_name)
+            .maybe_shell_args((!shell_args.is_empty()).then_some(shell_args))
             .build()
             .await
             .map_err(|e| format!("failed to build shell: {e}"))?;
@@ -428,6 +480,198 @@ impl BashSession {
     pub fn working_dir(&self) -> PathBuf {
         self.shell.working_dir().to_path_buf()
     }
+
+    /// Snapshot of user-exported environment variables currently set in this
+    /// shell session (excluding shell-internal/read-only variables).
+    pub fn exported_env(&self) -> Vec<(String, String)> {
+        self.shell
+            .env()
+            .iter_exported()
+            .filter(|(k, _)| !is_internal_shell_var(k))
+            .map(|(k, v)| (k.clone(), v.value().to_cow_str(&self.shell).into_owned()))
+            .collect()
+    }
+
+    /// Parse `script` without executing it (`bash -n` semantics).
+    pub fn check_syntax(&self, script: &str) -> Result<(), String> {
+        self.shell
+            .parse_string(script.to_string())
+            .map(|_| ())
+            .map_err(|e| format!("{e}"))
+    }
+
+    /// Apply shell runtime options parsed from `bash` CLI flags (`-e`, `-u`,
+    /// `-x`, `-n`, `-o pipefail`).
+    pub fn apply_options(&mut self, options: &BashOptions) {
+        let rt = self.shell.options_mut();
+        rt.exit_on_nonzero_command_exit = options.errexit;
+        rt.treat_unset_variables_as_error = options.nounset;
+        rt.print_commands_and_arguments = options.xtrace;
+        rt.do_not_execute_commands = options.noexec;
+        rt.return_last_failure_from_pipeline = options.pipefail;
+    }
+}
+
+/// Shell runtime options parsed from `bash` CLI flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BashOptions {
+    pub errexit: bool,
+    pub nounset: bool,
+    pub xtrace: bool,
+    pub noexec: bool,
+    pub pipefail: bool,
+}
+
+/// Execution mode parsed from `bash` CLI arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BashMode {
+    /// `bash [flags] -c <script> [arg0 [args...]]`
+    Command {
+        script: String,
+        arg0: Option<String>,
+        args: Vec<String>,
+    },
+    /// `bash [flags] <script_file> [args...]`
+    File { path: String, args: Vec<String> },
+    /// `bash [flags] [-s] [args...]` reading script from stdin.
+    Stdin { args: Vec<String> },
+}
+
+/// Parsed `bash` command-line invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BashInvocation {
+    pub options: BashOptions,
+    pub mode: BashMode,
+}
+
+/// Parse standard `bash` CLI arguments (`-c`, `-n`, `-e`, `-u`, `-x`,
+/// `-o pipefail`, script files, positional args, and stdin fallback).
+pub fn parse_bash_invocation(argv: &[String]) -> Result<BashInvocation, String> {
+    let mut options = BashOptions::default();
+    let mut saw_c = false;
+    let mut saw_s = false;
+    let mut idx = 1usize;
+
+    let set_named_opt =
+        |options: &mut BashOptions, name: &str, value: bool| -> Result<(), String> {
+            match name {
+                "errexit" => options.errexit = value,
+                "nounset" => options.nounset = value,
+                "xtrace" => options.xtrace = value,
+                "noexec" => options.noexec = value,
+                "pipefail" => options.pipefail = value,
+                "posix" => {}
+                other => return Err(format!("invalid option name `{other}`")),
+            }
+            Ok(())
+        };
+
+    while idx < argv.len() {
+        let arg = &argv[idx];
+        if arg == "--" {
+            idx += 1;
+            break;
+        }
+        if arg == "-" || (!arg.starts_with('-') && !arg.starts_with('+')) {
+            break;
+        }
+        if arg.starts_with("--") {
+            match arg.as_str() {
+                "--errexit" => options.errexit = true,
+                "--nounset" => options.nounset = true,
+                "--noexec" => options.noexec = true,
+                "--xtrace" => options.xtrace = true,
+                "--posix" | "--noprofile" | "--norc" => {}
+                other => return Err(format!("unsupported option `{other}`")),
+            }
+            idx += 1;
+            continue;
+        }
+
+        let enable = arg.starts_with('-');
+        let mut chars = arg[1..].chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                'e' => options.errexit = enable,
+                'u' => options.nounset = enable,
+                'x' => options.xtrace = enable,
+                'n' => options.noexec = enable,
+                'c' if enable => saw_c = true,
+                's' if enable => saw_s = true,
+                'l' | 'i' | 'r' if enable => {}
+                'o' => {
+                    let rest: String = chars.by_ref().collect();
+                    let opt_name = if !rest.is_empty() {
+                        rest
+                    } else {
+                        idx += 1;
+                        argv.get(idx)
+                            .cloned()
+                            .ok_or_else(|| "option `-o` requires an option name".to_string())?
+                    };
+                    set_named_opt(&mut options, &opt_name, enable)?;
+                    break;
+                }
+                other => {
+                    let prefix = if enable { '-' } else { '+' };
+                    return Err(format!("unsupported option `{prefix}{other}`"));
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    let rest = &argv[idx..];
+    let mode = if saw_c {
+        let Some(script) = rest.first() else {
+            return Err("option `-c` requires a script argument".to_string());
+        };
+        let arg0 = rest.get(1).cloned();
+        let args = rest.get(2..).map(|s| s.to_vec()).unwrap_or_default();
+        BashMode::Command {
+            script: script.clone(),
+            arg0,
+            args,
+        }
+    } else if saw_s || rest.is_empty() || rest[0] == "-" {
+        let args = if rest.first().is_some_and(|s| s == "-") {
+            rest[1..].to_vec()
+        } else {
+            rest.to_vec()
+        };
+        BashMode::Stdin { args }
+    } else {
+        BashMode::File {
+            path: rest[0].clone(),
+            args: rest[1..].to_vec(),
+        }
+    };
+
+    Ok(BashInvocation { options, mode })
+}
+
+fn is_internal_shell_var(name: &str) -> bool {
+    matches!(
+        name,
+        "PWD"
+            | "OLDPWD"
+            | "SHLVL"
+            | "_"
+            | "UID"
+            | "EUID"
+            | "PPID"
+            | "PIPESTATUS"
+            | "BASHOPTS"
+            | "SHELLOPTS"
+            | "BASH_SUBSHELL"
+            | "FUNCNAME"
+            | "LINENO"
+            | "GROUPS"
+            | "RANDOM"
+            | "SECONDS"
+            | "BASH_VERSINFO"
+            | "BASH_VERSION"
+    )
 }
 
 /// Stdin for scripts: an immediate end-of-file. Without a replacement a
@@ -497,20 +741,35 @@ impl brush_core::builtins::Builtin<ShellExt> for ForwardedCommand {
         let host = ACTIVE_HOST.with(|h| h.borrow().clone()).ok_or_else(|| {
             brush_core::error::Error::from(brush_core::ErrorKind::CommandNotFound(name.clone()))
         })?;
-        let output = host
-            .spawn(&name, self.args, env, cwd, stdin)
+        let mut out = context.stdout();
+        let mut err = context.stderr();
+        let mut write_err: Option<std::io::Error> = None;
+        let mut on_chunk = |chunk: StreamChunk<'_>| {
+            if write_err.is_some() {
+                return;
+            }
+            let res = match chunk {
+                StreamChunk::Stdout(bytes) => std::io::Write::write_all(&mut out, bytes)
+                    .and_then(|()| std::io::Write::flush(&mut out)),
+                StreamChunk::Stderr(bytes) => std::io::Write::write_all(&mut err, bytes)
+                    .and_then(|()| std::io::Write::flush(&mut err)),
+            };
+            if let Err(io_err) = res {
+                write_err = Some(io_err);
+            }
+        };
+        let exit_code = host
+            .spawn_streamed(&name, self.args, env, cwd, stdin, &mut on_chunk)
             .await
             .map_err(|e| {
                 brush_core::error::Error::from(brush_core::ErrorKind::CommandNotFound(format!(
                     "{name}: {e}"
                 )))
             })?;
-
-        let mut out = context.stdout();
-        std::io::Write::write_all(&mut out, &output.stdout)?;
-        let mut err = context.stderr();
-        std::io::Write::write_all(&mut err, &output.stderr)?;
-        Ok(ExecutionResult::new(output.exit_code.clamp(0, 255) as u8))
+        if let Some(io_err) = write_err {
+            return Err(io_err.into());
+        }
+        Ok(ExecutionResult::new(exit_code.clamp(0, 255) as u8))
     }
 }
 
@@ -552,11 +811,11 @@ struct Captured {
 impl Captured {
     fn push(&mut self, data: &[u8]) {
         self.bytes.extend_from_slice(data);
-        if let Some(limit) = self.limit {
-            if self.bytes.len() > limit {
-                let excess = self.bytes.len() - limit;
-                self.bytes.drain(..excess);
-            }
+        if let Some(limit) = self.limit
+            && self.bytes.len() > limit
+        {
+            let excess = self.bytes.len() - limit;
+            self.bytes.drain(..excess);
         }
     }
 }
@@ -822,6 +1081,140 @@ mod tests {
                 out.stderr
                     .contains("definitely_not_a_command_xyz: command not found")
             );
+        });
+    }
+
+    #[test]
+    fn test_forwarded_command_streams_chunks_incrementally_via_spawn_streamed() {
+        struct StreamingHost {
+            streamed_calls: Mutex<usize>,
+        }
+        impl CommandHost for StreamingHost {
+            fn commands(&self) -> Vec<String> {
+                vec!["streamer".to_string()]
+            }
+            fn spawn<'a>(
+                &'a self,
+                _name: &'a str,
+                _args: Vec<String>,
+                _env: Vec<(String, String)>,
+                _cwd: String,
+                _stdin: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = Result<SpawnOutput, String>> + Send + 'a>>
+            {
+                panic!("ForwardedCommand should use spawn_streamed");
+            }
+            fn spawn_streamed<'a>(
+                &'a self,
+                _name: &'a str,
+                _args: Vec<String>,
+                _env: Vec<(String, String)>,
+                _cwd: String,
+                _stdin: Vec<u8>,
+                on_chunk: &'a mut (dyn FnMut(StreamChunk<'_>) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<i32, String>> + Send + 'a>> {
+                *self.streamed_calls.lock().unwrap() += 1;
+                Box::pin(async move {
+                    on_chunk(StreamChunk::Stdout(b"part1-"));
+                    tokio::task::yield_now().await;
+                    on_chunk(StreamChunk::Stderr(b"warn\n"));
+                    on_chunk(StreamChunk::Stdout(b"part2\n"));
+                    Ok(0)
+                })
+            }
+        }
+
+        rt().block_on(async {
+            let host = Arc::new(StreamingHost {
+                streamed_calls: Mutex::new(0),
+            });
+            let mut session = BashSession::new(host.clone(), Path::new("/tmp"))
+                .await
+                .unwrap();
+            let out = session.run("streamer").await.unwrap();
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout, "part1-part2\n");
+            assert_eq!(out.stderr, "warn\n");
+            assert_eq!(*host.streamed_calls.lock().unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn test_parse_bash_invocation_supports_dash_n_script_files_and_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        let c = parse_bash_invocation(&s(&[
+            "bash", "-euo", "pipefail", "-c", "echo $1", "my0", "a",
+        ]))
+        .expect("-euo pipefail -c");
+        assert!(c.options.errexit && c.options.nounset && c.options.pipefail);
+        assert_eq!(
+            c.mode,
+            BashMode::Command {
+                script: "echo $1".into(),
+                arg0: Some("my0".into()),
+                args: vec!["a".into()],
+            }
+        );
+
+        let n = parse_bash_invocation(&s(&["bash", "-n", "/work/check.sh"])).expect("-n file");
+        assert!(n.options.noexec);
+        assert_eq!(
+            n.mode,
+            BashMode::File {
+                path: "/work/check.sh".into(),
+                args: vec![],
+            }
+        );
+
+        let file = parse_bash_invocation(&s(&["bash", "run.sh", "x", "y"])).expect("script file");
+        assert_eq!(
+            file.mode,
+            BashMode::File {
+                path: "run.sh".into(),
+                args: vec!["x".into(), "y".into()],
+            }
+        );
+
+        let stdin = parse_bash_invocation(&s(&["bash", "-e"])).expect("stdin");
+        assert!(stdin.options.errexit);
+        assert_eq!(stdin.mode, BashMode::Stdin { args: vec![] });
+
+        assert!(parse_bash_invocation(&s(&["bash", "-c"])).is_err());
+        assert!(parse_bash_invocation(&s(&["bash", "-Z", "-c", "true"])).is_err());
+    }
+
+    #[test]
+    fn test_bash_session_check_syntax_options_and_exported_env() {
+        rt().block_on(async {
+            let host: Arc<dyn CommandHost> = Arc::new(FakeHost::default());
+            let mut session = BashSession::new(host, Path::new("/tmp")).await.unwrap();
+            assert!(session.check_syntax("if true; then echo ok; fi").is_ok());
+            assert!(session.check_syntax("if true; then").is_err());
+
+            session
+                .run("export MY_CUSTOM_VAR=hello_world")
+                .await
+                .unwrap();
+            let env = session.exported_env();
+            assert!(
+                env.iter()
+                    .any(|(k, v)| k == "MY_CUSTOM_VAR" && v == "hello_world"),
+                "exported var missing: {env:?}"
+            );
+            assert!(
+                !env.iter().any(|(k, _)| k == "PWD" || k == "SHLVL"),
+                "internal vars should be filtered: {env:?}"
+            );
+
+            session.apply_options(&BashOptions {
+                errexit: true,
+                nounset: true,
+                ..BashOptions::default()
+            });
+            let out = session.run("false\necho should_not_print").await.unwrap();
+            assert_ne!(out.exit_code, 0);
+            assert!(!out.stdout.contains("should_not_print"));
         });
     }
 }

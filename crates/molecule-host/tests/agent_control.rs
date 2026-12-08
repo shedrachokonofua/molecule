@@ -31,6 +31,7 @@ fn request(input: &str, context_window: u32, session: Option<Vec<u8>>) -> RunReq
         config: AgentConfig {
             system_prompt: "You are a careful coding agent.".to_string(),
             action_space: ActionSpace::Tools,
+            shell_enabled: true,
             limits: AgentLimits {
                 max_turns: 20,
                 // The deadline also covers component compilation, and CI runs tests in parallel.

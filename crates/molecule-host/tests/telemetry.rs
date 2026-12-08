@@ -106,6 +106,7 @@ async fn model_and_tool_spans_record_metadata_without_content() -> anyhow::Resul
         config: AgentConfig {
             system_prompt: String::new(),
             action_space: ActionSpace::Tools,
+            shell_enabled: true,
             limits: AgentLimits {
                 max_turns: 4,
                 deadline_ms: 600_000,

@@ -118,6 +118,7 @@ async fn main() -> anyhow::Result<()> {
                 config: AgentConfig {
                     system_prompt: "You are a helpful assistant.".to_owned(),
                     action_space: ActionSpace::Tools,
+                    shell_enabled: true,
                     limits: AgentLimits {
                         max_turns: 4,
                         deadline_ms: 60_000,

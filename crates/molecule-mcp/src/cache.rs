@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rmcp::model::CacheScope;
+use rmcp::model::{CacheScope, ServerCapabilities};
 use sha2::{Digest, Sha256};
 
 /// Default TTL when an MCP server omits `ttlMs`.
@@ -89,6 +89,7 @@ pub enum CacheLookup {
 
 struct Entry {
     tools: Arc<Vec<rmcp::model::Tool>>,
+    capabilities: Option<ServerCapabilities>,
     fetched: Instant,
     ttl: Duration,
     used: u64,
@@ -179,9 +180,18 @@ impl McpToolCache {
             .then(|| Arc::clone(&entry.tools))
     }
 
+    /// Returns cached [`ServerCapabilities`] for `key`, if previously stored.
+    ///
+    /// Preserves `mcp_resources` / `mcp_prompts` / `mcp_skills` / `mcp_events`
+    /// visibility across warm cache hits before a session opens a connection.
+    pub fn capabilities(&self, key: &McpCacheKey) -> Option<ServerCapabilities> {
+        let state = self.lock();
+        state.entries.get(key)?.capabilities.clone()
+    }
+
     /// Inserts `tools` using the default TTL.
     pub fn insert(&self, key: McpCacheKey, tools: Arc<Vec<rmcp::model::Tool>>) {
-        self.insert_with_hint(key, tools, None, None);
+        self.insert_with_capabilities(key, tools, None, None, None);
     }
 
     /// Inserts `tools` honoring MCP `2026-07-28` `ttlMs` and `cacheScope` hints.
@@ -194,6 +204,19 @@ impl McpToolCache {
         tools: Arc<Vec<rmcp::model::Tool>>,
         ttl_ms: Option<u64>,
         cache_scope: Option<CacheScope>,
+    ) {
+        self.insert_with_capabilities(key, tools, ttl_ms, cache_scope, None);
+    }
+
+    /// Inserts `tools` together with optional [`ServerCapabilities`] honoring
+    /// MCP `2026-07-28` `ttlMs` and `cacheScope` hints.
+    pub fn insert_with_capabilities(
+        &self,
+        key: McpCacheKey,
+        tools: Arc<Vec<rmcp::model::Tool>>,
+        ttl_ms: Option<u64>,
+        cache_scope: Option<CacheScope>,
+        capabilities: Option<ServerCapabilities>,
     ) {
         if cache_scope == Some(CacheScope::Private) {
             self.remove(&key);
@@ -214,12 +237,19 @@ impl McpToolCache {
         {
             state.entries.remove(&oldest);
         }
+        let preserved_caps = capabilities.or_else(|| {
+            state
+                .entries
+                .get(&key)
+                .and_then(|existing| existing.capabilities.clone())
+        });
         state.clock += 1;
         let tick = state.clock;
         state.entries.insert(
             key,
             Entry {
                 tools,
+                capabilities: preserved_caps,
                 fetched: Instant::now(),
                 ttl,
                 used: tick,
@@ -444,5 +474,25 @@ mod tests {
                 .verify_and_insert(&digest, b"tampered".to_vec())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn capabilities_are_cached_and_preserved_across_hint_inserts() {
+        let cache = McpToolCache::new(Duration::from_secs(60), 4);
+        let k = key("docs");
+        let mut caps = ServerCapabilities::default();
+        caps.resources = Some(Default::default());
+        caps.prompts = Some(Default::default());
+
+        cache.insert_with_capabilities(k.clone(), Arc::new(Vec::new()), None, None, Some(caps));
+        let cached = cache.capabilities(&k).expect("cached capabilities");
+        assert!(cached.resources.is_some());
+        assert!(cached.prompts.is_some());
+
+        // Subsequent insert without capabilities preserves prior cached capabilities.
+        cache.insert_with_hint(k.clone(), Arc::new(Vec::new()), Some(60_000), None);
+        let still_cached = cache.capabilities(&k).expect("preserved capabilities");
+        assert!(still_cached.resources.is_some());
+        assert!(still_cached.prompts.is_some());
     }
 }

@@ -98,6 +98,7 @@ pub struct AgentSettings {
     pub system_prompt: Option<String>,
     pub system_prompt_file: Option<PathBuf>,
     pub plan: Option<bool>,
+    pub shell_enabled: Option<bool>,
     pub reasoning_effort: Option<String>,
     /// Regex patterns auto-approved in `confirm` mode (matched against bash
     /// command strings or tool names).
@@ -283,6 +284,7 @@ struct AgentFile {
     system_prompt: Option<String>,
     system_prompt_file: Option<PathBuf>,
     plan: Option<bool>,
+    shell_enabled: Option<bool>,
     reasoning_effort: Option<String>,
     #[serde(default)]
     auto_approve: Vec<String>,
@@ -630,6 +632,7 @@ impl AgentSettings {
                 .as_deref()
                 .map(crate::paths::expand_home),
             plan: file.agent.plan,
+            shell_enabled: file.agent.shell_enabled,
             reasoning_effort: file.agent.reasoning_effort,
             auto_approve: file.agent.auto_approve,
             trajectory_dir: file

@@ -3,6 +3,8 @@
 //! know, older or newer, is refused rather than guessed at. The state holds only
 //! conversation data; it never holds credentials, since the agent has none.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::react::Message;
@@ -24,6 +26,14 @@ pub struct SessionState {
     pub fold_passes: u32,
     /// Ids of tool calls issued but not yet answered when the run ended.
     pub pending_call_ids: Vec<String>,
+    /// File path -> content hash recorded by `ReadLedger` so resumed turns
+    /// can edit/overwrite unchanged files without re-reading them first.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub read_ledger: BTreeMap<String, u64>,
+    /// Scoped `AGENTS.md` file paths already injected into conversation history
+    /// so resumed turns do not re-inject them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen_agents_md: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -130,6 +140,8 @@ mod tests {
             stub_passes: 1,
             fold_passes: 0,
             pending_call_ids: vec!["c1".to_string()],
+            read_ledger: BTreeMap::new(),
+            seen_agents_md: Vec::new(),
         }
     }
 

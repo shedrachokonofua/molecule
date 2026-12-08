@@ -11,8 +11,9 @@ use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::p2::pipe::MemoryInputPipe;
 use wasmtime_wasi::{I32Exit, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 use crate::hooks::{
@@ -21,7 +22,7 @@ use crate::hooks::{
     ToolProvider, ToolSpec,
 };
 use crate::http::{DefaultHttpHandler, HttpHandler, WasiHttpBridge};
-use crate::limits::{Limits, MemoryLimiter};
+use crate::limits::{Limits, MemoryLimiter, SharedMemoryBudget};
 use crate::registry::Registry;
 use crate::workspace::Workspace;
 
@@ -155,6 +156,9 @@ pub struct CommandHostContext {
     pub control_source: Arc<dyn ControlSource>,
     pub job_identity: Option<JobIdentity>,
     pub command_capabilities: HashMap<String, CommandCapabilities>,
+    /// Optional shared workload/runner memory ledger charged by this command
+    /// and every nested command it spawns.
+    pub memory_budget: Option<SharedMemoryBudget>,
 }
 
 impl Default for CommandHostContext {
@@ -167,6 +171,7 @@ impl Default for CommandHostContext {
             control_source: Arc::new(EmptyControlSource),
             job_identity: None,
             command_capabilities: HashMap::new(),
+            memory_budget: None,
         }
     }
 }
@@ -247,6 +252,134 @@ pub struct CommandOutput {
 
 static CMD_TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Host-built-in zero-FS command name that enforces a wall-clock deadline on a
+/// child Wasm command and exits `124` on timeout.
+pub const HOST_TIMEOUT_COMMAND: &str = "timeout";
+
+/// Command names advertised to guests via `molecule:process/spawn::commands()`.
+/// Includes every command in `registry` plus the zero-FS host `timeout` wrapper.
+pub(crate) fn advertised_commands(registry: &Registry) -> Vec<String> {
+    let mut names = registry.names();
+    if !names.iter().any(|n| n == HOST_TIMEOUT_COMMAND) {
+        names.push(HOST_TIMEOUT_COMMAND.to_string());
+        names.sort();
+    }
+    names
+}
+
+fn limiter_for(limits: &Limits, context: &CommandHostContext) -> MemoryLimiter {
+    match &context.memory_budget {
+        Some(budget) => MemoryLimiter::with_limit_and_budget(limits.memory_bytes, budget.clone()),
+        None => MemoryLimiter::new(limits.memory_bytes),
+    }
+}
+
+struct ParsedTimeout {
+    duration: Duration,
+    inner: CommandSpec,
+}
+
+fn parse_timeout_duration(raw: &str) -> Result<Duration, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("timeout: invalid time interval ''".to_string());
+    }
+    let (num_str, multiplier) = if let Some(n) = trimmed.strip_suffix("ms") {
+        (n, 0.001_f64)
+    } else if let Some(n) = trimmed.strip_suffix('s') {
+        (n, 1.0_f64)
+    } else if let Some(n) = trimmed.strip_suffix('m') {
+        (n, 60.0_f64)
+    } else if let Some(n) = trimmed.strip_suffix('h') {
+        (n, 3600.0_f64)
+    } else if let Some(n) = trimmed.strip_suffix('d') {
+        (n, 86400.0_f64)
+    } else {
+        (trimmed, 1.0_f64)
+    };
+    let value: f64 = num_str
+        .parse()
+        .map_err(|_| format!("timeout: invalid time interval '{raw}'"))?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!("timeout: invalid time interval '{raw}'"));
+    }
+    let secs = value * multiplier;
+    if !secs.is_finite() {
+        return Err(format!("timeout: time interval too large '{raw}'"));
+    }
+    // Duration::try_from_secs_f64 caps at u64::MAX seconds.
+    Duration::try_from_secs_f64(secs).map_err(|_| format!("timeout: invalid time interval '{raw}'"))
+}
+
+fn parse_timeout_spec(spec: &CommandSpec) -> Result<ParsedTimeout, String> {
+    let mut idx = 0usize;
+    while idx < spec.args.len() {
+        let arg = &spec.args[idx];
+        if arg == "--" {
+            idx += 1;
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            break;
+        }
+        match arg.as_str() {
+            "--preserve-status" | "--foreground" | "-v" | "--verbose" => {
+                idx += 1;
+            }
+            "-s" | "--signal" => {
+                idx += 1;
+                if idx >= spec.args.len() {
+                    return Err(format!("timeout: option '{arg}' requires an argument"));
+                }
+                idx += 1;
+            }
+            "-k" | "--kill-after" => {
+                idx += 1;
+                let Some(val) = spec.args.get(idx) else {
+                    return Err(format!("timeout: option '{arg}' requires an argument"));
+                };
+                parse_timeout_duration(val)?;
+                idx += 1;
+            }
+            other if other.starts_with("--signal=") || other.starts_with("-s") => {
+                idx += 1;
+            }
+            other if let Some(val) = other.strip_prefix("--kill-after=") => {
+                parse_timeout_duration(val)?;
+                idx += 1;
+            }
+            other if let Some(val) = other.strip_prefix("-k") => {
+                parse_timeout_duration(val)?;
+                idx += 1;
+            }
+            other => {
+                return Err(format!("timeout: unrecognized option '{other}'"));
+            }
+        }
+    }
+
+    let Some(dur_raw) = spec.args.get(idx) else {
+        return Err("timeout: missing duration operand".to_string());
+    };
+    let duration = parse_timeout_duration(dur_raw)?;
+    idx += 1;
+
+    let Some(cmd_name) = spec.args.get(idx) else {
+        return Err("timeout: missing command operand".to_string());
+    };
+    let inner_args = spec.args[idx + 1..].to_vec();
+    Ok(ParsedTimeout {
+        duration,
+        inner: CommandSpec {
+            name: cmd_name.clone(),
+            args: inner_args,
+            env: spec.env.clone(),
+            cwd: spec.cwd.clone(),
+            stdin: spec.stdin.clone(),
+        },
+    })
+}
+
 struct CommandStoreState {
     ctx: WasiCtx,
     http_ctx: WasiHttpCtx,
@@ -265,6 +398,9 @@ struct CommandStoreState {
     depth: u32,
     /// Child commands this component currently holds a handle to.
     children: usize,
+    /// Fallback local queue for unmatched controls when `control_source` does
+    /// not support `requeue_for_job`.
+    pending_controls: VecDeque<Control>,
 }
 
 /// Trap a command once its absolute deadline passes, yielding to the executor at
@@ -337,43 +473,84 @@ impl crate::bindings::molecule::tools::call::Host for CommandStoreState {
             PolicyVerdict::Deny(reason) => {
                 return Err(format!("policy denied tool `{name}`: {reason}"));
             }
-            PolicyVerdict::Ask(approval_id) => loop {
-                if Instant::now() >= self.deadline_at {
-                    return Err(format!(
-                        "approval `{approval_id}` for tool `{name}` timed out"
-                    ));
+            PolicyVerdict::Ask(approval_id) => {
+                struct RequeueOnDrop<'a> {
+                    control_source: &'a Arc<dyn ControlSource>,
+                    job: Option<JobIdentity>,
+                    deferred: Vec<Control>,
                 }
-                let controls = self
-                    .context
-                    .control_source
-                    .poll_for_job(self.context.job_identity.clone())
-                    .await;
-                let mut decided = None;
-                for ctrl in controls {
-                    match ctrl {
-                        Control::Approval(a) if a.id == approval_id => {
-                            decided = Some(a.approved);
-                            break;
+
+                impl Drop for RequeueOnDrop<'_> {
+                    fn drop(&mut self) {
+                        if !self.deferred.is_empty() {
+                            let items = std::mem::take(&mut self.deferred);
+                            let _ = self.control_source.requeue_for_job(self.job.clone(), items);
                         }
-                        Control::Cancel(reason) => {
-                            return Err(format!("canceled while awaiting approval: {reason}"));
-                        }
-                        _ => {}
                     }
                 }
-                match decided {
-                    Some(true) => break,
-                    Some(false) => {
-                        return Err(format!(
-                            "approval denied for tool `{name}` (id `{approval_id}`)"
+
+                let mut guard = RequeueOnDrop {
+                    control_source: &self.context.control_source,
+                    job: self.context.job_identity.clone(),
+                    deferred: Vec::new(),
+                };
+                let decision = loop {
+                    if Instant::now() >= self.deadline_at {
+                        break Err(format!(
+                            "approval `{approval_id}` for tool `{name}` timed out"
                         ));
                     }
-                    None => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                    let mut controls: Vec<Control> = self.pending_controls.drain(..).collect();
+                    controls.extend(
+                        self.context
+                            .control_source
+                            .poll_for_job(self.context.job_identity.clone())
+                            .await,
+                    );
+                    let mut decided = None;
+                    let mut canceled_reason = None;
+                    for ctrl in controls {
+                        match ctrl {
+                            Control::Approval(a) if a.id == approval_id && decided.is_none() => {
+                                decided = Some(a.approved);
+                            }
+                            Control::Cancel(reason) => {
+                                if canceled_reason.is_none() {
+                                    canceled_reason = Some(reason.clone());
+                                }
+                                guard.deferred.push(Control::Cancel(reason));
+                            }
+                            other => guard.deferred.push(other),
+                        }
+                    }
+                    if let Some(reason) = canceled_reason {
+                        break Err(format!("canceled while awaiting approval: {reason}"));
+                    }
+                    match decided {
+                        Some(true) => break Ok(()),
+                        Some(false) => {
+                            break Err(format!(
+                                "approval denied for tool `{name}` (id `{approval_id}`)"
+                            ));
+                        }
+                        None => tokio::time::sleep(Duration::from_millis(50)).await,
+                    }
+                };
+                let deferred = std::mem::take(&mut guard.deferred);
+                drop(guard);
+                if !deferred.is_empty()
+                    && !self
+                        .context
+                        .control_source
+                        .requeue_for_job(self.context.job_identity.clone(), deferred.clone())
+                {
+                    self.pending_controls.extend(deferred);
                 }
-            },
+                decision?;
+            }
         }
         provider
-            .invoke_rich(name, args_json)
+            .invoke_rich_for_job(name, args_json, self.context.job_identity.clone())
             .await
             .map_err(|e| format!("{e:#}"))
     }
@@ -429,7 +606,7 @@ impl spawn_bindings::molecule::process::spawn::Host for CommandStoreState {
     }
 
     async fn commands(&mut self) -> Vec<String> {
-        self.registry.names()
+        advertised_commands(&self.registry)
     }
 }
 
@@ -576,6 +753,13 @@ pub async fn run_command_with_context(
     output_cap: usize,
     context: CommandHostContext,
 ) -> anyhow::Result<CommandOutput> {
+    if spec.name == HOST_TIMEOUT_COMMAND {
+        return run_host_timeout_captured(
+            registry, workspace, spec, limits, skills_dir, output_cap, context,
+        )
+        .await;
+    }
+
     let component = match registry.get(&spec.name) {
         Some(c) => c,
         None => {
@@ -622,12 +806,13 @@ pub async fn run_command_with_context(
     let caps = context.capabilities_for(&spec.name);
     let wasi_ctx = builder.build();
     let http_bridge = WasiHttpBridge::new(context.http_handler.clone());
+    let limiter = limiter_for(limits, &context);
     let state = CommandStoreState {
         ctx: wasi_ctx,
         http_ctx: WasiHttpCtx::new(),
         http_bridge,
         table: ResourceTable::new(),
-        limiter: MemoryLimiter::new(limits.memory_bytes),
+        limiter,
         context,
         registry: registry.clone(),
         workspace: effective_ws.clone(),
@@ -635,6 +820,7 @@ pub async fn run_command_with_context(
         deadline_at: Instant::now() + limits.epoch_deadline,
         depth: 0,
         children: 0,
+        pending_controls: VecDeque::new(),
     };
 
     let mut store = Store::new(registry.engine(), state);
@@ -947,6 +1133,20 @@ impl ChildProcess {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_channel_for_test(
+        receiver: tokio::sync::mpsc::Receiver<OutputChunk>,
+    ) -> Self {
+        Self {
+            receiver,
+            pending: std::collections::VecDeque::new(),
+            join_handle: None,
+            exit_code: None,
+            start: Arc::new(tokio::sync::Notify::new()),
+            detach: false,
+        }
+    }
+
     /// A child that never reports exit and never produces output. Tests use
     /// it to hold a session job running without loading a command component.
     #[cfg(test)]
@@ -1103,6 +1303,192 @@ fn spawn_command_at_depth(
     child
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_host_timeout_captured(
+    registry: &Registry,
+    workspace: &Workspace,
+    spec: &CommandSpec,
+    limits: &Limits,
+    skills_dir: Option<&Path>,
+    output_cap: usize,
+    context: CommandHostContext,
+) -> anyhow::Result<CommandOutput> {
+    let mut child =
+        spawn_command_at_depth(registry, workspace, spec, limits, skills_dir, context, 0);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut overflowed = false;
+    while let Some(chunk) = child.read().await {
+        match chunk {
+            OutputChunk::Stdout(bytes) => {
+                let take = bytes.len().min(output_cap.saturating_sub(stdout.len()));
+                stdout.extend_from_slice(&bytes[..take]);
+                if take < bytes.len() {
+                    overflowed = true;
+                    child.terminate().await;
+                    break;
+                }
+            }
+            OutputChunk::Stderr(bytes) => {
+                let take = bytes.len().min(output_cap.saturating_sub(stderr.len()));
+                stderr.extend_from_slice(&bytes[..take]);
+                if take < bytes.len() {
+                    overflowed = true;
+                    child.terminate().await;
+                    break;
+                }
+            }
+        }
+    }
+    let code = if overflowed { -1 } else { child.wait().await };
+    Ok(CommandOutput {
+        stdout,
+        stderr,
+        code,
+    })
+}
+
+/// Zero-FS host `timeout` implementation: parses duration & flags, spawns the
+/// inner Wasm command under `min(limits.epoch_deadline, duration)`, forwards
+/// stdout/stderr chunks live, and exits `124` if the user-specified timeout
+/// expires before the inner command finishes.
+#[allow(clippy::too_many_arguments)]
+fn prepare_host_timeout_at_depth(
+    registry: &Registry,
+    workspace: &Workspace,
+    spec: &CommandSpec,
+    limits: &Limits,
+    skills_dir: Option<&Path>,
+    context: CommandHostContext,
+    depth: u32,
+) -> ChildProcess {
+    let (sender, receiver) = tokio::sync::mpsc::channel(64);
+    let start = Arc::new(tokio::sync::Notify::new());
+    let start_task = start.clone();
+
+    if depth >= MAX_NESTED_DEPTH {
+        let _ = sender.try_send(OutputChunk::Stderr(
+            format!("timeout: maximum nested command depth ({MAX_NESTED_DEPTH}) exceeded\n")
+                .into_bytes(),
+        ));
+        drop(sender);
+        return ChildProcess {
+            receiver,
+            pending: VecDeque::new(),
+            join_handle: None,
+            exit_code: Some(125),
+            start,
+            detach: false,
+        };
+    }
+
+    let parsed = match parse_timeout_spec(spec) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let mut msg = format!("{err}\n").into_bytes();
+            msg.truncate(16 * 1024);
+            let _ = sender.try_send(OutputChunk::Stderr(msg));
+            drop(sender);
+            return ChildProcess {
+                receiver,
+                pending: VecDeque::new(),
+                join_handle: None,
+                exit_code: Some(125),
+                start,
+                detach: false,
+            };
+        }
+    };
+
+    let registry = registry.clone();
+    let workspace = workspace.clone();
+    let limits = *limits;
+    let skills_dir = skills_dir.map(Path::to_path_buf);
+
+    let join_handle = tokio::spawn(async move {
+        start_task.notified().await;
+        let has_timeout = !parsed.duration.is_zero();
+        let inner_limits = Limits {
+            epoch_deadline: if has_timeout {
+                limits.epoch_deadline.min(parsed.duration)
+            } else {
+                limits.epoch_deadline
+            },
+            memory_bytes: limits.memory_bytes,
+        };
+        let started = Instant::now();
+        let mut inner_child = spawn_command_at_depth(
+            &registry,
+            &workspace,
+            &parsed.inner,
+            &inner_limits,
+            skills_dir.as_deref(),
+            context,
+            depth + 1,
+        );
+
+        let mut timed_out = false;
+        if has_timeout {
+            let sleep = tokio::time::sleep(parsed.duration);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut sleep => {
+                        timed_out = true;
+                        inner_child.terminate().await;
+                        break;
+                    }
+                    chunk = inner_child.read() => {
+                        match chunk {
+                            Some(chunk) => {
+                                if sender.send(chunk).await.is_err() {
+                                    inner_child.terminate().await;
+                                    return -1;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+        } else {
+            while let Some(chunk) = inner_child.read().await {
+                if sender.send(chunk).await.is_err() {
+                    inner_child.terminate().await;
+                    return -1;
+                }
+            }
+        }
+
+        let code = inner_child.wait().await;
+        drop(sender);
+
+        // If the inner Wasm command trapped on its own epoch deadline right at
+        // `parsed.duration` (and `parsed.duration` is within the outer limit),
+        // treat that as a timeout exit (`124`) rather than a generic trap (`-1`).
+        if timed_out
+            || (has_timeout
+                && parsed.duration <= limits.epoch_deadline
+                && code == -1
+                && started.elapsed() >= parsed.duration.saturating_sub(Duration::from_millis(25)))
+        {
+            124
+        } else {
+            code
+        }
+    });
+
+    ChildProcess {
+        receiver,
+        pending: VecDeque::new(),
+        join_handle: Some(join_handle),
+        exit_code: None,
+        start,
+        detach: false,
+    }
+}
+
 /// `depth` counts the command components above this one. A command that runs
 /// other commands passes its own depth plus one, so a self-recursive script
 /// stops at [`MAX_NESTED_DEPTH`] instead of consuming the runtime.
@@ -1116,6 +1502,12 @@ fn prepare_command_at_depth(
     context: CommandHostContext,
     depth: u32,
 ) -> ChildProcess {
+    if spec.name == HOST_TIMEOUT_COMMAND {
+        return prepare_host_timeout_at_depth(
+            registry, workspace, spec, limits, skills_dir, context, depth,
+        );
+    }
+
     let (sender, receiver) = tokio::sync::mpsc::channel(64);
     let output_failed = Arc::new(AtomicBool::new(false));
     let start = Arc::new(tokio::sync::Notify::new());
@@ -1189,12 +1581,13 @@ fn prepare_command_at_depth(
         let caps = context.capabilities_for(&spec.name);
         let wasi_ctx = builder.build();
         let http_bridge = WasiHttpBridge::new(context.http_handler.clone());
+        let limiter = limiter_for(&limits, &context);
         let state = CommandStoreState {
             ctx: wasi_ctx,
             http_ctx: WasiHttpCtx::new(),
             http_bridge,
             table: ResourceTable::new(),
-            limiter: MemoryLimiter::new(limits.memory_bytes),
+            limiter,
             context,
             registry: registry.clone(),
             workspace: effective_ws.clone(),
@@ -1202,6 +1595,7 @@ fn prepare_command_at_depth(
             deadline_at: Instant::now() + limits.epoch_deadline,
             depth,
             children: 0,
+            pending_controls: VecDeque::new(),
         };
 
         let mut store = Store::new(&engine, state);
@@ -1700,6 +2094,218 @@ fn main() {
                 "streaming path: timer fired after {fired_after:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_advertised_commands_includes_timeout_and_parses_durations() {
+        let engine = Registry::default_engine().expect("engine");
+        let registry = Registry::new(engine).expect("registry");
+        assert!(advertised_commands(&registry).contains(&"timeout".to_string()));
+
+        assert_eq!(
+            parse_timeout_duration("90").unwrap(),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            parse_timeout_duration("90s").unwrap(),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            parse_timeout_duration("2m").unwrap(),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            parse_timeout_duration("1.5s").unwrap(),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            parse_timeout_duration("250ms").unwrap(),
+            Duration::from_millis(250)
+        );
+        assert_eq!(parse_timeout_duration("0").unwrap(), Duration::ZERO);
+        assert!(parse_timeout_duration("-1").is_err());
+        assert!(parse_timeout_duration("abc").is_err());
+
+        let parsed = parse_timeout_spec(&CommandSpec::new(
+            "timeout",
+            ["--signal=KILL", "-k", "2s", "0.5s", "echo", "hi"],
+        ))
+        .expect("parse timeout spec");
+        assert_eq!(parsed.duration, Duration::from_millis(500));
+        assert_eq!(parsed.inner.name, "echo");
+        assert_eq!(parsed.inner.args, vec!["hi".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn test_host_timeout_kills_looping_wasm_with_exit_124_and_handles_invalid_args() {
+        let (_temp, registry) = looping_registry();
+        let work = tempfile::tempdir().expect("tempdir");
+        let workspace = Workspace::new(
+            work.path().to_path_buf(),
+            crate::workspace::WorkspaceMode::ReadWrite,
+        );
+        let limits = Limits {
+            epoch_deadline: Duration::from_secs(10),
+            memory_bytes: 512 * 1024 * 1024,
+        };
+
+        // Looping command wrapped in `timeout 0.15 looper` exits 124 promptly.
+        let started = Instant::now();
+        let out = run_command_with_limits(
+            &registry,
+            &workspace,
+            &CommandSpec::new("timeout", ["0.15", "looper"]),
+            &limits,
+        )
+        .await
+        .expect("timeout run");
+        assert_eq!(out.code, 124);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+
+        // Missing command operand exits 125.
+        let bad = run_command_with_limits(
+            &registry,
+            &workspace,
+            &CommandSpec::new("timeout", ["5"]),
+            &limits,
+        )
+        .await
+        .expect("bad timeout run");
+        assert_eq!(bad.code, 125);
+
+        // Unknown inner command propagates exit 127.
+        let missing = run_command_with_limits(
+            &registry,
+            &workspace,
+            &CommandSpec::new("timeout", ["5", "nonexistent_cmd"]),
+            &limits,
+        )
+        .await
+        .expect("missing cmd run");
+        assert_eq!(missing.code, 127);
+    }
+
+    #[tokio::test]
+    async fn test_command_store_invoke_requeues_unmatched_controls_and_forwards_job_identity() {
+        use crate::bindings::molecule::tools::call::Host as ToolsHost;
+        use crate::hooks::{ApprovalPayload, BufferedControlSource};
+
+        struct RecordingProvider {
+            seen_jobs: std::sync::Mutex<Vec<Option<JobIdentity>>>,
+        }
+        #[async_trait::async_trait]
+        impl ToolProvider for RecordingProvider {
+            async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+                Ok(vec![])
+            }
+            async fn invoke(&self, _name: String, _args: String) -> anyhow::Result<String> {
+                Ok("ok".into())
+            }
+            async fn invoke_rich_for_job(
+                &self,
+                _name: String,
+                _args: String,
+                job: Option<JobIdentity>,
+            ) -> anyhow::Result<ToolOutput> {
+                self.seen_jobs.lock().unwrap().push(job);
+                Ok(ToolOutput {
+                    text: "ran".into(),
+                    blocks: vec![],
+                    structured_json: None,
+                    meta_json: None,
+                    is_error: false,
+                })
+            }
+        }
+
+        struct AskPolicy;
+        #[async_trait::async_trait]
+        impl PolicyHook for AskPolicy {
+            async fn check(&self, _call: &ToolCall) -> anyhow::Result<PolicyVerdict> {
+                Ok(PolicyVerdict::Ask("app-1".into()))
+            }
+        }
+
+        struct QueueControl {
+            items: std::sync::Mutex<Vec<Control>>,
+        }
+        #[async_trait::async_trait]
+        impl ControlSource for QueueControl {
+            async fn poll(&self) -> Vec<Control> {
+                std::mem::take(&mut *self.items.lock().unwrap())
+            }
+        }
+
+        let job_id = JobIdentity {
+            generation: "gen-1".into(),
+            native_id: "job-7".into(),
+        };
+        let raw_ctrl = Arc::new(QueueControl {
+            items: std::sync::Mutex::new(vec![
+                Control::Steer("do not lose me".into()),
+                Control::Approval(ApprovalPayload {
+                    id: "sibling-approval".into(),
+                    approved: true,
+                }),
+                Control::Approval(ApprovalPayload {
+                    id: "app-1".into(),
+                    approved: true,
+                }),
+            ]),
+        });
+        let buffered = Arc::new(BufferedControlSource::new(raw_ctrl));
+        let provider = Arc::new(RecordingProvider {
+            seen_jobs: std::sync::Mutex::new(Vec::new()),
+        });
+        let engine = Registry::default_engine().expect("engine");
+        let registry = Registry::new(engine).expect("registry");
+        let work = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(
+            work.path().to_path_buf(),
+            crate::workspace::WorkspaceMode::ReadWrite,
+        );
+        let context = CommandHostContext {
+            tool_provider: Some(provider.clone()),
+            policy_hook: Arc::new(AskPolicy),
+            control_source: buffered.clone(),
+            job_identity: Some(job_id.clone()),
+            ..CommandHostContext::default()
+        };
+        let mut state = CommandStoreState {
+            ctx: WasiCtxBuilder::new().build(),
+            http_ctx: WasiHttpCtx::new(),
+            http_bridge: WasiHttpBridge::new(Arc::new(DefaultHttpHandler)),
+            table: ResourceTable::new(),
+            limiter: MemoryLimiter::new(64 * 1024 * 1024),
+            context,
+            registry,
+            workspace: ws,
+            skills_dir: None,
+            deadline_at: Instant::now() + Duration::from_secs(5),
+            depth: 0,
+            children: 0,
+            pending_controls: VecDeque::new(),
+        };
+
+        let out = ToolsHost::invoke(&mut state, "mcp__s__t".into(), "{}".into())
+            .await
+            .expect("approved command tool invoke");
+        assert_eq!(out.text, "ran");
+        assert_eq!(
+            *provider.seen_jobs.lock().unwrap(),
+            vec![Some(job_id.clone())]
+        );
+
+        let remaining = buffered.poll_for_job(Some(job_id)).await;
+        assert_eq!(remaining.len(), 2);
+        assert!(matches!(&remaining[0], Control::Steer(s) if s == "do not lose me"));
+        assert!(
+            matches!(&remaining[1], Control::Approval(a) if a.id == "sibling-approval" && a.approved)
+        );
     }
 }
 

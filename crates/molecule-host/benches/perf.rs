@@ -178,6 +178,7 @@ fn agent_request(input: &str, spawn_depth_remaining: u32) -> RunRequest {
         config: AgentConfig {
             system_prompt: "You are a careful coding agent.".to_string(),
             action_space: ActionSpace::Tools,
+            shell_enabled: true,
             limits: AgentLimits {
                 max_turns: 12,
                 deadline_ms: 600_000,

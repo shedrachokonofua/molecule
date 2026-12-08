@@ -1,5 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use tracing::Instrument;
 use wasmtime::component::{HasData, Linker, Resource, ResourceTable};
 use wasmtime_wasi::WasiView;
@@ -11,17 +13,22 @@ use wasmtime_wasi::random::WasiRandom;
 
 use crate::bindings;
 use crate::hooks::{
-    ControlSource, DefaultGitRemote, DefaultPolicyHook, EmptyControlSource, EventSink, GitRemote,
-    HostConfig, JobIdentity, MemorySessionStore, ModelCompletionStream, ModelProvider,
-    NoopEventSink, PolicyHook, SessionStore, SpawnPolicy, ToolProvider,
+    Control, ControlSource, DefaultGitRemote, DefaultPolicyHook, EmptyControlSource, EventSink,
+    GitRemote, HostConfig, JobIdentity, MemorySessionStore, ModelCompletionStream, ModelProvider,
+    NoopEventSink, PolicyHook, PolicyVerdict, SessionStore, SpawnPolicy, ToolCall, ToolProvider,
 };
-use crate::limits::Limits;
+use crate::limits::{Limits, SharedMemoryBudget};
 use crate::process::{ChildProcess, CommandSpec};
 use crate::registry::Registry;
 use crate::workspace::Workspace;
 
 pub const DEFAULT_MAX_CHILDREN: usize = 16;
 pub const DEFAULT_MAX_STREAMS: usize = 16;
+/// Maximum total decoded image bytes resolved into a single `ChatRequest` (20 MiB).
+pub const MAX_REQUEST_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_POLICY_PERMITS: usize = 64;
+
+static HOST_TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TracedModelStream {
     stream: Box<dyn ModelCompletionStream>,
@@ -39,7 +46,18 @@ struct RunResources {
     streams: HashMap<u32, Arc<tokio::sync::Mutex<TracedModelStream>>>,
     subagents: HashMap<u32, crate::spawn::ChildHandle>,
     jobs: HashMap<u32, String>,
-    tool_spans: HashMap<String, tracing::Span>,
+    tool_spans: Vec<(String, String, tracing::Span)>,
+    /// Single-use `(name, args_json)` permits granted when `policy/check`
+    /// returns `Allow` or when a pending `Ask` is approved via `control/poll`.
+    approved_tool_permits: VecDeque<(String, String)>,
+    /// Pending `Ask(approval_id)` -> `(name, args_json)` awaiting approval.
+    pending_approvals: HashMap<String, (String, String)>,
+    /// Approval ids observed as `approved: true` in `control/poll` before
+    /// `policy/check` returned `Ask(id)`.
+    pre_approved_ids: VecDeque<String>,
+    /// Controls polled during host-side approval waits that were meant for
+    /// the guest loop (`Steer`, sibling `Approval`, `Cancel`).
+    requeued_controls: VecDeque<Control>,
 }
 
 impl RunResources {
@@ -49,6 +67,54 @@ impl RunResources {
             self.next_id = 1;
         }
         self.next_id
+    }
+
+    fn push_permit(&mut self, name: String, args_json: String) {
+        if self.approved_tool_permits.len() >= MAX_POLICY_PERMITS {
+            self.approved_tool_permits.pop_front();
+        }
+        self.approved_tool_permits.push_back((name, args_json));
+    }
+
+    fn take_permit(&mut self, name: &str, args_json: &str) -> bool {
+        if let Some(pos) = self
+            .approved_tool_permits
+            .iter()
+            .position(|(n, a)| n == name && a == args_json)
+        {
+            self.approved_tool_permits.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn push_pre_approved(&mut self, id: String) {
+        if self.pre_approved_ids.iter().any(|existing| existing == &id) {
+            return;
+        }
+        if self.pre_approved_ids.len() >= MAX_POLICY_PERMITS {
+            self.pre_approved_ids.pop_front();
+        }
+        self.pre_approved_ids.push_back(id);
+    }
+
+    fn take_pre_approved(&mut self, id: &str) -> bool {
+        if let Some(pos) = self.pre_approved_ids.iter().position(|x| x == id) {
+            self.pre_approved_ids.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_pending_approval(&mut self, id: String, name: String, args_json: String) {
+        if self.pending_approvals.len() >= MAX_POLICY_PERMITS
+            && let Some(oldest) = self.pending_approvals.keys().next().cloned()
+        {
+            self.pending_approvals.remove(&oldest);
+        }
+        self.pending_approvals.insert(id, (name, args_json));
     }
 }
 
@@ -109,6 +175,11 @@ pub struct RunState {
     pub job_deadline: Option<std::time::Instant>,
     /// Bounded in-memory blob fallback for read-only workspaces.
     pub in_memory_blobs: Arc<std::sync::Mutex<crate::blobs::MemoryBlobStore>>,
+    /// Whether shell command execution (`process::spawn`, `jobs`, `bash`) is permitted.
+    pub shell_enabled: bool,
+    /// Shared workload/runner memory ledger enforced across this run, its
+    /// subagents, and all child commands.
+    pub memory_budget: SharedMemoryBudget,
     resources: tokio::sync::Mutex<RunResources>,
 }
 
@@ -119,6 +190,7 @@ impl RunState {
         limits: Limits,
         event_path: impl Into<String>,
     ) -> Self {
+        let memory_budget = SharedMemoryBudget::new(limits.memory_bytes);
         Self {
             workspace,
             registry,
@@ -160,6 +232,8 @@ impl RunState {
             in_memory_blobs: Arc::new(std::sync::Mutex::new(
                 crate::blobs::MemoryBlobStore::default(),
             )),
+            shell_enabled: true,
+            memory_budget,
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
@@ -180,6 +254,10 @@ impl RunState {
         } else {
             DEFAULT_MAX_CHILDREN
         };
+        let memory_budget = config
+            .memory_budget
+            .clone()
+            .unwrap_or_else(|| SharedMemoryBudget::new(config.limits.memory_bytes));
 
         Self {
             workspace: ws,
@@ -222,6 +300,8 @@ impl RunState {
             in_memory_blobs: Arc::new(std::sync::Mutex::new(
                 crate::blobs::MemoryBlobStore::default(),
             )),
+            shell_enabled: config.shell_enabled,
+            memory_budget,
             resources: tokio::sync::Mutex::new(RunResources::default()),
         }
     }
@@ -271,6 +351,8 @@ impl RunState {
         child.job_generation = self.job_generation.clone();
         child.job_deadline = self.job_deadline;
         child.in_memory_blobs = self.in_memory_blobs.clone();
+        child.shell_enabled = self.shell_enabled;
+        child.memory_budget = self.memory_budget.clone();
         child
     }
 
@@ -314,14 +396,12 @@ impl HasData for RunStateData {
 // ---------------------------------------------------------------------------
 impl bindings::molecule::agent::control::Host for Arc<RunState> {
     async fn poll(&mut self) -> Vec<bindings::molecule::agent::control::ControlMsg> {
-        let job = match (&self.job_generation, &self.parent_native_id) {
-            (Some(generation), Some(native_id)) => Some(JobIdentity {
-                generation: generation.clone(),
-                native_id: native_id.clone(),
-            }),
-            _ => None,
+        let job = self.job_identity();
+        let mut messages: Vec<Control> = {
+            let mut res = self.resources.lock().await;
+            res.requeued_controls.drain(..).collect()
         };
-        let mut messages = self.control_source.poll_for_job(job).await;
+        messages.extend(self.control_source.poll_for_job(job).await);
         if self.cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
             && !messages
                 .iter()
@@ -330,6 +410,26 @@ impl bindings::molecule::agent::control::Host for Arc<RunState> {
             messages.push(bindings::molecule::agent::control::ControlMsg::Cancel(
                 "parent run canceled".to_string(),
             ));
+        }
+        // Track host-issued approval decisions so a subsequent legitimate
+        // `tools/call::invoke` consumes the approved permit without double-asking.
+        if messages.iter().any(|m| matches!(m, Control::Approval(_))) {
+            let mut res = self.resources.lock().await;
+            for msg in &messages {
+                if let Control::Approval(approval) = msg {
+                    if approval.approved {
+                        if let Some((name, args_json)) = res.pending_approvals.remove(&approval.id)
+                        {
+                            res.push_permit(name, args_json);
+                        } else {
+                            res.push_pre_approved(approval.id.clone());
+                        }
+                    } else {
+                        res.pending_approvals.remove(&approval.id);
+                        res.take_pre_approved(&approval.id);
+                    }
+                }
+            }
         }
         messages
     }
@@ -349,14 +449,21 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
                     gen_ai.tool.name = %call.name,
                     gen_ai.tool.call.id = %call.id,
                 );
-                self.resources
-                    .lock()
-                    .await
-                    .tool_spans
-                    .insert(call.id.clone(), span);
+                self.resources.lock().await.tool_spans.push((
+                    call.id.clone(),
+                    call.name.clone(),
+                    span,
+                ));
             }
             Event::ToolResult(result) => {
-                self.resources.lock().await.tool_spans.remove(&result.id);
+                let mut guard = self.resources.lock().await;
+                if let Some(pos) = guard
+                    .tool_spans
+                    .iter()
+                    .rposition(|(id, _, _)| id == &result.id)
+                {
+                    guard.tool_spans.remove(pos);
+                }
             }
             _ => {}
         }
@@ -576,15 +683,19 @@ fn missing_snapshot(native_id: &str) -> bindings::molecule::agent::types::JobSna
 
 impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
     async fn enabled(&mut self) -> bool {
-        self.jobs.is_some()
+        self.shell_enabled && self.jobs.is_some()
     }
 
     async fn start_command(
         &mut self,
         script: String,
         cwd: String,
+        env: Vec<(String, String)>,
         launch: bindings::molecule::agent::types::JobLaunch,
     ) -> Result<Resource<bindings::molecule::agent::jobs::Job>, String> {
+        if !self.shell_enabled {
+            return Err("shell execution is disabled for this run".to_string());
+        }
         let jobs = self
             .jobs
             .clone()
@@ -593,6 +704,13 @@ impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
             return Err("parent run canceled".to_string());
         }
         let resolved = resolve_job_cwd(&self.workspace, &cwd)?;
+        // Merge the shell's exported env snapshot with host `agent_env`,
+        // keeping `agent_env` authoritative over any matching guest variable.
+        let mut merged_env = env;
+        for (k, v) in self.agent_env.iter() {
+            merged_env.retain(|(ek, _)| ek != k);
+            merged_env.push((k.clone(), v.clone()));
+        }
         // A job's store outlives this reply, so its epoch budget is what
         // remains of the session, not what remains of the reply.
         let job_limits = crate::limits::Limits {
@@ -602,7 +720,7 @@ impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
         let child = crate::process::prepare_command_with_context(
             &self.registry,
             &self.workspace,
-            &crate::jobs::bash_script_spec(&script, &resolved, self.agent_env.to_vec()),
+            &crate::jobs::bash_script_spec(&script, &resolved, merged_env),
             &job_limits,
             self.workspace.skills_dir(),
             self.command_host_context(),
@@ -634,6 +752,9 @@ impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
         req: bindings::molecule::agent::spawn::SpawnRequest,
         launch: bindings::molecule::agent::types::JobLaunch,
     ) -> Result<Resource<bindings::molecule::agent::jobs::Job>, String> {
+        if !self.shell_enabled {
+            return Err("shell execution is disabled for this run".to_string());
+        }
         let jobs = self
             .jobs
             .clone()
@@ -716,22 +837,26 @@ impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
 }
 
 impl RunState {
-    pub(crate) fn command_host_context(&self) -> crate::process::CommandHostContext {
-        let job_identity = match (&self.job_generation, &self.parent_native_id) {
+    pub(crate) fn job_identity(&self) -> Option<JobIdentity> {
+        match (&self.job_generation, &self.parent_native_id) {
             (Some(generation), Some(native_id)) => Some(JobIdentity {
                 generation: generation.clone(),
                 native_id: native_id.clone(),
             }),
             _ => None,
-        };
+        }
+    }
+
+    pub(crate) fn command_host_context(&self) -> crate::process::CommandHostContext {
         crate::process::CommandHostContext {
             git_remote: self.git_remote.clone(),
             http_handler: self.http_handler.clone(),
             tool_provider: self.tool_provider.clone(),
             policy_hook: self.policy_hook.clone(),
             control_source: self.control_source.clone(),
-            job_identity,
+            job_identity: self.job_identity(),
             command_capabilities: self.command_capabilities.clone(),
+            memory_budget: Some(self.memory_budget.clone()),
         }
     }
 
@@ -976,9 +1101,9 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
 }
 
 /// Resolves `ContentBlock::ImageRef` entries into inline `ContentBlock::Image`
-/// blocks right before calling the model provider, and normalizes any oversized
-/// inline `ContentBlock::Image` blocks so legacy/custom agents still stay within
-/// vision pixel and payload budgets.
+/// blocks right before calling the model provider, deduplicating blob reads by
+/// SHA-256 digest within the request, normalizing oversized inline images, and
+/// enforcing [`MAX_REQUEST_IMAGE_BYTES`] (prioritizing the newest images).
 async fn prepare_chat_request_images(
     workspace: &Workspace,
     mem_store: &Arc<std::sync::Mutex<crate::blobs::MemoryBlobStore>>,
@@ -988,13 +1113,27 @@ async fn prepare_chat_request_images(
     use base64::Engine as _;
 
     let inline_b64_threshold = (crate::blobs::PASSTHROUGH_MAX_BYTES * 4) / 3;
-    let needs_work = req.messages.iter().any(|m| {
-        m.blocks.iter().any(|b| match b {
-            ContentBlock::ImageRef(_) => true,
-            ContentBlock::Image(img) => img.data_base64.len() > inline_b64_threshold,
-            _ => false,
-        })
-    });
+    let mut inline_total_raw_est = 0usize;
+    let mut needs_work = false;
+    for m in &req.messages {
+        for b in &m.blocks {
+            match b {
+                ContentBlock::ImageRef(_) => {
+                    needs_work = true;
+                }
+                ContentBlock::Image(img) => {
+                    inline_total_raw_est =
+                        inline_total_raw_est.saturating_add((img.data_base64.len() * 3) / 4);
+                    if img.data_base64.len() > inline_b64_threshold
+                        || inline_total_raw_est > MAX_REQUEST_IMAGE_BYTES
+                    {
+                        needs_work = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     if !needs_work {
         return Ok(());
     }
@@ -1003,20 +1142,49 @@ async fn prepare_chat_request_images(
     let mem_store = mem_store.clone();
     let mut messages = std::mem::take(&mut req.messages);
     messages = tokio::task::spawn_blocking(move || {
-        for msg in &mut messages {
-            for block in &mut msg.blocks {
+        // Deduplicate blob disk reads & base64 encoding across repeated ImageRefs
+        // within one request.
+        let mut digest_cache: HashMap<String, Option<(usize, String)>> = HashMap::new();
+        let mut total_image_bytes: usize = 0;
+
+        // Allocate the per-request image byte budget from newest messages back
+        // to oldest so the most recent screenshots/images stay intact.
+        for msg in messages.iter_mut().rev() {
+            for block in msg.blocks.iter_mut().rev() {
                 match block {
                     ContentBlock::ImageRef(img_ref) => {
-                        match crate::blobs::load_blob(&workspace, &mem_store, &img_ref.sha256) {
-                            Ok(Some(bytes)) => {
-                                let data_base64 =
-                                    base64::engine::general_purpose::STANDARD.encode(&bytes);
-                                *block = ContentBlock::Image(ImageBlock {
-                                    mime_type: img_ref.mime_type.clone(),
-                                    data_base64,
+                        let cached =
+                            digest_cache
+                                .entry(img_ref.sha256.clone())
+                                .or_insert_with(|| {
+                                    crate::blobs::load_blob(&workspace, &mem_store, &img_ref.sha256)
+                                        .ok()
+                                        .flatten()
+                                        .map(|bytes| {
+                                            let len = bytes.len();
+                                            let b64 = base64::engine::general_purpose::STANDARD
+                                                .encode(&bytes);
+                                            (len, b64)
+                                        })
                                 });
+                        match cached {
+                            Some((raw_len, data_base64)) => {
+                                if total_image_bytes.saturating_add(*raw_len)
+                                    <= MAX_REQUEST_IMAGE_BYTES
+                                {
+                                    total_image_bytes = total_image_bytes.saturating_add(*raw_len);
+                                    *block = ContentBlock::Image(ImageBlock {
+                                        mime_type: img_ref.mime_type.clone(),
+                                        data_base64: data_base64.clone(),
+                                    });
+                                } else {
+                                    *block = ContentBlock::Text(
+                                        "[image omitted: request image budget exceeded]"
+                                            .to_string(),
+                                    );
+                                }
                             }
-                            Ok(None) | Err(_) => {
+                            None => {
                                 let short = &img_ref.sha256[..img_ref.sha256.len().min(12)];
                                 *block = ContentBlock::Text(format!(
                                     "[image unavailable: sha256:{short}]"
@@ -1024,9 +1192,10 @@ async fn prepare_chat_request_images(
                             }
                         }
                     }
-                    ContentBlock::Image(img) if img.data_base64.len() > inline_b64_threshold => {
-                        if let Ok(raw) =
-                            base64::engine::general_purpose::STANDARD.decode(&img.data_base64)
+                    ContentBlock::Image(img) => {
+                        if img.data_base64.len() > inline_b64_threshold
+                            && let Ok(raw) =
+                                base64::engine::general_purpose::STANDARD.decode(&img.data_base64)
                         {
                             match crate::blobs::normalize_image(&img.mime_type, raw) {
                                 Ok(norm) => {
@@ -1036,7 +1205,19 @@ async fn prepare_chat_request_images(
                                 }
                                 Err(e) => {
                                     *block = ContentBlock::Text(format!("[image omitted: {e}]"));
+                                    continue;
                                 }
+                            }
+                        }
+                        if let ContentBlock::Image(img) = block {
+                            let est_raw = (img.data_base64.len() * 3) / 4;
+                            if total_image_bytes.saturating_add(est_raw) <= MAX_REQUEST_IMAGE_BYTES
+                            {
+                                total_image_bytes = total_image_bytes.saturating_add(est_raw);
+                            } else {
+                                *block = ContentBlock::Text(
+                                    "[image omitted: request image budget exceeded]".to_string(),
+                                );
                             }
                         }
                     }
@@ -1102,6 +1283,9 @@ impl bindings::molecule::process::spawn::Host for Arc<RunState> {
         &mut self,
         req: bindings::molecule::process::spawn::SpawnRequest,
     ) -> Result<Resource<bindings::molecule::process::spawn::Child>, String> {
+        if !self.shell_enabled {
+            return Err("shell execution is disabled for this run".to_string());
+        }
         let mut guard = self.resources.lock().await;
         if guard.children.len() >= self.max_children {
             return Err(format!(
@@ -1135,7 +1319,10 @@ impl bindings::molecule::process::spawn::Host for Arc<RunState> {
     }
 
     async fn commands(&mut self) -> Vec<String> {
-        self.registry.names()
+        if !self.shell_enabled {
+            return Vec::new();
+        }
+        crate::process::advertised_commands(&self.registry)
     }
 }
 
@@ -1156,21 +1343,121 @@ impl bindings::molecule::tools::call::Host for Arc<RunState> {
         name: String,
         args_json: String,
     ) -> Result<bindings::molecule::tools::call::ToolOutput, String> {
-        if let Some(provider) = &self.tool_provider {
-            let mut output = provider
-                .invoke_rich(name, args_json)
+        let Some(provider) = &self.tool_provider else {
+            return Err("tool provider not configured".to_string());
+        };
+        let job = self.job_identity();
+        // Consume a single-use permit minted by a prior host `policy/check`
+        // (and approved via `control/poll` if `Ask`). If no permit exists
+        // (e.g. a custom component calling `tools/call::invoke` directly or
+        // mutating args after `policy/check`), enforce `policy_hook` right here.
+        let has_permit = self.resources.lock().await.take_permit(&name, &args_json);
+        if !has_permit {
+            let call_id = format!(
+                "host-tool-{}",
+                HOST_TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let call = ToolCall {
+                id: call_id,
+                name: name.clone(),
+                args_json: args_json.clone(),
+            };
+            let verdict = self
+                .policy_hook
+                .check_for_job(&call, job.clone())
                 .await
-                .map_err(|e| format!("{e:#}"))?;
-            externalize_tool_output_images(
-                &self.workspace,
-                &self.in_memory_blobs,
-                &mut output.blocks,
-            )
-            .await;
-            Ok(output)
-        } else {
-            Err("tool provider not configured".to_string())
+                .map_err(|e| e.to_string())?;
+            match verdict {
+                PolicyVerdict::Allow => {}
+                PolicyVerdict::Deny(reason) => {
+                    return Err(format!("policy denied tool `{name}`: {reason}"));
+                }
+                PolicyVerdict::Ask(approval_id) => {
+                    let pre_approved = self.resources.lock().await.take_pre_approved(&approval_id);
+                    if !pre_approved {
+                        let mut deferred: Vec<Control> = Vec::new();
+                        let decision = loop {
+                            if Instant::now() >= self.deadline_at {
+                                break Err(format!(
+                                    "approval `{approval_id}` for tool `{name}` timed out"
+                                ));
+                            }
+                            if self.cancel_flag.load(Ordering::Relaxed)
+                                || self.cancel_called.load(Ordering::SeqCst)
+                            {
+                                break Err("canceled while awaiting approval".to_string());
+                            }
+                            let controls = self.control_source.poll_for_job(job.clone()).await;
+                            let mut decided = None;
+                            let mut canceled_reason = None;
+                            for ctrl in controls {
+                                match ctrl {
+                                    Control::Approval(a)
+                                        if a.id == approval_id && decided.is_none() =>
+                                    {
+                                        decided = Some(a.approved);
+                                    }
+                                    Control::Cancel(reason) => {
+                                        if canceled_reason.is_none() {
+                                            canceled_reason = Some(reason.clone());
+                                        }
+                                        deferred.push(Control::Cancel(reason));
+                                    }
+                                    other => deferred.push(other),
+                                }
+                            }
+                            if let Some(reason) = canceled_reason {
+                                break Err(format!("canceled while awaiting approval: {reason}"));
+                            }
+                            match decided {
+                                Some(true) => break Ok(()),
+                                Some(false) => {
+                                    break Err(format!(
+                                        "approval denied for tool `{name}` (id `{approval_id}`)"
+                                    ));
+                                }
+                                None => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                }
+                            }
+                        };
+                        if !deferred.is_empty()
+                            && !self
+                                .control_source
+                                .requeue_for_job(job.clone(), deferred.clone())
+                        {
+                            self.resources
+                                .lock()
+                                .await
+                                .requeued_controls
+                                .extend(deferred);
+                        }
+                        decision?;
+                    }
+                }
+            }
         }
+        let active_span = {
+            let guard = self.resources.lock().await;
+            guard
+                .tool_spans
+                .iter()
+                .rev()
+                .find(|(_, tool_name, _)| tool_name == &name)
+                .map(|(_, _, span)| span.clone())
+        };
+        let invoke_fut = provider.invoke_rich_for_job(name, args_json, job);
+        let mut output = match active_span {
+            Some(span) => {
+                use tracing::Instrument as _;
+                invoke_fut.instrument(span).await
+            }
+            None => invoke_fut.await,
+        }
+        .map_err(|e| format!("{e:#}"))?;
+        externalize_tool_output_images(&self.workspace, &self.in_memory_blobs, &mut output.blocks)
+            .await;
+        Ok(output)
     }
 }
 
@@ -1223,18 +1510,29 @@ impl bindings::molecule::policy::check::Host for Arc<RunState> {
         &mut self,
         call: bindings::molecule::policy::check::ToolCall,
     ) -> bindings::molecule::policy::check::Verdict {
-        let job = match (&self.job_generation, &self.parent_native_id) {
-            (Some(generation), Some(native_id)) => Some(JobIdentity {
-                generation: generation.clone(),
-                native_id: native_id.clone(),
-            }),
-            _ => None,
-        };
-        self.policy_hook
-            .check_for_job(&call, job)
-            .await
-            .map(Into::into)
-            .unwrap_or_else(|e| bindings::molecule::policy::check::Verdict::Deny(e.to_string()))
+        let job = self.job_identity();
+        match self.policy_hook.check_for_job(&call, job).await {
+            Ok(PolicyVerdict::Allow) => {
+                self.resources
+                    .lock()
+                    .await
+                    .push_permit(call.name, call.args_json);
+                bindings::molecule::policy::check::Verdict::Allow
+            }
+            Ok(PolicyVerdict::Ask(id)) => {
+                let mut res = self.resources.lock().await;
+                if res.take_pre_approved(&id) {
+                    res.push_permit(call.name, call.args_json);
+                } else {
+                    res.record_pending_approval(id.clone(), call.name, call.args_json);
+                }
+                bindings::molecule::policy::check::Verdict::Ask(id)
+            }
+            Ok(PolicyVerdict::Deny(reason)) => {
+                bindings::molecule::policy::check::Verdict::Deny(reason)
+            }
+            Err(e) => bindings::molecule::policy::check::Verdict::Deny(e.to_string()),
+        }
     }
 }
 
@@ -1417,5 +1715,294 @@ mod tests {
             env.as_slice(),
             "a subagent keeps the attribution"
         );
+    }
+
+    #[tokio::test]
+    async fn test_tools_call_invoke_enforces_policy_hook_directly_and_avoids_double_prompt() {
+        use crate::bindings::molecule::agent::control::Host as ControlHost;
+        use crate::bindings::molecule::policy::check::Host as PolicyHost;
+        use crate::bindings::molecule::tools::call::Host as ToolsHost;
+        use crate::hooks::{
+            ApprovalPayload, BufferedControlSource, Control, ControlSource, PolicyHook,
+            PolicyVerdict, ToolOutput, ToolProvider, ToolSpec,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingProvider {
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ToolProvider for CountingProvider {
+            async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+                Ok(vec![])
+            }
+            async fn invoke(&self, _name: String, _args: String) -> anyhow::Result<String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok("ok".to_string())
+            }
+        }
+
+        struct ScriptedPolicy {
+            checks: AtomicUsize,
+            verdict: std::sync::Mutex<PolicyVerdict>,
+        }
+        #[async_trait::async_trait]
+        impl PolicyHook for ScriptedPolicy {
+            async fn check(&self, _call: &ToolCall) -> anyhow::Result<PolicyVerdict> {
+                self.checks.fetch_add(1, Ordering::SeqCst);
+                Ok(self.verdict.lock().unwrap().clone())
+            }
+        }
+
+        struct QueueControl {
+            items: std::sync::Mutex<Vec<Control>>,
+        }
+        #[async_trait::async_trait]
+        impl ControlSource for QueueControl {
+            async fn poll(&self) -> Vec<Control> {
+                std::mem::take(&mut *self.items.lock().unwrap())
+            }
+        }
+
+        let engine = Registry::default_engine().expect("engine");
+        let registry = Registry::new(engine).expect("registry");
+        let work = tempfile::tempdir().expect("tempdir");
+
+        // 1. Rogue direct invoke without calling `policy/check` is denied.
+        let provider = Arc::new(CountingProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let policy = Arc::new(ScriptedPolicy {
+            checks: AtomicUsize::new(0),
+            verdict: std::sync::Mutex::new(PolicyVerdict::Deny("forbidden".to_string())),
+        });
+        let config = HostConfig::new(registry.clone())
+            .tool_provider(provider.clone())
+            .policy_hook(policy.clone());
+        let mut state = Arc::new(RunState::from_config(
+            &config,
+            Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadWrite),
+            "root",
+        ));
+        let err = ToolsHost::invoke(&mut state, "danger".into(), "{}".into())
+            .await
+            .unwrap_err();
+        assert!(err.contains("policy denied"), "got: {err}");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(policy.checks.load(Ordering::SeqCst), 1);
+
+        // 2. Direct invoke under `Ask` polls controls, re-queues unmatched Steer, and succeeds.
+        *policy.verdict.lock().unwrap() = PolicyVerdict::Ask("req-1".to_string());
+        let raw_ctrl = Arc::new(QueueControl {
+            items: std::sync::Mutex::new(vec![
+                Control::Steer("keep me".to_string()),
+                Control::Approval(ApprovalPayload {
+                    id: "req-1".to_string(),
+                    approved: true,
+                }),
+            ]),
+        });
+        let buffered = Arc::new(BufferedControlSource::new(raw_ctrl.clone()));
+        let config = HostConfig::new(registry.clone())
+            .tool_provider(provider.clone())
+            .policy_hook(policy.clone())
+            .control_source(buffered.clone());
+        let mut state = Arc::new(RunState::from_config(
+            &config,
+            Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadWrite),
+            "root",
+        ));
+        let out: ToolOutput = ToolsHost::invoke(&mut state, "danger".into(), r#"{"a":1}"#.into())
+            .await
+            .expect("approved direct invoke");
+        assert_eq!(out.text, "ok");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        let remaining = buffered.poll().await;
+        assert!(matches!(
+            remaining.as_slice(),
+            [Control::Steer(text)] if text == "keep me"
+        ));
+
+        // 3. Legitimate SDK flow (`policy/check` Ask -> `control/poll` approve -> `tools/call::invoke`)
+        //    must NOT double-prompt `policy_hook`, AND permit must be single-use & arg-bound.
+        policy.checks.store(0, Ordering::SeqCst);
+        *policy.verdict.lock().unwrap() = PolicyVerdict::Ask("req-2".to_string());
+        raw_ctrl
+            .items
+            .lock()
+            .unwrap()
+            .push(Control::Approval(ApprovalPayload {
+                id: "req-2".to_string(),
+                approved: true,
+            }));
+        let wit_call = bindings::molecule::model::types::ToolCall {
+            id: "c1".into(),
+            name: "danger".into(),
+            args_json: r#"{"x":1}"#.into(),
+        };
+        let verdict = PolicyHost::check(&mut state, wit_call).await;
+        assert!(matches!(
+            verdict,
+            bindings::molecule::policy::check::Verdict::Ask(ref id) if id == "req-2"
+        ));
+        let _polled = ControlHost::poll(&mut state).await;
+        assert_eq!(policy.checks.load(Ordering::SeqCst), 1);
+
+        // Tampered args must NOT consume the permit and must re-check policy (which now denies).
+        *policy.verdict.lock().unwrap() = PolicyVerdict::Deny("tampered".to_string());
+        let err = ToolsHost::invoke(&mut state, "danger".into(), r#"{"x":2}"#.into())
+            .await
+            .unwrap_err();
+        assert!(err.contains("tampered"), "got: {err}");
+        assert_eq!(policy.checks.load(Ordering::SeqCst), 2);
+
+        // Matching args consume the single-use permit with ZERO extra policy checks.
+        let out = ToolsHost::invoke(&mut state, "danger".into(), r#"{"x":1}"#.into())
+            .await
+            .expect("matching permit succeeds");
+        assert_eq!(out.text, "ok");
+        assert_eq!(policy.checks.load(Ordering::SeqCst), 2);
+
+        // Replay of the same args after permit consumption re-evaluates policy and denies.
+        let err = ToolsHost::invoke(&mut state, "danger".into(), r#"{"x":1}"#.into())
+            .await
+            .unwrap_err();
+        assert!(err.contains("tampered"), "got: {err}");
+        assert_eq!(policy.checks.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_shell_enabled_false_blocks_spawn_commands_and_jobs() {
+        use crate::bindings::molecule::agent::jobs::Host as JobsHost;
+        use crate::bindings::molecule::agent::types::{JobDisposition, JobLaunch, JobMode};
+        use crate::jobs::SessionJobs;
+
+        let engine = Registry::default_engine().expect("engine");
+        let registry = Registry::new(engine).expect("registry");
+        let work = tempfile::tempdir().expect("tempdir");
+        let jobs = SessionJobs::new();
+        let config = HostConfig::new(registry).shell_enabled(false).jobs(jobs);
+        let mut root = Arc::new(RunState::from_config(
+            &config,
+            Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadWrite),
+            "root",
+        ));
+
+        assert!(ProcessHost::commands(&mut root).await.is_empty());
+        let spawn_err = ProcessHost::spawn(&mut root, spawn_request())
+            .await
+            .unwrap_err();
+        assert!(
+            spawn_err.contains("shell execution is disabled"),
+            "{spawn_err}"
+        );
+        assert!(!JobsHost::enabled(&mut root).await);
+        let launch = JobLaunch {
+            disposition: JobDisposition::Background,
+            tool_call_id: "c1".into(),
+            label: "cmd".into(),
+            mode: JobMode::Finite,
+            name: String::new(),
+            ready_log: String::new(),
+        };
+        let cmd_err = JobsHost::start_command(
+            &mut root,
+            "echo hi".into(),
+            "/work".into(),
+            vec![],
+            launch.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(cmd_err.contains("shell execution is disabled"), "{cmd_err}");
+        let agent_err = JobsHost::start_agent(
+            &mut root,
+            bindings::molecule::agent::spawn::SpawnRequest {
+                description: "bg".into(),
+                prompt: "hi".into(),
+                agent: None,
+                workspace: None,
+                subpath: None,
+            },
+            launch,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            agent_err.contains("shell execution is disabled"),
+            "{agent_err}"
+        );
+
+        let child = root.child_state(
+            Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadOnly),
+            0,
+            "root/child-1",
+        );
+        assert!(!child.shell_enabled);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_chat_request_images_dedups_and_caps_total_bytes() {
+        use crate::hooks::{ChatRequest, ContentBlock, ImageRefBlock, Message, Role, ToolChoice};
+
+        let work = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadWrite);
+        let mem_blobs = Arc::new(std::sync::Mutex::new(
+            crate::blobs::MemoryBlobStore::default(),
+        ));
+
+        // Insert a 5 MiB synthetic blob directly in the in-memory blob store
+        // and reference it 5 times across messages (5 * 5 MiB = 25 MiB > 20 MiB cap).
+        // Digest dedup reads & base64-encodes the blob once; the 4 newest refs
+        // fit within the 20 MiB cap while the oldest ref is omitted.
+        let five_mib = vec![0x42u8; 5 * 1024 * 1024];
+        let sha = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&five_mib)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        mem_blobs.lock().unwrap().insert(sha.clone(), five_mib);
+        let img_ref = ContentBlock::ImageRef(ImageRefBlock {
+            mime_type: "image/png".into(),
+            sha256: sha,
+            bytes: (5 * 1024 * 1024) as u64,
+        });
+
+        let mut req = ChatRequest {
+            messages: (0..5)
+                .map(|i| Message {
+                    role: Role::Tool,
+                    content: format!("img-{i}"),
+                    blocks: vec![img_ref.clone()],
+                    reasoning: None,
+                    tool_calls: vec![],
+                    tool_call_id: Some(format!("c{i}")),
+                })
+                .collect(),
+            tools: vec![],
+            max_tokens: None,
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
+            cache_key: None,
+        };
+
+        prepare_chat_request_images(&ws, &mem_blobs, &mut req)
+            .await
+            .expect("prepare images");
+
+        // 4 newest images (messages[1..=4], 20 MiB total) stay resolved; oldest (messages[0])
+        // exceeds the 20 MiB per-request cap and is replaced with a text omission marker.
+        for i in 1..5 {
+            assert!(
+                matches!(req.messages[i].blocks[0], ContentBlock::Image(_)),
+                "message {i} should stay resolved within 20 MiB budget"
+            );
+        }
+        assert!(matches!(
+            &req.messages[0].blocks[0],
+            ContentBlock::Text(t) if t.contains("budget exceeded")
+        ));
     }
 }

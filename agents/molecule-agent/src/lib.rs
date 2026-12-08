@@ -72,7 +72,8 @@ mod component {
                 None => None,
             };
             let system = system_prompt_with_skills(&req.config.system_prompt);
-            let has_jobs = self::molecule::agent::jobs::enabled();
+            let shell_enabled = req.config.shell_enabled;
+            let has_jobs = shell_enabled && self::molecule::agent::jobs::enabled();
             // One `molecule:tools/call.list` per run: it is a host round trip
             // (for MCP, one per server), so both the model's tool specs and the
             // embedder name set below derive from this single result.
@@ -80,6 +81,7 @@ mod component {
             let embedder: Vec<String> = embedder_specs.iter().map(|t| t.name.clone()).collect();
             let tools = tool_specs(
                 req.config.action_space,
+                shell_enabled,
                 req.config.plan,
                 req.config.limits.spawn_depth_remaining,
                 has_jobs,
@@ -110,7 +112,8 @@ mod component {
                 ::molecule::tools::Builtins::bash_only(workspace(), std::sync::Arc::new(WitHost))
             } else {
                 ::molecule::tools::Builtins::new(workspace(), std::sync::Arc::new(WitHost))
-            };
+            }
+            .with_shell_enabled(shell_enabled);
             let builtins = if has_jobs {
                 builtins.with_jobs(std::sync::Arc::new(WitJobs))
             } else {
@@ -121,6 +124,7 @@ mod component {
                 builtins,
                 embedder,
                 spawn_depth_remaining: req.config.limits.spawn_depth_remaining,
+                shell_enabled,
                 has_jobs,
             };
 
@@ -304,7 +308,7 @@ mod component {
             let stream = chat::complete(&chat::ChatRequest {
                 messages,
                 tools: Vec::new(),
-                max_tokens: Some(1024),
+                max_tokens: Some(::molecule::compaction::SUMMARY_MAX_TOKENS),
                 tool_choice: chat::ToolChoice::None,
                 reasoning_effort: None,
                 cache_key: self.cache_key.clone(),
@@ -493,14 +497,19 @@ mod component {
     /// plan is enabled, since the loop refuses it otherwise.
     fn tool_specs(
         action_space: ActionSpace,
+        shell_enabled: bool,
         plan_enabled: bool,
         spawn_depth_remaining: u32,
         has_jobs: bool,
         embedder_specs: Vec<model_types::ToolSpec>,
     ) -> Vec<model_types::ToolSpec> {
         let bash_only = matches!(action_space, ActionSpace::Bash);
-        let mut names = ::molecule::tools::advertised_names(bash_only, spawn_depth_remaining);
-        if has_jobs {
+        let mut names = ::molecule::tools::advertised_names_for(
+            bash_only,
+            shell_enabled,
+            spawn_depth_remaining,
+        );
+        if shell_enabled && has_jobs {
             names.push(::molecule::tools::JOBS);
         }
         if plan_enabled {
@@ -615,6 +624,33 @@ mod component {
             >,
         > {
             Box::pin(async move {
+                let mut out = ::molecule::bash::SpawnOutput::default();
+                let mut on_chunk = |chunk: ::molecule::bash::StreamChunk<'_>| match chunk {
+                    ::molecule::bash::StreamChunk::Stdout(bytes) => {
+                        out.stdout.extend_from_slice(bytes);
+                    }
+                    ::molecule::bash::StreamChunk::Stderr(bytes) => {
+                        out.stderr.extend_from_slice(bytes);
+                    }
+                };
+                out.exit_code = self
+                    .spawn_streamed(name, args, env, cwd, stdin, &mut on_chunk)
+                    .await?;
+                Ok(out)
+            })
+        }
+
+        fn spawn_streamed<'a>(
+            &'a self,
+            name: &'a str,
+            args: Vec<String>,
+            env: Vec<(String, String)>,
+            cwd: String,
+            stdin: Vec<u8>,
+            on_chunk: &'a mut (dyn FnMut(::molecule::bash::StreamChunk<'_>) + Send),
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i32, String>> + Send + 'a>>
+        {
+            Box::pin(async move {
                 let child = self::molecule::process::spawn::spawn(
                     &self::molecule::process::spawn::SpawnRequest {
                         name: name.to_string(),
@@ -624,19 +660,17 @@ mod component {
                         stdin,
                     },
                 )?;
-                let mut out = ::molecule::bash::SpawnOutput::default();
                 while let Some(chunk) = child.read() {
                     match chunk {
                         self::molecule::process::spawn::OutputChunk::Stdout(bytes) => {
-                            out.stdout.extend(bytes)
+                            on_chunk(::molecule::bash::StreamChunk::Stdout(&bytes));
                         }
                         self::molecule::process::spawn::OutputChunk::Stderr(bytes) => {
-                            out.stderr.extend(bytes)
+                            on_chunk(::molecule::bash::StreamChunk::Stderr(&bytes));
                         }
                     }
                 }
-                out.exit_code = child.wait();
-                Ok(out)
+                Ok(child.wait())
             })
         }
     }
@@ -692,6 +726,7 @@ mod component {
                 let job = self::molecule::agent::jobs::start_command(
                     &script.script,
                     &script.cwd,
+                    &script.env,
                     &self::molecule::agent::types::JobLaunch {
                         disposition: match script.disposition {
                             ::molecule::bash::ScriptDisposition::Foreground => {
@@ -815,6 +850,7 @@ mod component {
         builtins: ::molecule::tools::Builtins,
         embedder: Vec<String>,
         spawn_depth_remaining: u32,
+        shell_enabled: bool,
         has_jobs: bool,
     }
 
@@ -822,11 +858,14 @@ mod component {
         /// Every name the loop may run, which is wider than the advertised set in
         /// the bash space: a `read_file` or `grep` call there is accepted too.
         fn specs(&self) -> Vec<String> {
-            let mut names: Vec<String> =
-                ::molecule::tools::accepted_names_with_jobs(self.bash_only(), self.has_jobs)
-                    .iter()
-                    .map(|n| n.to_string())
-                    .collect();
+            let mut names: Vec<String> = ::molecule::tools::accepted_names_with_jobs_for(
+                self.bash_only(),
+                self.shell_enabled,
+                self.has_jobs,
+            )
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
             if self.spawn_depth_remaining > 0 {
                 names.push(::molecule::task::TASK.to_string());
             }
@@ -887,6 +926,23 @@ mod component {
 
         fn invoke_group(&mut self, calls: &[ToolCall]) -> Vec<(String, bool)> {
             ::molecule::task::fan_out(&mut WitSubagents, calls)
+        }
+
+        fn restore_session_state(
+            &mut self,
+            read_ledger: &std::collections::BTreeMap<String, u64>,
+            seen_agents_md: &[String],
+        ) {
+            self.builtins
+                .restore_session_state(read_ledger, seen_agents_md);
+        }
+
+        fn export_read_ledger(&self) -> Option<std::collections::BTreeMap<String, u64>> {
+            Some(self.builtins.export_read_ledger())
+        }
+
+        fn export_seen_agents_md(&self) -> Option<Vec<String>> {
+            Some(self.builtins.export_seen_agents_md())
         }
     }
 

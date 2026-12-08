@@ -1,8 +1,9 @@
-use crate::limits::Limits;
+use crate::limits::{Limits, SharedMemoryBudget};
 use crate::registry::Registry;
 use async_trait::async_trait;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // Re-export WIT types used by hooks
 pub use crate::bindings::molecule::agent::types::{
@@ -69,6 +70,17 @@ pub trait ToolProvider: Send + Sync {
             is_error: false,
         })
     }
+
+    /// Rich invocation carrying the owning background job identity, when the
+    /// tool call runs inside a session job. Defaults to [`ToolProvider::invoke_rich`].
+    async fn invoke_rich_for_job(
+        &self,
+        name: String,
+        args_json: String,
+        _job: Option<JobIdentity>,
+    ) -> anyhow::Result<ToolOutput> {
+        self.invoke_rich(name, args_json).await
+    }
 }
 
 /// Per-command host capability gating. Every capability defaults to `false` so
@@ -106,7 +118,7 @@ impl CommandCapabilities {
 /// A background job's engine identity at the time one of its tool calls runs.
 /// The host supplies it only when the call executes inside a session job, so
 /// policy can park or audit work under the job that owns it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct JobIdentity {
     pub generation: String,
     pub native_id: String,
@@ -168,6 +180,65 @@ pub trait ControlSource: Send + Sync {
     async fn poll_for_job(&self, job: Option<JobIdentity>) -> Vec<Control> {
         let _ = job;
         self.poll().await
+    }
+
+    /// Re-queue unmatched controls polled while awaiting a specific approval
+    /// (such as `Control::Steer` or sibling `Control::Approval` messages) so
+    /// the next poll receives them in order. Returns `true` if accepted.
+    fn requeue_for_job(&self, _job: Option<JobIdentity>, _controls: Vec<Control>) -> bool {
+        false
+    }
+}
+
+/// Wrapper around any [`ControlSource`] that supports synchronous re-queuing
+/// of unmatched control messages (keyed by [`JobIdentity`]).
+pub struct BufferedControlSource {
+    inner: Arc<dyn ControlSource>,
+    requeued: Mutex<HashMap<Option<JobIdentity>, VecDeque<Control>>>,
+}
+
+impl BufferedControlSource {
+    pub fn new(inner: Arc<dyn ControlSource>) -> Self {
+        Self {
+            inner,
+            requeued: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn drain_buffered(&self, job: &Option<JobIdentity>) -> Vec<Control> {
+        let mut guard = self
+            .requeued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .remove(job)
+            .map(|q| q.into_iter().collect())
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl ControlSource for BufferedControlSource {
+    async fn poll(&self) -> Vec<Control> {
+        self.poll_for_job(None).await
+    }
+
+    async fn poll_for_job(&self, job: Option<JobIdentity>) -> Vec<Control> {
+        let mut items = self.drain_buffered(&job);
+        items.extend(self.inner.poll_for_job(job).await);
+        items
+    }
+
+    fn requeue_for_job(&self, job: Option<JobIdentity>, controls: Vec<Control>) -> bool {
+        if controls.is_empty() {
+            return true;
+        }
+        let mut guard = self
+            .requeued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entry(job).or_default().extend(controls);
+        true
     }
 }
 
@@ -307,6 +378,13 @@ pub struct HostConfig {
     /// the session, never by the reply that launched it: with no separate
     /// deadline it would inherit the turn's and could not outlive it.
     pub job_deadline: Option<std::time::Instant>,
+    /// Whether shell command execution (`bash`, `molecule:process/spawn`,
+    /// background jobs) is permitted for this run and its subagents.
+    /// Defaults to `true`.
+    pub shell_enabled: bool,
+    /// Optional shared memory ledger bounding this workload (and optionally a
+    /// parent runner-wide pool) across the root agent, subagents, and commands.
+    pub memory_budget: Option<SharedMemoryBudget>,
 }
 
 impl HostConfig {
@@ -331,6 +409,8 @@ impl HostConfig {
             job_generation: None,
             foreground_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             job_deadline: None,
+            shell_enabled: true,
+            memory_budget: None,
         }
     }
 
@@ -458,6 +538,20 @@ impl HostConfig {
     /// must use this, not the reply deadline in [`HostConfig::limits`].
     pub fn job_deadline(mut self, deadline: std::time::Instant) -> Self {
         self.job_deadline = Some(deadline);
+        self
+    }
+
+    /// Enables or disables shell execution (`bash`, `molecule:process/spawn`,
+    /// background jobs) independently of the file tools action space.
+    pub fn shell_enabled(mut self, enabled: bool) -> Self {
+        self.shell_enabled = enabled;
+        self
+    }
+
+    /// Sets a shared workload/runner memory ledger enforced across the root
+    /// agent, subagents, and nested command components.
+    pub fn memory_budget(mut self, budget: SharedMemoryBudget) -> Self {
+        self.memory_budget = Some(budget);
         self
     }
 }

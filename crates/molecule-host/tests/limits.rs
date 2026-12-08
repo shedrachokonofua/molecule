@@ -605,6 +605,7 @@ const LOOPING_AGENT_WAT: &str = r#"
                 (field "cache-key" (option string))
                 (field "answer-repair-attempts" (option u32))
                 (field "max-identical-failures" (option u32))
+                (field "shell-enabled" bool)
             ))
             (type $u8-list (list u8))
             (type $request (record
@@ -662,6 +663,7 @@ fn dummy_run_request() -> RunRequest {
         config: AgentConfig {
             system_prompt: "prompt".to_string(),
             action_space: ActionSpace::Tools,
+            shell_enabled: true,
             limits: AgentLimits {
                 max_turns: 10,
                 deadline_ms: 10000,

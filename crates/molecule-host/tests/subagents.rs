@@ -30,6 +30,7 @@ fn request(input: &str, spawn_depth_remaining: u32) -> RunRequest {
         config: AgentConfig {
             system_prompt: "You are a careful coding agent.".to_string(),
             action_space: ActionSpace::Tools,
+            shell_enabled: true,
             limits: AgentLimits {
                 max_turns: 12,
                 deadline_ms: 600_000,
@@ -151,10 +152,8 @@ where
     M: molecule_host::hooks::ModelProvider + 'static,
 {
     let mut registry = shared_registry()?;
-    let component = registry
-        .get(AGENT)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("molecule-agent component missing"))?;
+    let bytes = agent_bytes().ok_or_else(|| anyhow::anyhow!("molecule-agent component missing"))?;
+    let component = registry.component_from_bytes(&bytes)?;
     registry.insert(alias.to_string(), component);
     let config = HostConfig::new(registry)
         .limits(Limits {

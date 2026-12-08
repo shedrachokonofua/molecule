@@ -4,7 +4,7 @@
 //! Tool errors are observations, never exceptions: every `invoke` returns a
 //! string the model sees, and only the caller decides whether a call is an error.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Results longer than this many characters are cut and a note is appended.
@@ -34,6 +34,9 @@ const CAT: &str = "cat";
 /// lists them.
 pub const TOOLS_ACTION_SPACE: &[&str] = &[BASH, READ_FILE, WRITE_FILE, EDIT_FILE, GLOB, GREP];
 
+/// Built-in tool names when the shell capability is disabled (`shell_enabled = false`).
+pub const FILES_ONLY_ACTION_SPACE: &[&str] = &[READ_FILE, WRITE_FILE, EDIT_FILE, GLOB, GREP];
+
 /// Built-in tool names advertised to the model in the `bash` action space: the
 /// shell only.
 pub const BASH_ACTION_SPACE: &[&str] = &[BASH];
@@ -43,14 +46,22 @@ pub const BASH_ACTION_SPACE: &[&str] = &[BASH];
 /// accepted: they must pass the read ledger in `Workspace`, which a shell
 /// command would bypass.
 const BASH_ACCEPTED: &[&str] = &[BASH, READ_FILE, GREP];
+const BASH_NO_SHELL_ACCEPTED: &[&str] = &[READ_FILE, GREP];
 
 /// Built-in tool names visible to the model under an action space. `update_plan`
 /// is added by the loop when the plan is enabled, not here.
 pub fn builtin_names(bash_only: bool) -> &'static [&'static str] {
-    if bash_only {
-        BASH_ACTION_SPACE
-    } else {
-        TOOLS_ACTION_SPACE
+    builtin_names_for(bash_only, true)
+}
+
+/// Built-in tool names visible to the model under an action space and shell
+/// capability setting. When `shell_enabled` is `false`, `bash` is omitted.
+pub fn builtin_names_for(bash_only: bool, shell_enabled: bool) -> &'static [&'static str] {
+    match (bash_only, shell_enabled) {
+        (true, true) => BASH_ACTION_SPACE,
+        (true, false) => &[],
+        (false, true) => TOOLS_ACTION_SPACE,
+        (false, false) => FILES_ONLY_ACTION_SPACE,
     }
 }
 
@@ -58,7 +69,17 @@ pub fn builtin_names(bash_only: bool) -> &'static [&'static str] {
 /// may still spawn subagents (`spawn-depth-remaining > 0`). This is the single
 /// gate for subagent availability: depth 0 means the model never sees the tool.
 pub fn advertised_names(bash_only: bool, spawn_depth_remaining: u32) -> Vec<&'static str> {
-    let mut names = builtin_names(bash_only).to_vec();
+    advertised_names_for(bash_only, true, spawn_depth_remaining)
+}
+
+/// The names advertised for an action space, shell capability, and remaining
+/// subagent depth.
+pub fn advertised_names_for(
+    bash_only: bool,
+    shell_enabled: bool,
+    spawn_depth_remaining: u32,
+) -> Vec<&'static str> {
+    let mut names = builtin_names_for(bash_only, shell_enabled).to_vec();
     if crate::task::task_tool_spec(spawn_depth_remaining).is_some() {
         names.push(crate::task::TASK);
     }
@@ -69,18 +90,35 @@ pub fn advertised_names(bash_only: bool, spawn_depth_remaining: u32) -> Vec<&'st
 /// than `builtin_names` for the `bash` space, where a call to `read_file` or
 /// `grep` must run rather than be refused as an unknown tool.
 pub fn accepted_names(bash_only: bool) -> &'static [&'static str] {
-    if bash_only {
-        BASH_ACCEPTED
-    } else {
-        TOOLS_ACTION_SPACE
+    accepted_names_for(bash_only, true)
+}
+
+/// Built-in tool names accepted by the dispatcher for the given action space
+/// and shell capability. When `shell_enabled` is `false`, `bash` is refused.
+pub fn accepted_names_for(bash_only: bool, shell_enabled: bool) -> &'static [&'static str] {
+    match (bash_only, shell_enabled) {
+        (true, true) => BASH_ACCEPTED,
+        (true, false) => BASH_NO_SHELL_ACCEPTED,
+        (false, true) => TOOLS_ACTION_SPACE,
+        (false, false) => FILES_ONLY_ACTION_SPACE,
     }
 }
 
 /// Every built-in name the dispatcher accepts, including `jobs` when the run
 /// has session jobs. `jobs` is never accepted without a job host.
 pub fn accepted_names_with_jobs(bash_only: bool, has_jobs: bool) -> Vec<&'static str> {
-    let mut names = accepted_names(bash_only).to_vec();
-    if has_jobs {
+    accepted_names_with_jobs_for(bash_only, true, has_jobs)
+}
+
+/// Every built-in name accepted for the given action space, shell capability,
+/// and session job availability.
+pub fn accepted_names_with_jobs_for(
+    bash_only: bool,
+    shell_enabled: bool,
+    has_jobs: bool,
+) -> Vec<&'static str> {
+    let mut names = accepted_names_for(bash_only, shell_enabled).to_vec();
+    if shell_enabled && has_jobs {
         names.push(JOBS);
     }
     names
@@ -215,6 +253,21 @@ impl ReadLedger {
                 path.display()
             )),
             Some(_) => Ok(()),
+        }
+    }
+
+    /// Snapshot the recorded file hashes for durable session persistence.
+    pub fn export_hashes(&self) -> BTreeMap<String, u64> {
+        self.hashes
+            .iter()
+            .map(|(path, hash)| (path.to_string_lossy().into_owned(), *hash))
+            .collect()
+    }
+
+    /// Restore previously recorded file hashes from a resumed session.
+    pub fn import_hashes(&mut self, entries: &BTreeMap<String, u64>) {
+        for (path, hash) in entries {
+            self.hashes.insert(PathBuf::from(path), *hash);
         }
     }
 }
@@ -391,6 +444,34 @@ impl Workspace {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Export read-ledger file hashes for `SessionState` persistence.
+    pub fn export_read_ledger(&self) -> BTreeMap<String, u64> {
+        self.ledger.export_hashes()
+    }
+
+    /// Restore read-ledger file hashes from a resumed `SessionState`.
+    pub fn import_read_ledger(&mut self, entries: &BTreeMap<String, u64>) {
+        self.ledger.import_hashes(entries);
+    }
+
+    /// Export sorted paths of scoped `AGENTS.md` files already shown in this session.
+    pub fn export_seen_agents_md(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .seen_agents_md
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// Restore scoped `AGENTS.md` paths from a resumed `SessionState`.
+    pub fn import_seen_agents_md(&mut self, paths: &[String]) {
+        for path in paths {
+            self.seen_agents_md.insert(PathBuf::from(path));
+        }
     }
 
     fn normalize_lexical(joined: &Path) -> PathBuf {
@@ -1199,6 +1280,7 @@ pub struct Builtins {
     shell: Option<crate::bash::BashSession>,
     runtime: tokio::runtime::Runtime,
     bash_only: bool,
+    shell_enabled: bool,
 }
 
 impl Builtins {
@@ -1230,11 +1312,43 @@ impl Builtins {
             shell: None,
             runtime,
             bash_only,
+            shell_enabled: true,
         }
     }
 
     pub fn is_bash_only(&self) -> bool {
         self.bash_only
+    }
+
+    pub fn is_shell_enabled(&self) -> bool {
+        self.shell_enabled
+    }
+
+    /// Enables or disables shell execution (`bash`, background command jobs,
+    /// and host command forwarding for `read_file`/`grep`/checkers).
+    pub fn with_shell_enabled(mut self, enabled: bool) -> Self {
+        self.shell_enabled = enabled;
+        self
+    }
+
+    /// Export persisted `ReadLedger` hashes from the underlying workspace.
+    pub fn export_read_ledger(&self) -> BTreeMap<String, u64> {
+        self.files.export_read_ledger()
+    }
+
+    /// Export persisted `AGENTS.md` paths already injected in this session.
+    pub fn export_seen_agents_md(&self) -> Vec<String> {
+        self.files.export_seen_agents_md()
+    }
+
+    /// Restore `ReadLedger` and `seen_agents_md` from a resumed session.
+    pub fn restore_session_state(
+        &mut self,
+        read_ledger: &BTreeMap<String, u64>,
+        seen_agents_md: &[String],
+    ) {
+        self.files.import_read_ledger(read_ledger);
+        self.files.import_seen_agents_md(seen_agents_md);
     }
 
     /// Whole-script jobs. Absent means `run_in_background` is refused.
@@ -1252,9 +1366,9 @@ impl Builtins {
     /// Whether `name` is a built-in tool this dispatcher runs.
     pub fn handles(&self, name: &str) -> bool {
         if name == JOBS {
-            return self.jobs.is_some();
+            return self.shell_enabled && self.jobs.is_some();
         }
-        accepted_names(self.bash_only).contains(&name)
+        accepted_names_for(self.bash_only, self.shell_enabled).contains(&name)
     }
 
     /// Invoke without a tool-call id (unit tests, embedder shims). Launches
@@ -1273,7 +1387,9 @@ impl Builtins {
     ) -> crate::react::ToolResultData {
         if name == READ_FILE
             && self.handles(name)
-            && !(self.bash_only && self.host.commands().iter().any(|c| c == CAT))
+            && !(self.shell_enabled
+                && self.bash_only
+                && self.host.commands().iter().any(|c| c == CAT))
         {
             let args: serde_json::Value = match serde_json::from_str(args_json) {
                 Ok(v) => v,
@@ -1369,7 +1485,10 @@ impl Builtins {
                     let (offset, limit, column) = page_arguments(&args)?;
                     return self.files.read_page(&path, offset, limit, column);
                 }
-                if self.bash_only && self.host.commands().iter().any(|c| c == CAT) {
+                if self.shell_enabled
+                    && self.bash_only
+                    && self.host.commands().iter().any(|c| c == CAT)
+                {
                     self.run_cat(&path)
                 } else {
                     self.files.read_file(&path)
@@ -1388,7 +1507,7 @@ impl Builtins {
             GREP => {
                 let path = args.get("path").and_then(serde_json::Value::as_str);
                 let pattern = arg("pattern")?;
-                if self.host.commands().iter().any(|c| c == RG) {
+                if self.shell_enabled && self.host.commands().iter().any(|c| c == RG) {
                     self.run_rg(&pattern, path)
                 } else {
                     self.files.grep(&pattern, path)
@@ -1402,6 +1521,9 @@ impl Builtins {
     /// command, and returns its output whatever the exit status: a failing lint
     /// is exactly what the model needs to see. Spawn failures are reported too.
     fn run_checker(&self, path: &str) -> Option<String> {
+        if !self.shell_enabled {
+            return None;
+        }
         let (command, leading) = checker_for(Path::new(path))?;
         if !self.host.commands().iter().any(|c| c == command) {
             return None;
@@ -1471,6 +1593,9 @@ impl Builtins {
     }
 
     fn run_bash(&mut self, command: &str) -> Result<String, String> {
+        if !self.shell_enabled {
+            return Err("bash: shell execution is disabled for this run".to_string());
+        }
         if self.shell.is_none() {
             let root = self.files.root().to_path_buf();
             let host = self.host.clone();
@@ -1562,6 +1687,9 @@ impl Builtins {
         args: &serde_json::Value,
         tool_call_id: &str,
     ) -> Result<String, String> {
+        if !self.shell_enabled {
+            return Err("bash: shell execution is disabled for this run".to_string());
+        }
         let command = args
             .get("command")
             .and_then(serde_json::Value::as_str)
@@ -1620,11 +1748,17 @@ impl Builtins {
                 ready_log,
             })
         };
+        let env = self
+            .shell
+            .as_ref()
+            .map(|session| session.exported_env())
+            .unwrap_or_default();
         let native_id = self
             .runtime
             .block_on(jobs.start(&crate::bash::BackgroundScript {
                 script: command.to_string(),
                 cwd,
+                env,
                 tool_call_id: tool_call_id.to_string(),
                 label,
                 disposition: crate::bash::ScriptDisposition::Background,
@@ -2364,5 +2498,112 @@ mod builtin_dispatch_tests {
                 crate::react::ContentBlock::ImageRef { mime_type, sha256, bytes }
             ] if mime_type == "image/webp" && sha256 == &"b".repeat(64) && *bytes == png.len() as u64
         ));
+    }
+
+    #[test]
+    fn test_shell_disabled_hides_and_refuses_bash_and_jobs_while_allowing_files() {
+        assert_eq!(builtin_names_for(false, false), FILES_ONLY_ACTION_SPACE);
+        assert!(builtin_names_for(true, false).is_empty());
+        assert!(!advertised_names_for(false, false, 1).contains(&BASH));
+        assert!(advertised_names_for(false, false, 1).contains(&crate::task::TASK));
+        assert!(!accepted_names_with_jobs_for(false, false, true).contains(&BASH));
+        assert!(!accepted_names_with_jobs_for(false, false, true).contains(&JOBS));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let mut b = Builtins::new(Workspace::new(dir.path()), Arc::new(NoCommands))
+            .with_shell_enabled(false);
+        assert!(!b.handles(BASH));
+        assert!(!b.handles(JOBS));
+        assert!(b.handles(READ_FILE));
+        assert!(b.invoke(BASH, r#"{"command":"echo hi"}"#).is_err());
+        assert_eq!(b.invoke(READ_FILE, r#"{"path":"a.txt"}"#).unwrap(), "hello");
+    }
+
+    #[test]
+    fn test_background_script_snapshots_exported_shell_env() {
+        struct RecordingJobs {
+            started: std::sync::Mutex<Vec<crate::bash::BackgroundScript>>,
+        }
+        impl crate::bash::BackgroundJobs for RecordingJobs {
+            fn start<'a>(
+                &'a self,
+                script: &'a crate::bash::BackgroundScript,
+            ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+                self.started.lock().unwrap().push(script.clone());
+                Box::pin(async { Ok("job-1".to_string()) })
+            }
+            fn list<'a>(
+                &'a self,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<Vec<crate::bash::JobSnapshot>, String>> + Send + 'a>,
+            > {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn snapshot<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<crate::bash::JobSnapshot, String>> + Send + 'a>>
+            {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn output<'a>(
+                &'a self,
+                _: &'a str,
+                _: u64,
+                _: u64,
+            ) -> Pin<Box<dyn Future<Output = Result<crate::bash::JobOutput, String>> + Send + 'a>>
+            {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn stop<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<crate::bash::JobSnapshot, String>> + Send + 'a>>
+            {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn wait<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<crate::bash::JobSnapshot, String>> + Send + 'a>>
+            {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn wait_ready<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<crate::bash::JobSnapshot, String>> + Send + 'a>>
+            {
+                Box::pin(async { Err("unused".into()) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(RecordingJobs {
+            started: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut b =
+            Builtins::new(Workspace::new(dir.path()), Arc::new(NoCommands)).with_jobs(jobs.clone());
+        b.invoke(BASH, r#"{"command":"export BG_TOKEN=abc123"}"#)
+            .unwrap();
+        let msg = b
+            .invoke_as(
+                "call-bg",
+                BASH,
+                r#"{"command":"echo $BG_TOKEN","run_in_background":true}"#,
+            )
+            .unwrap();
+        assert!(msg.contains("job-1"), "got: {msg}");
+        let started = jobs.started.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        assert!(
+            started[0]
+                .env
+                .iter()
+                .any(|(k, v)| k == "BG_TOKEN" && v == "abc123"),
+            "expected exported env in background script: {:?}",
+            started[0].env
+        );
     }
 }

@@ -461,6 +461,7 @@ impl HumanSandbox {
             control_source: Arc::new(EmptyControlSource),
             job_identity: None,
             command_capabilities: self.command_capabilities.clone(),
+            ..CommandHostContext::default()
         };
         let out = run_command_with_context(
             &self.registry,

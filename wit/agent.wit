@@ -27,6 +27,7 @@ interface types {
         cache-key: option<string>,
         answer-repair-attempts: option<u32>,
         max-identical-failures: option<u32>,
+        shell-enabled: bool,
     }
 
     record request {
@@ -241,8 +242,9 @@ interface jobs {
     /// false the agent neither advertises nor accepts `run_in_background`,
     /// and the start functions are refused.
     enabled: func() -> bool;
-    /// Run one whole bash script as its own job.
-    start-command: func(script: string, cwd: string, launch: job-launch) -> result<job, string>;
+    /// Run one whole bash script as its own job with a snapshot of the
+    /// shell's exported environment variables.
+    start-command: func(script: string, cwd: string, env: list<tuple<string, string>>, launch: job-launch) -> result<job, string>;
     /// Start a subagent as its own job.
     start-agent: func(req: spawn-request, launch: job-launch) -> result<job, string>;
     /// Re-acquire a retained job in a later turn of the same session.

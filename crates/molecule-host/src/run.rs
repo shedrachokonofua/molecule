@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -141,12 +142,26 @@ fn event_channel(external: Arc<dyn EventSink>) -> (Arc<ForwardingEventSink>, Eve
 struct CombinedControlSource {
     rx: Arc<Mutex<mpsc::UnboundedReceiver<Control>>>,
     external: Option<Arc<dyn ControlSource>>,
+    requeued: std::sync::Mutex<HashMap<Option<JobIdentity>, VecDeque<Control>>>,
+}
+
+impl CombinedControlSource {
+    fn drain_requeued(&self, job: &Option<JobIdentity>) -> Vec<Control> {
+        let mut guard = self
+            .requeued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .remove(job)
+            .map(|q| q.into_iter().collect())
+            .unwrap_or_default()
+    }
 }
 
 #[async_trait::async_trait]
 impl ControlSource for CombinedControlSource {
     async fn poll(&self) -> Vec<Control> {
-        let mut items = Vec::new();
+        let mut items = self.drain_requeued(&None);
         if let Some(ext) = &self.external {
             items.extend(ext.poll().await);
         }
@@ -161,10 +176,23 @@ impl ControlSource for CombinedControlSource {
         let Some(job) = job else {
             return self.poll().await;
         };
-        match &self.external {
-            Some(external) => external.poll_for_job(Some(job)).await,
-            None => Vec::new(),
+        let mut items = self.drain_requeued(&Some(job.clone()));
+        if let Some(external) = &self.external {
+            items.extend(external.poll_for_job(Some(job)).await);
         }
+        items
+    }
+
+    fn requeue_for_job(&self, job: Option<JobIdentity>, controls: Vec<Control>) -> bool {
+        if controls.is_empty() {
+            return true;
+        }
+        let mut guard = self
+            .requeued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entry(job).or_default().extend(controls);
+        true
     }
 }
 
@@ -380,10 +408,12 @@ pub(crate) async fn execute_agent(
     builder.envs(&run_state.agent_env);
     let wasi_ctx = builder.build();
 
+    let limiter =
+        MemoryLimiter::with_limit_and_budget(limits.memory_bytes, run_state.memory_budget.clone());
     let state = AgentStoreState {
         ctx: wasi_ctx,
         table: ResourceTable::new(),
-        limiter: MemoryLimiter::new(limits.memory_bytes),
+        limiter,
         run_state,
     };
 
@@ -448,7 +478,7 @@ impl Host {
         &self,
         component_bytes: &[u8],
         workspace: Workspace,
-        request: RunRequest,
+        mut request: RunRequest,
         control: impl Into<Option<Arc<dyn ControlSource>>>,
     ) -> RunHandle {
         let control = Some(self.effective_control(control.into()));
@@ -470,6 +500,7 @@ impl Host {
         let combined_control = Arc::new(CombinedControlSource {
             rx: control_rx.clone(),
             external: control,
+            requeued: std::sync::Mutex::new(HashMap::new()),
         });
 
         let (event_sink, event_rx) = event_channel(self.config.event_sink.clone());
@@ -484,7 +515,10 @@ impl Host {
             + limits
                 .epoch_deadline
                 .min(Duration::from_millis(request.config.limits.deadline_ms));
+        let effective_shell = self.config.shell_enabled && request.config.shell_enabled;
+        request.config.shell_enabled = effective_shell;
         let mut run_state = RunState::from_config(&self.config, workspace.clone(), "root");
+        run_state.shell_enabled = effective_shell;
         run_state.deadline_at = budget_deadline_at;
         run_state.agent_config = Some(request.config.clone());
         run_state.depth_remaining = self
@@ -517,9 +551,11 @@ impl Host {
                         Some(c) => c,
                         None => {
                             let bytes = uncached_bytes.expect("uncached component bytes");
-                            let c = run_state.registry.component_from_bytes(&bytes)?;
-                            drop(bytes);
-                            c
+                            let registry = run_state.registry.clone();
+                            tokio::task::spawn_blocking(move || {
+                                registry.component_from_bytes(&bytes)
+                            })
+                            .await??
                         }
                     };
                     execute_agent(
@@ -711,6 +747,7 @@ mod tests {
         CombinedControlSource {
             rx,
             external: Some(host.effective_control(control)),
+            requeued: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -755,6 +792,7 @@ mod tests {
         let combined = CombinedControlSource {
             rx: Arc::new(Mutex::new(rx)),
             external: Some(external),
+            requeued: std::sync::Mutex::new(HashMap::new()),
         };
         for (native_id, approval_id) in [("child-a", "approval-a"), ("child-b", "approval-b")] {
             let job = JobIdentity {
@@ -775,6 +813,7 @@ mod tests {
         let isolated = CombinedControlSource {
             rx: combined.rx.clone(),
             external: None,
+            requeued: std::sync::Mutex::new(HashMap::new()),
         };
         tx.send(approval("root-only"))
             .expect("queue root-only approval");

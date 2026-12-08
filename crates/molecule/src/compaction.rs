@@ -20,26 +20,51 @@ pub const DEFAULT_IMAGE_EVICT_CHUNK: usize = 5;
 pub const IMAGE_EVICTED_TEXT: &str = "[image evicted to preserve context budget]";
 
 /// Maximum tokens allowed in a running summary.
-pub const MAX_SUMMARY_TOKENS: u64 = 1024;
+pub const MAX_SUMMARY_TOKENS: u64 = 4_096;
 /// Maximum bytes allowed in a running summary (approx 4 bytes per token).
 pub const MAX_SUMMARY_BYTES: usize = (MAX_SUMMARY_TOKENS * 4) as usize;
 /// Output token cap when requesting a summary completion.
-pub const SUMMARY_MAX_TOKENS: u32 = 1024;
+pub const SUMMARY_MAX_TOKENS: u32 = 4_096;
 /// Estimated token overhead reserved for the summarizer prompt and instructions.
 pub const SUMMARY_PROMPT_OVERHEAD_TOKENS: u64 = 256;
 
-/// Enforces the upper bound on summary length, truncating to [`MAX_SUMMARY_BYTES`]
-/// at a UTF-8 character boundary.
+/// Prefix of a pinned structured-output schema nudge kept verbatim across folds.
+pub const SCHEMA_NUDGE_PREFIX: &str = "Answer using JSON matching this schema:\n";
+
+/// Returns how many leading messages stay pinned verbatim across compaction folds
+/// (index 0 is the task; index 1 is also pinned when it holds the schema nudge).
+pub fn pinned_prefix_len(history: &[Message]) -> usize {
+    if history.is_empty() {
+        return 0;
+    }
+    if matches!(
+        history.get(1),
+        Some(Message::Nudge(text)) if text.starts_with(SCHEMA_NUDGE_PREFIX)
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Enforces the upper bound on summary length, truncating cleanly at a line
+/// boundary within [`MAX_SUMMARY_BYTES`] (falling back to a UTF-8 char boundary
+/// if no newline exists within the cap).
 pub fn enforce_summary_bound(summary: &str) -> String {
     if summary.len() <= MAX_SUMMARY_BYTES {
-        summary.to_string()
-    } else {
-        let mut end = MAX_SUMMARY_BYTES;
-        while !summary.is_char_boundary(end) {
-            end -= 1;
-        }
-        summary[..end].to_string()
+        return summary.to_string();
     }
+    let mut end = MAX_SUMMARY_BYTES;
+    while !summary.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &summary[..end];
+    if let Some(nl) = prefix.rfind('\n')
+        && nl > 0
+    {
+        return summary[..nl].to_string();
+    }
+    prefix.to_string()
 }
 
 /// Prefix shared by [`STUB_TEXT`] and offload elision notes, used to recognize
@@ -57,10 +82,11 @@ pub const STUB_TEXT: &str = "[output elided to save context]";
 /// the middle.
 pub fn recent_start(history: &[Message], window: u32) -> usize {
     let budget = (f64::from(window) * RECENT_FRACTION * BYTES_PER_TOKEN) as usize;
-    let floor = recent_turns_floor(history);
+    let pinned = pinned_prefix_len(history).max(1);
+    let floor = recent_turns_floor(history).max(pinned);
     let mut start = history.len();
     let mut used = 0usize;
-    while start > 1 {
+    while start > pinned {
         let bytes = message_bytes(&history[start - 1]);
         if start - 1 < floor && used + bytes > budget {
             break;
@@ -68,7 +94,7 @@ pub fn recent_start(history: &[Message], window: u32) -> usize {
         used += bytes;
         start -= 1;
     }
-    while start > 1 && matches!(history[start], Message::Observation { .. }) {
+    while start > pinned && matches!(history[start], Message::Observation { .. }) {
         start -= 1;
     }
     start
@@ -112,52 +138,102 @@ pub(crate) fn stub_before_index(
     before_idx: usize,
     offload_dir: Option<&Path>,
 ) -> Vec<Message> {
+    stub_before_index_until(history, before_idx, None, offload_dir)
+}
+
+/// Hysteresis stubbing helper: stubs oldest bulky observations before
+/// `recent_start(history, window)` until `current_used_tokens` drops to
+/// `<= STUB_TARGET * window` (or no more eligible observations remain).
+pub fn stub_to_target(
+    history: &[Message],
+    window: u32,
+    current_used_tokens: u64,
+    offload_dir: Option<&Path>,
+) -> Vec<Message> {
+    let before_idx = recent_start(history, window);
+    let target_tokens = (f64::from(window) * STUB_TARGET) as u64;
+    let tokens_to_shed = current_used_tokens.saturating_sub(target_tokens);
+    if tokens_to_shed == 0 {
+        return history.to_vec();
+    }
+    stub_before_index_until(history, before_idx, Some(tokens_to_shed), offload_dir)
+}
+
+fn stub_one_observation(
+    call_id: &str,
+    output: &str,
+    is_error: bool,
+    offload_dir: Option<&Path>,
+) -> Message {
+    let replacement = if output.starts_with(ELIDED_PREFIX) {
+        output.to_string()
+    } else if let Some(dir) = offload_dir {
+        let fname = format!("elided-{}.txt", crate::tools::sanitize_handle_id(call_id));
+        let path = dir.join(fname);
+        let saved = std::fs::create_dir_all(dir)
+            .and_then(|_| std::fs::write(&path, output))
+            .is_ok();
+        if saved {
+            let note = format!(
+                "{ELIDED_PREFIX}; full {} bytes saved to {}]",
+                output.len(),
+                path.display()
+            );
+            if note.len() < output.len() {
+                note
+            } else {
+                STUB_TEXT.to_string()
+            }
+        } else {
+            STUB_TEXT.to_string()
+        }
+    } else {
+        STUB_TEXT.to_string()
+    };
+    Message::Observation {
+        call_id: call_id.to_string(),
+        output: replacement,
+        blocks: Vec::new(),
+        is_error,
+    }
+}
+
+fn stub_before_index_until(
+    history: &[Message],
+    before_idx: usize,
+    tokens_to_shed: Option<u64>,
+    offload_dir: Option<&Path>,
+) -> Vec<Message> {
+    let mut shed_bytes: usize = 0;
+    let target_shed_bytes =
+        tokens_to_shed.map(|t| usize::try_from(t.saturating_mul(4)).unwrap_or(usize::MAX));
     history
         .iter()
         .enumerate()
-        .map(|(i, message)| match message {
-            Message::Observation {
-                call_id,
-                output,
-                blocks,
-                is_error,
-            } if i < before_idx
-                && ((output.len() > STUB_TEXT.len() && !output.starts_with(ELIDED_PREFIX))
-                    || !blocks.is_empty()) =>
+        .map(|(i, message)| {
+            if let Some(goal) = target_shed_bytes
+                && shed_bytes >= goal
             {
-                let replacement = if output.starts_with(ELIDED_PREFIX) {
-                    output.clone()
-                } else if let Some(dir) = offload_dir {
-                    let fname = format!("elided-{}.txt", crate::tools::sanitize_handle_id(call_id));
-                    let path = dir.join(fname);
-                    let saved = std::fs::create_dir_all(dir)
-                        .and_then(|_| std::fs::write(&path, output))
-                        .is_ok();
-                    if saved {
-                        let note = format!(
-                            "{ELIDED_PREFIX}; full {} bytes saved to {}]",
-                            output.len(),
-                            path.display()
-                        );
-                        if note.len() < output.len() {
-                            note
-                        } else {
-                            STUB_TEXT.to_string()
-                        }
-                    } else {
-                        STUB_TEXT.to_string()
-                    }
-                } else {
-                    STUB_TEXT.to_string()
-                };
-                Message::Observation {
-                    call_id: call_id.clone(),
-                    output: replacement,
-                    blocks: Vec::new(),
-                    is_error: *is_error,
-                }
+                return message.clone();
             }
-            other => other.clone(),
+            match message {
+                Message::Observation {
+                    call_id,
+                    output,
+                    blocks,
+                    is_error,
+                } if i < before_idx
+                    && ((output.len() > STUB_TEXT.len() && !output.starts_with(ELIDED_PREFIX))
+                        || !blocks.is_empty()) =>
+                {
+                    let old_bytes = message_bytes(message);
+                    let stubbed = stub_one_observation(call_id, output, *is_error, offload_dir);
+                    let new_bytes = message_bytes(&stubbed);
+                    shed_bytes = shed_bytes.saturating_add(old_bytes.saturating_sub(new_bytes));
+                    stubbed
+                }
+                other => other.clone(),
+            }
         })
         .collect()
 }
@@ -222,23 +298,22 @@ pub fn evict_images_chunked(history: &[Message], budget: usize, chunk: usize) ->
         .collect()
 }
 
-/// Replaces the middle of the history with one summary note. The task and the
-/// recent window stay verbatim.
+/// Replaces the middle of the history with one summary note. The task (and any
+/// pinned schema nudge at index 1) plus the recent window stay verbatim.
 pub fn fold_middle(history: &[Message], summary: &str, window: u32) -> Vec<Message> {
     if history.is_empty() {
         return Vec::new();
     }
-    let start = recent_start(history, window);
+    let pinned = pinned_prefix_len(history);
+    let start = recent_start(history, window).max(pinned);
     let mut folded = Vec::with_capacity(history.len());
-    if let Some(task) = history.first() {
-        folded.push(task.clone());
-    }
-    if start > 1 {
+    folded.extend(history[..pinned].iter().cloned());
+    if start > pinned {
         folded.push(Message::Nudge(format!(
             "Summary of earlier work: {summary}"
         )));
     }
-    folded.extend(history[start.max(1)..].iter().cloned());
+    folded.extend(history[start..].iter().cloned());
     folded
 }
 
@@ -335,7 +410,13 @@ fn split_text(text: &str, max_bytes: usize) -> Vec<String> {
 }
 
 /// Share of the context window that triggers stubbing of bulky tool outputs.
-pub const STUB_AT: f64 = 0.60;
+pub const STUB_AT: f64 = 0.70;
+/// Context share at or below which stub hysteresis cooldown resets cleanly.
+pub const STUB_TARGET: f64 = 0.50;
+/// Minimum additional window growth required after a stub pass before another
+/// stub pass may mutate the prompt prefix (prevents rolling per-turn busts when
+/// non-stubbable history already sits near or above [`STUB_AT`]).
+pub const STUB_HYSTERESIS: f64 = 0.10;
 /// Share of the context window that triggers folding the middle into a summary.
 pub const FOLD_AT: f64 = 0.85;
 /// Share of the context window the verbatim recent window may occupy.
@@ -581,7 +662,7 @@ mod tests {
 
     #[test]
     fn test_summary_budget_reserves_room_for_a_growing_summary() {
-        let window = 3_000;
+        let window = 12_000;
         let budget = summary_budget(window, "");
         assert_eq!(
             budget,
@@ -774,12 +855,12 @@ mod tests {
 
     #[test]
     fn test_no_compaction_below_the_stub_threshold() {
-        assert_eq!(pressure(59, 100), Pressure::None);
+        assert_eq!(pressure(69, 100), Pressure::None);
     }
 
     #[test]
-    fn test_stubbing_starts_at_exactly_sixty_percent() {
-        assert_eq!(pressure(60, 100), Pressure::Stub);
+    fn test_stubbing_starts_at_exactly_seventy_percent() {
+        assert_eq!(pressure(70, 100), Pressure::Stub);
         assert_eq!(pressure(84, 100), Pressure::Stub);
     }
 
@@ -1036,5 +1117,23 @@ mod tests {
             }
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn test_enforce_summary_bound_16k_truncates_on_line_boundary() {
+        assert_eq!(MAX_SUMMARY_TOKENS, 4_096);
+        assert_eq!(MAX_SUMMARY_BYTES, 16_384);
+        assert_eq!(SUMMARY_MAX_TOKENS, 4_096);
+
+        let line = "decision: keep exact identifier foo_bar_1234567890\n";
+        let big = line.repeat((MAX_SUMMARY_BYTES / line.len()) + 5);
+        assert!(big.len() > MAX_SUMMARY_BYTES);
+        let bounded = enforce_summary_bound(&big);
+        assert!(bounded.len() <= MAX_SUMMARY_BYTES);
+        assert!(
+            bounded.ends_with("foo_bar_1234567890"),
+            "expected clean line-boundary truncation, got tail: {:?}",
+            &bounded[bounded.len().saturating_sub(40)..]
+        );
     }
 }

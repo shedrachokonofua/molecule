@@ -5,17 +5,20 @@
 //! via the declarative [`HttpEgressPolicy`] builder — and opt specific commands
 //! in via [`crate::hooks::CommandCapabilities::http_outgoing`].
 
+use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use http::header::{HeaderName, HeaderValue};
-use http_body_util::{BodyExt, Full, StreamBody};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited, StreamBody};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::Url;
 use wasmtime_wasi_http::{RequestOptions, WasiBody, WasiHttpHooks};
 
@@ -23,8 +26,12 @@ use wasmtime_wasi_http::{RequestOptions, WasiBody, WasiHttpHooks};
 pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum HTTP redirects followed when using [`HttpEgressPolicy`].
 const MAX_REDIRECTS: usize = 5;
+/// Default connect timeout when the guest does not specify one.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default request timeout when the guest does not specify one.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum cached custom-timeout HTTP clients per process.
+const MAX_CUSTOM_TIMEOUT_CLIENTS: usize = 16;
 
 /// One outgoing HTTP request issued by a guest component over `wasi:http`.
 #[derive(Debug, Clone)]
@@ -394,54 +401,163 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
         || (seg[0] == 0x2001 && seg[1] == 0x0db8) // 2001:db8::/32 documentation
 }
 
-async fn resolve_and_validate(
-    url: &Url,
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct IpProhibitedDnsError(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct LookupDnsError(String);
+
+/// Custom `reqwest` DNS resolver that validates every resolved address against
+/// [`is_private_or_reserved_ip`] at connect time (defeating DNS rebinding while
+/// allowing connection pooling across requests).
+struct SsrfValidatingResolver {
     allow_private_ip: bool,
-) -> Result<(String, Vec<SocketAddr>), HttpError> {
+}
+
+impl Resolve for SsrfValidatingResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let allow_private_ip = self.allow_private_ip;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| {
+                    Box::new(LookupDnsError(format!("failed to resolve `{host}`: {e}")))
+                        as Box<dyn StdError + Send + Sync>
+                })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(LookupDnsError(format!(
+                    "no addresses returned for `{host}`"
+                ))) as Box<dyn StdError + Send + Sync>);
+            }
+            if !allow_private_ip {
+                for addr in &addrs {
+                    if is_private_or_reserved_ip(addr.ip()) {
+                        return Err(Box::new(IpProhibitedDnsError(format!(
+                            "`{host}` resolved to private or reserved IP `{}`",
+                            addr.ip()
+                        )))
+                            as Box<dyn StdError + Send + Sync>);
+                    }
+                }
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn build_egress_client(
+    allow_private_ip: bool,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest::Client, HttpError> {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SsrfValidatingResolver { allow_private_ip }))
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .build()
+        .map_err(|e| HttpError::Internal(format!("build HTTP client: {e}")))
+}
+
+fn shared_egress_client(
+    allow_private_ip: bool,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+) -> Result<reqwest::Client, HttpError> {
+    let connect = connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+    let read = read_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT);
+
+    if connect == DEFAULT_CONNECT_TIMEOUT && read == DEFAULT_REQUEST_TIMEOUT {
+        if allow_private_ip {
+            static PRIVATE_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+            if let Some(client) = PRIVATE_CLIENT.get() {
+                return Ok(client.clone());
+            }
+            let built = build_egress_client(true, connect, read)?;
+            return Ok(PRIVATE_CLIENT.get_or_init(|| built).clone());
+        } else {
+            static PUBLIC_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+            if let Some(client) = PUBLIC_CLIENT.get() {
+                return Ok(client.clone());
+            }
+            let built = build_egress_client(false, connect, read)?;
+            return Ok(PUBLIC_CLIENT.get_or_init(|| built).clone());
+        }
+    }
+
+    type CustomClientPool = Mutex<HashMap<(bool, Duration, Duration), reqwest::Client>>;
+    static CUSTOM_CLIENTS: OnceLock<CustomClientPool> = OnceLock::new();
+    let cache = CUSTOM_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (allow_private_ip, connect, read);
+    if let Some(client) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return Ok(client);
+    }
+    let built = build_egress_client(allow_private_ip, connect, read)?;
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= MAX_CUSTOM_TIMEOUT_CLIENTS && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    Ok(guard.entry(key).or_insert(built).clone())
+}
+
+fn validate_url_literal_target(url: &Url, allow_private_ip: bool) -> Result<(), HttpError> {
     let host = url
         .host_str()
         .ok_or_else(|| HttpError::InvalidUri("missing host".to_string()))?;
-    let port = url
-        .port_or_known_default()
+    url.port_or_known_default()
         .ok_or_else(|| HttpError::InvalidUri("missing port for unknown scheme".to_string()))?;
 
-    // Check IP literals directly before DNS lookup.
+    // Check IP literals directly before reqwest runs (reqwest skips the custom
+    // DNS resolver for IP literals).
     if let Ok(ip) = host
         .trim_matches(|c| c == '[' || c == ']')
         .parse::<IpAddr>()
+        && !allow_private_ip
+        && is_private_or_reserved_ip(ip)
     {
-        if !allow_private_ip && is_private_or_reserved_ip(ip) {
-            return Err(HttpError::IpProhibited(format!(
-                "IP `{ip}` is private or reserved"
-            )));
-        }
-        return Ok((host.to_string(), vec![SocketAddr::new(ip, port)]));
-    }
-
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| HttpError::Dns(format!("failed to resolve `{host}`: {e}")))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(HttpError::Dns(format!(
-            "no addresses returned for `{host}`"
+        return Err(HttpError::IpProhibited(format!(
+            "IP `{ip}` is private or reserved"
         )));
     }
-    if !allow_private_ip {
-        for addr in &addrs {
-            if is_private_or_reserved_ip(addr.ip()) {
-                return Err(HttpError::IpProhibited(format!(
-                    "`{host}` resolved to private or reserved IP `{}`",
-                    addr.ip()
-                )));
-            }
-        }
-    }
-    Ok((host.to_string(), addrs))
+    Ok(())
 }
 
-/// Executes a single upstream HTTP call using `reqwest` with pinned DNS
-/// resolution and no automatic redirects.
+fn map_reqwest_error(e: reqwest::Error) -> HttpError {
+    let mut cur: Option<&(dyn StdError + 'static)> = Some(&e);
+    while let Some(err) = cur {
+        if let Some(ip_err) = err.downcast_ref::<IpProhibitedDnsError>() {
+            return HttpError::IpProhibited(ip_err.0.clone());
+        }
+        if let Some(dns_err) = err.downcast_ref::<LookupDnsError>() {
+            return HttpError::Dns(dns_err.0.clone());
+        }
+        cur = err.source();
+    }
+    if e.is_timeout() {
+        HttpError::Timeout(e.to_string())
+    } else if e.is_connect() {
+        HttpError::Connect(e.to_string())
+    } else {
+        HttpError::Internal(e.to_string())
+    }
+}
+
+/// Executes a single upstream HTTP call using a pooled `reqwest::Client` with
+/// SSRF-validating DNS resolution, `.no_proxy()`, and no automatic redirects.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_pinned_request(
     method: &str,
@@ -454,22 +570,8 @@ pub async fn execute_pinned_request(
     connect_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
 ) -> Result<reqwest::Response, HttpError> {
-    let (host, addrs) = resolve_and_validate(upstream_url, allow_private_ip).await?;
-    let mut client_builder = reqwest::Client::builder()
-        .use_rustls_tls()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout.unwrap_or(Duration::from_secs(30)))
-        .read_timeout(read_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT));
-    if host
-        .trim_matches(|c| c == '[' || c == ']')
-        .parse::<IpAddr>()
-        .is_err()
-    {
-        client_builder = client_builder.resolve_to_addrs(&host, &addrs);
-    }
-    let client = client_builder
-        .build()
-        .map_err(|e| HttpError::Internal(format!("build HTTP client: {e}")))?;
+    validate_url_literal_target(upstream_url, allow_private_ip)?;
+    let client = shared_egress_client(allow_private_ip, connect_timeout, read_timeout)?;
 
     let reqwest_method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|e| HttpError::InvalidMethod(e.to_string()))?;
@@ -520,15 +622,7 @@ pub async fn execute_pinned_request(
         builder = builder.body(body);
     }
 
-    builder.send().await.map_err(|e| {
-        if e.is_timeout() {
-            HttpError::Timeout(e.to_string())
-        } else if e.is_connect() {
-            HttpError::Connect(e.to_string())
-        } else {
-            HttpError::Internal(e.to_string())
-        }
-    })
+    builder.send().await.map_err(map_reqwest_error)
 }
 
 /// Converts a `reqwest::Response` into a streaming [`HttpResponse`].
@@ -626,6 +720,27 @@ impl WasiHttpBridge {
     }
 }
 
+async fn collect_limited_body<B>(body: B, limit: usize) -> wasmtime_wasi_http::Result<Bytes>
+where
+    B: http_body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    match Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(e) => {
+            if e.downcast_ref::<LengthLimitError>().is_some() {
+                Err(wasmtime_wasi_http::Error::HttpRequestBodySize(Some(
+                    limit as u64,
+                )))
+            } else {
+                Err(wasmtime_wasi_http::Error::InternalError(Some(format!(
+                    "read request body: {e:?}"
+                ))))
+            }
+        }
+    }
+}
+
 impl WasiHttpHooks for WasiHttpBridge {
     fn send_request(
         &mut self,
@@ -643,20 +758,7 @@ impl WasiHttpHooks for WasiHttpBridge {
         let handler = self.handler.clone();
         Box::new(async move {
             let (parts, body) = request.into_parts();
-            let collected = body
-                .collect()
-                .await
-                .map_err(|e| {
-                    wasmtime_wasi_http::Error::InternalError(Some(format!(
-                        "read request body: {e:?}"
-                    )))
-                })?
-                .to_bytes();
-            if collected.len() > MAX_REQUEST_BODY_BYTES {
-                return Err(wasmtime_wasi_http::Error::HttpRequestBodySize(Some(
-                    MAX_REQUEST_BODY_BYTES as u64,
-                )));
-            }
+            let collected = collect_limited_body(body, MAX_REQUEST_BODY_BYTES).await?;
 
             let headers = parts
                 .headers
@@ -831,5 +933,81 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, HttpError::Denied(_)));
+    }
+
+    #[tokio::test]
+    async fn collect_limited_body_rejects_oversized_stream() {
+        use futures::stream;
+        use http_body_util::StreamBody;
+
+        let chunks = vec![
+            Ok::<_, wasmtime_wasi_http::Error>(http_body::Frame::data(Bytes::from(vec![b'a'; 32]))),
+            Ok(http_body::Frame::data(Bytes::from(vec![b'b'; 32]))),
+            Ok(http_body::Frame::data(Bytes::from(vec![b'c'; 32]))),
+        ];
+        let body = StreamBody::new(stream::iter(chunks));
+        let err = collect_limited_body(body, 64).await.unwrap_err();
+        assert!(
+            matches!(err, wasmtime_wasi_http::Error::HttpRequestBodySize(_)),
+            "expected HttpRequestBodySize, got: {err:?}"
+        );
+
+        let small =
+            Full::new(Bytes::from_static(b"hello")).map_err(|infallible| match infallible {});
+        let bytes = collect_limited_body(small, 64)
+            .await
+            .expect("fits in limit");
+        assert_eq!(bytes, Bytes::from_static(b"hello"));
+    }
+
+    #[test]
+    fn validate_url_literal_target_blocks_private_literals_unless_allowed() {
+        for raw in [
+            "http://127.0.0.1:8080/x",
+            "http://10.0.0.5/x",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]:8080/x",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert!(
+                matches!(
+                    validate_url_literal_target(&url, false),
+                    Err(HttpError::IpProhibited(_))
+                ),
+                "{raw} must be blocked when allow_private_ip=false"
+            );
+            assert!(
+                validate_url_literal_target(&url, true).is_ok(),
+                "{raw} must be allowed when allow_private_ip=true"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ssrf_validating_resolver_rejects_localhost_private_ip() {
+        use reqwest::dns::Resolve;
+        let resolver = SsrfValidatingResolver {
+            allow_private_ip: false,
+        };
+        let name: reqwest::dns::Name = "localhost".parse().expect("dns name");
+        let err = resolver
+            .resolve(name)
+            .await
+            .err()
+            .expect("localhost must be rejected when allow_private_ip=false");
+        assert!(
+            err.downcast_ref::<IpProhibitedDnsError>().is_some()
+                || err.to_string().contains("prohibited"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn shared_egress_client_builds_and_reuses_default_pool() {
+        let a = shared_egress_client(false, None, None).expect("client a");
+        let b = shared_egress_client(false, None, None).expect("client b");
+        let custom = shared_egress_client(false, Some(Duration::from_secs(7)), None)
+            .expect("custom timeout client");
+        drop((a, b, custom));
     }
 }

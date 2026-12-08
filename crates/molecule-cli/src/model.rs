@@ -7,6 +7,8 @@
 //! `molecule:model` is shared.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::{StreamExt, stream};
 use molecule_host::bindings::molecule::model::chat::{DeltaKind as ModelDeltaKind, ErrorKind};
@@ -18,9 +20,13 @@ use molecule_host::hooks::{
 /// How long a request may take to connect. The stream itself has no total
 /// deadline: generations run for minutes, so only the idle time between bytes
 /// is bounded.
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the stream may stay silent before it is considered stalled.
-const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const READ_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default base backoff delay when retries are explicitly enabled.
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
+/// Upper bound on any single retry sleep (including `Retry-After`).
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Anthropic requires `max_tokens` on every request; this is the stand-in when
 /// the agent did not pick one.
 const DEFAULT_MAX_TOKENS: u32 = 8192;
@@ -28,8 +34,15 @@ const DEFAULT_MAX_TOKENS: u32 = 8192;
 /// A client for the providers: rustls for TLS, generous idle time for long
 /// generations.
 pub fn client() -> anyhow::Result<reqwest::Client> {
+    client_with_user_agent(&format!("molecule-cli/{}", env!("CARGO_PKG_VERSION")))
+}
+
+/// Builds a model HTTP client with a custom `User-Agent` header for attribution
+/// in proxy/gateway telemetry.
+pub fn client_with_user_agent(user_agent: &str) -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .use_rustls_tls()
+        .user_agent(user_agent)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .build()?)
@@ -58,11 +71,11 @@ pub fn provider(
     Ok(provider_with_key(client, url, api, model_name, api_key))
 }
 
-/// Builds a provider from a key the embedder already holds.
+/// Builds a provider from a key the embedder already holds, with `max_retries = 0`
+/// so host wrappers (such as Daimyo) own retries and failovers in a single layer.
 ///
-/// Embedders that serve many runs at once hold a credential per run (a
-/// per-task virtual key, say), which a process-wide environment variable
-/// cannot carry. The key is sent as a bearer token and never reaches the guest.
+/// Use [`HttpModelProvider::new`] with [`HttpModelProvider::with_max_retries`]
+/// when standalone CLI callers want built-in jittered retries before the first delta.
 pub fn provider_with_key(
     client: reqwest::Client,
     url: &str,
@@ -70,42 +83,168 @@ pub fn provider_with_key(
     model_name: Option<String>,
     api_key: Option<String>,
 ) -> Arc<dyn ModelProvider> {
-    let model_name = model_name.unwrap_or_else(|| DEFAULT_MODEL_NAME.to_string());
-    let base = url.trim_end_matches('/');
-    match api {
-        crate::config::Api::Openai => Arc::new(OpenAi {
-            endpoint: format!("{base}/chat/completions"),
+    Arc::new(HttpModelProvider::new(
+        client, url, api, model_name, api_key,
+    ))
+}
+
+/// Configurable HTTP SSE [`ModelProvider`] supporting OpenAI and Anthropic
+/// dialects. Retries default to `0` so embedders can own retries in one layer;
+/// standalone callers may opt in via [`HttpModelProvider::with_max_retries`].
+#[derive(Clone)]
+pub struct HttpModelProvider {
+    api: crate::config::Api,
+    endpoint: String,
+    model_name: String,
+    api_key: Option<String>,
+    client: reqwest::Client,
+    max_retries: u32,
+    retry_base_delay: Duration,
+    user_agent: Option<String>,
+}
+
+impl HttpModelProvider {
+    pub fn new(
+        client: reqwest::Client,
+        url: &str,
+        api: crate::config::Api,
+        model_name: Option<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        let model_name = model_name.unwrap_or_else(|| DEFAULT_MODEL_NAME.to_string());
+        let base = url.trim_end_matches('/');
+        let endpoint = match api {
+            crate::config::Api::Openai => format!("{base}/chat/completions"),
+            crate::config::Api::Anthropic => {
+                if base.ends_with("/v1") {
+                    format!("{base}/messages")
+                } else {
+                    format!("{base}/v1/messages")
+                }
+            }
+        };
+        Self {
+            api,
+            endpoint,
             model_name,
             api_key,
             client,
-        }),
-        crate::config::Api::Anthropic => {
-            let endpoint = if base.ends_with("/v1") {
-                format!("{base}/messages")
-            } else {
-                format!("{base}/v1/messages")
-            };
-            Arc::new(Anthropic {
-                endpoint,
-                model_name,
-                api_key,
-                client,
-            })
+            max_retries: 0,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            user_agent: None,
         }
+    }
+
+    /// Configures how many pre-first-delta retries to perform on retryable
+    /// failures (`Throttled`, `Network`, or HTTP 5xx). Defaults to `0`.
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// Sets the base backoff delay used between retry attempts.
+    pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
+    }
+
+    /// Sets an explicit `User-Agent` header on every request sent by this provider.
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
+
+    fn build_request_body(&self, request: &ChatRequest) -> serde_json::Value {
+        match self.api {
+            crate::config::Api::Openai => {
+                let mut body = serde_json::json!({
+                    "model": self.model_name,
+                    "messages": openai_messages(&request.messages),
+                    "stream": true,
+                    "stream_options": { "include_usage": true },
+                });
+                if let Some(max_tokens) = request.max_tokens {
+                    body["max_tokens"] = serde_json::Value::from(max_tokens);
+                }
+                if let Some(key) = &request.cache_key {
+                    body["prompt_cache_key"] = serde_json::Value::String(key.clone());
+                }
+                if !request.tools.is_empty() {
+                    body["tools"] = openai_tools(&request.tools);
+                }
+                if let Some(effort) = &request.reasoning_effort
+                    && !effort.is_empty()
+                {
+                    body["reasoning_effort"] = serde_json::Value::String(effort.clone());
+                }
+                body
+            }
+            crate::config::Api::Anthropic => {
+                let (system, messages) = anthropic_messages(&request.messages);
+                let mut body = serde_json::json!({
+                    "model": self.model_name,
+                    "messages": messages,
+                    "max_tokens": request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+                    "stream": true,
+                });
+                if let Some(system) = system {
+                    body["system"] = system;
+                }
+                if !request.tools.is_empty() {
+                    body["tools"] = anthropic_tools(&request.tools);
+                }
+                if let Some(effort) = &request.reasoning_effort
+                    && !effort.is_empty()
+                {
+                    let budget = match effort.as_str() {
+                        "low" => 2_048,
+                        "medium" => 8_192,
+                        "high" => 16_384,
+                        "max" => 32_768,
+                        _ => 8_192,
+                    };
+                    body["thinking"] = serde_json::json!({
+                        "type": "enabled",
+                        "budget_tokens": budget,
+                    });
+                }
+                body
+            }
+        }
+    }
+
+    async fn send_once(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, (anyhow::Error, Option<Duration>)> {
+        let mut req = self
+            .client
+            .post(&self.endpoint)
+            .header("Accept", "text/event-stream")
+            .json(body);
+        if let Some(ua) = &self.user_agent {
+            req = req.header(reqwest::header::USER_AGENT, ua);
+        }
+        match self.api {
+            crate::config::Api::Openai => {
+                if let Some(key) = &self.api_key {
+                    req = req.bearer_auth(key);
+                }
+            }
+            crate::config::Api::Anthropic => {
+                req = req.header("anthropic-version", "2023-06-01");
+                if let Some(key) = &self.api_key {
+                    req = req.header("x-api-key", key);
+                }
+            }
+        }
+        let response = req.send().await.map_err(|e| (network_error(e), None))?;
+        check_status(response).await
     }
 }
 
-/// The OpenAI-compatible dialect: `POST {url}/chat/completions`.
-#[derive(Clone)]
-struct OpenAi {
-    endpoint: String,
-    model_name: String,
-    api_key: Option<String>,
-    client: reqwest::Client,
-}
-
 #[async_trait::async_trait]
-impl ModelProvider for OpenAi {
+impl ModelProvider for HttpModelProvider {
     fn model_name(&self) -> Option<&str> {
         Some(&self.model_name)
     }
@@ -114,115 +253,87 @@ impl ModelProvider for OpenAi {
         &self,
         request: ChatRequest,
     ) -> anyhow::Result<Box<dyn ModelCompletionStream>> {
-        let mut body = serde_json::json!({
-            "model": self.model_name,
-            "messages": openai_messages(&request.messages),
-            "stream": true,
-            "stream_options": { "include_usage": true },
-        });
-        if let Some(key) = &request.cache_key {
-            body["prompt_cache_key"] = serde_json::Value::String(key.clone());
+        let body = self.build_request_body(&request);
+        let mut attempt = 0u32;
+        let response = loop {
+            match self.send_once(&body).await {
+                Ok(resp) => break resp,
+                Err((err, retry_after)) => {
+                    let retryable = is_retryable_failure(&err);
+                    if !retryable || attempt >= self.max_retries {
+                        return Err(err);
+                    }
+                    let delay = compute_retry_delay(self.retry_base_delay, attempt, retry_after);
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        };
+        match self.api {
+            crate::config::Api::Openai => Ok(Box::new(SseStream::new(
+                response.bytes_stream(),
+                OpenAiWire,
+            ))),
+            crate::config::Api::Anthropic => Ok(Box::new(SseStream::new(
+                response.bytes_stream(),
+                AnthropicWire,
+            ))),
         }
-        if !request.tools.is_empty() {
-            body["tools"] = openai_tools(&request.tools);
-        }
-        if let Some(effort) = &request.reasoning_effort
-            && !effort.is_empty()
-        {
-            body["reasoning_effort"] = serde_json::Value::String(effort.clone());
-        }
-        let mut req = self
-            .client
-            .post(&self.endpoint)
-            .header("Accept", "text/event-stream")
-            .json(&body);
-        if let Some(key) = &self.api_key {
-            req = req.bearer_auth(key);
-        }
-        let response = check_status(req.send().await.map_err(network_error)?).await?;
-        Ok(Box::new(SseStream::new(
-            response.bytes_stream(),
-            OpenAiWire,
-        )))
     }
 }
 
-/// The Anthropic-compatible dialect: `POST {url}/v1/messages`.
-#[derive(Clone)]
-struct Anthropic {
-    endpoint: String,
-    model_name: String,
-    api_key: Option<String>,
-    client: reqwest::Client,
+fn is_retryable_failure(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ModelFailure>()
+        .is_some_and(|f| matches!(f.kind, ErrorKind::Throttled | ErrorKind::Network))
 }
 
-#[async_trait::async_trait]
-impl ModelProvider for Anthropic {
-    fn model_name(&self) -> Option<&str> {
-        Some(&self.model_name)
+fn compute_retry_delay(base: Duration, attempt: u32, retry_after: Option<Duration>) -> Duration {
+    if let Some(explicit) = retry_after {
+        return explicit.min(MAX_RETRY_DELAY);
     }
-
-    async fn complete(
-        &self,
-        request: ChatRequest,
-    ) -> anyhow::Result<Box<dyn ModelCompletionStream>> {
-        let (system, messages) = anthropic_messages(&request.messages);
-        let mut body = serde_json::json!({
-            "model": self.model_name,
-            "messages": messages,
-            "max_tokens": request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
-            "stream": true,
-        });
-        if let Some(system) = system {
-            body["system"] = system;
-        }
-        if !request.tools.is_empty() {
-            body["tools"] = anthropic_tools(&request.tools);
-        }
-        if let Some(effort) = &request.reasoning_effort
-            && !effort.is_empty()
-        {
-            let budget = match effort.as_str() {
-                "low" => 2_048,
-                "medium" => 8_192,
-                "high" => 16_384,
-                "max" => 32_768,
-                _ => 8_192,
-            };
-            body["thinking"] = serde_json::json!({
-                "type": "enabled",
-                "budget_tokens": budget,
-            });
-        }
-        let mut req = self
-            .client
-            .post(&self.endpoint)
-            .header("Accept", "text/event-stream")
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
-        if let Some(key) = &self.api_key {
-            req = req.header("x-api-key", key);
-        }
-        let response = check_status(req.send().await.map_err(network_error)?).await?;
-        Ok(Box::new(SseStream::new(
-            response.bytes_stream(),
-            AnthropicWire,
-        )))
+    let exp_mult = 1u32.checked_shl(attempt.min(10)).unwrap_or(1024);
+    let raw = base.saturating_mul(exp_mult).min(MAX_RETRY_DELAY);
+    let raw_ms = raw.as_millis().min(u128::from(u64::MAX)) as u64;
+    if raw_ms == 0 {
+        return Duration::ZERO;
     }
+    // Equal jitter in [0.5 * raw, raw] without external RNG dependencies.
+    static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0)
+        ^ JITTER_SEQ
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mixed = seed.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let half = raw_ms / 2;
+    let jittered = half + (mixed % (raw_ms - half + 1));
+    Duration::from_millis(jittered)
 }
 
 /// A non-success reply becomes an error carrying the endpoint's own message:
 /// the body is the only place a provider says why a request was refused.
-async fn check_status(response: reqwest::Response) -> anyhow::Result<reqwest::Response> {
+async fn check_status(
+    response: reqwest::Response,
+) -> Result<reqwest::Response, (anyhow::Error, Option<Duration>)> {
     if response.status().is_success() {
         return Ok(response);
     }
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
     let body = response.text().await.unwrap_or_default();
     let message = format!("model endpoint returned {status}: {}", body.trim());
     let lower = body.to_ascii_lowercase();
     let kind = if status.as_u16() == 429 {
         ErrorKind::Throttled
+    } else if status.is_server_error() {
+        ErrorKind::Network
     } else if lower.contains("context_length")
         || lower.contains("context length")
         || lower.contains("prompt is too long")
@@ -231,12 +342,15 @@ async fn check_status(response: reqwest::Response) -> anyhow::Result<reqwest::Re
     } else {
         ErrorKind::Other
     };
-    Err(ModelFailure {
-        kind,
-        message,
-        partial_text: None,
-    }
-    .into())
+    Err((
+        ModelFailure {
+            kind,
+            message,
+            partial_text: None,
+        }
+        .into(),
+        retry_after,
+    ))
 }
 
 fn network_error(error: impl std::fmt::Display) -> anyhow::Error {
@@ -287,6 +401,20 @@ fn loose_json(text: &str) -> serde_json::Value {
     serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_string()))
 }
 
+fn text_block_is_redundant(text: &str, fallback_text: &str) -> bool {
+    text.is_empty()
+        || text == fallback_text
+        || (!fallback_text.is_empty() && fallback_text.contains(text))
+}
+
+fn blocks_are_all_redundant_text(fallback_text: &str, blocks: &[ContentBlock]) -> bool {
+    !fallback_text.is_empty()
+        && blocks.iter().all(|b| match b {
+            ContentBlock::Text(t) => text_block_is_redundant(t, fallback_text),
+            _ => false,
+        })
+}
+
 fn openai_blocks_value(fallback_text: &str, blocks: &[ContentBlock]) -> serde_json::Value {
     let mut parts = Vec::with_capacity(blocks.len() + 1);
     if !fallback_text.is_empty() {
@@ -295,7 +423,7 @@ fn openai_blocks_value(fallback_text: &str, blocks: &[ContentBlock]) -> serde_js
     for block in blocks {
         match block {
             ContentBlock::Text(t) => {
-                if !t.is_empty() && t != fallback_text {
+                if !text_block_is_redundant(t, fallback_text) {
                     parts.push(serde_json::json!({ "type": "text", "text": t }));
                 }
             }
@@ -342,7 +470,7 @@ fn anthropic_blocks_value(fallback_text: &str, blocks: &[ContentBlock]) -> serde
     for block in blocks {
         match block {
             ContentBlock::Text(t) => {
-                if !t.is_empty() && t != fallback_text {
+                if !text_block_is_redundant(t, fallback_text) {
                     parts.push(serde_json::json!({ "type": "text", "text": t }));
                 }
             }
@@ -415,7 +543,9 @@ fn openai_messages(messages: &[Message]) -> serde_json::Value {
                 // addressed; dropping it beats sending a request the provider
                 // refuses wholesale.
                 Role::Tool => m.tool_call_id.as_ref().map(|id| {
-                    let content = if m.blocks.is_empty() {
+                    let content = if m.blocks.is_empty()
+                        || blocks_are_all_redundant_text(&m.content, &m.blocks)
+                    {
                         serde_json::Value::String(m.content.clone())
                     } else {
                         openai_blocks_value(&m.content, &m.blocks)
@@ -441,7 +571,9 @@ fn anthropic_messages(messages: &[Message]) -> (Option<serde_json::Value>, serde
             let results: Vec<_> = group
                 .iter()
                 .map(|m| {
-                    let content = if m.blocks.is_empty() {
+                    let content = if m.blocks.is_empty()
+                        || blocks_are_all_redundant_text(&m.content, &m.blocks)
+                    {
                         serde_json::Value::String(m.content.clone())
                     } else {
                         anthropic_blocks_value(&m.content, &m.blocks)
@@ -504,6 +636,10 @@ struct Accumulated {
     output_tokens: u64,
     cached_input_tokens: Option<u64>,
     truncated: bool,
+    /// Whether the provider emitted an explicit terminal signal (`finish_reason`
+    /// on OpenAI or `message_stop` on Anthropic). A clean TCP EOF without this
+    /// signal is treated as a retryable network error rather than a valid reply.
+    terminated: bool,
     /// One still-open call per stream position: Chat Completions streams
     /// parallel calls by `tool_calls[].index` (later fragments of a call omit
     /// its id and name), and Anthropic numbers its content blocks the same way.
@@ -585,8 +721,16 @@ impl Wire for OpenAiWire {
         let Some(choice) = data.get("choices").and_then(|c| c.get(0)) else {
             return Mapped::Nothing;
         };
-        if choice.get("finish_reason").and_then(|v| v.as_str()) == Some("length") {
-            acc.truncated = true;
+        let finish_reason = choice.get("finish_reason").and_then(|v| v.as_str());
+        match finish_reason {
+            Some("stop") | Some("tool_calls") => {
+                acc.terminated = true;
+            }
+            Some("length") => {
+                acc.truncated = true;
+                acc.terminated = true;
+            }
+            Some(_) | None => {}
         }
         let block = choice.get("index").and_then(as_u32).unwrap_or(0);
         // The whole chunk is consumed before any delta is returned: the
@@ -646,17 +790,19 @@ impl Wire for OpenAiWire {
                 text: text.to_string(),
             });
         }
+        if let Some(other) = finish_reason
+            && !matches!(other, "stop" | "tool_calls" | "length")
+        {
+            return Mapped::End(Err(anyhow::anyhow!(
+                "model stopped early: finish_reason {other}"
+            )));
+        }
         if !deltas.is_empty() {
             return Mapped::Deltas(deltas);
         }
-        match choice.get("finish_reason").and_then(|v| v.as_str()) {
-            // The stream itself ends at `[DONE]` or on close; usage can arrive
-            // in chunks after `finish_reason`, so neither ends the mapping.
-            Some("stop") | Some("tool_calls") | Some("length") | None => Mapped::Nothing,
-            Some(other) => Mapped::End(Err(anyhow::anyhow!(
-                "model stopped early: finish_reason {other}"
-            ))),
-        }
+        // Usage can arrive in chunks after `finish_reason`, so `finish_reason`
+        // records terminal evidence without terminating the stream early.
+        Mapped::Nothing
     }
 }
 
@@ -764,7 +910,10 @@ impl Wire for AnthropicWire {
                     _ => Mapped::Nothing,
                 }
             }
-            Some("message_stop") => Mapped::End(Ok(())),
+            Some("message_stop") => {
+                acc.terminated = true;
+                Mapped::End(Ok(()))
+            }
             Some("error") => Mapped::End(Err(anyhow::anyhow!("model error: {data}"))),
             _ => Mapped::Nothing,
         }
@@ -1011,6 +1160,13 @@ impl<W: Wire> ModelCompletionStream for SseStream<W> {
                 partial_text: Some(std::mem::take(&mut self.acc.text)),
             }
             .into()),
+            None if !self.acc.terminated => Err(ModelFailure {
+                kind: ErrorKind::Network,
+                message: "model stream ended before terminal signal".to_string(),
+                partial_text: (!self.acc.text.is_empty())
+                    .then(|| std::mem::take(&mut self.acc.text)),
+            }
+            .into()),
             None => Ok(self.acc.completion()),
         }
     }
@@ -1019,6 +1175,8 @@ impl<W: Wire> ModelCompletionStream for SseStream<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Api;
+    use molecule_host::hooks::ToolChoice;
 
     fn feed(parser: &mut SseParser, text: &str) -> Vec<(String, serde_json::Value)> {
         parser.feed(text.as_bytes());
@@ -1127,7 +1285,15 @@ mod tests {
 
     #[tokio::test]
     async fn provider_cached_input_usage_is_reported() {
-        let (_, openai) = run_wire(OpenAiWire, "data: {\"usage\":{\"prompt_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":12}}}\n\ndata: [DONE]\n\n").await;
+        let (_, openai) = run_wire(
+            OpenAiWire,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":12}}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
         assert_eq!(openai.unwrap().usage.cached_input_tokens, Some(12));
         let (_, anthropic) = run_wire(AnthropicWire, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8,\"cache_read_input_tokens\":12}}}\n\ndata: {\"type\":\"message_stop\"}\n\n").await;
         assert_eq!(anthropic.unwrap().usage.cached_input_tokens, Some(12));
@@ -1268,6 +1434,7 @@ mod tests {
         let sse = concat!(
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"act\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n",
         );
         let (deltas, completion) = run_wire(OpenAiWire, sse).await;
@@ -1539,6 +1706,294 @@ data: {"type":"message_stop"}
                 "type": "image",
                 "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" }
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_openai_clean_eof_without_finish_reason_fails_as_retryable_network() {
+        let server = wiremock::MockServer::start().await;
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"partial text\"}}]}\n\n";
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = provider_with_key(
+            client().unwrap(),
+            &format!("{}/v1", server.uri()),
+            Api::Openai,
+            Some("gpt-test".to_string()),
+            None,
+        );
+        let mut stream = provider
+            .complete(ChatRequest {
+                messages: vec![Message {
+                    role: Role::User,
+                    content: "hi".to_string(),
+                    blocks: vec![],
+                    reasoning: None,
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                }],
+                tools: vec![],
+                max_tokens: None,
+                tool_choice: ToolChoice::Auto,
+                reasoning_effort: None,
+                cache_key: None,
+            })
+            .await
+            .unwrap();
+        while stream.next_delta().await.unwrap().is_some() {}
+        let err = stream.finish().await.unwrap_err();
+        let failure = err
+            .downcast_ref::<ModelFailure>()
+            .expect("expected ModelFailure");
+        assert_eq!(failure.kind, ErrorKind::Network);
+        assert!(failure.message.contains("terminal signal"));
+        assert_eq!(failure.partial_text.as_deref(), Some("partial text"));
+    }
+
+    #[tokio::test]
+    async fn test_openai_done_without_finish_reason_fails_and_trailing_usage_succeeds() {
+        let server = wiremock::MockServer::start().await;
+        // 1. `[DONE]` with no `finish_reason` must fail as retryable Network.
+        let missing_finish = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/bad/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(missing_finish),
+            )
+            .mount(&server)
+            .await;
+
+        let bad = provider_with_key(
+            client().unwrap(),
+            &format!("{}/bad", server.uri()),
+            Api::Openai,
+            Some("gpt-test".to_string()),
+            None,
+        );
+        let req = ChatRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: "hi".to_string(),
+                blocks: vec![],
+                reasoning: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            }],
+            tools: vec![],
+            max_tokens: Some(4096),
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
+            cache_key: None,
+        };
+        let mut s = bad.complete(req.clone()).await.unwrap();
+        while s.next_delta().await.unwrap().is_some() {}
+        let err = s.finish().await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ModelFailure>().unwrap().kind,
+            ErrorKind::Network
+        );
+
+        // 2. `finish_reason: "stop"` followed by a trailing usage-only frame + `[DONE]` succeeds
+        //    and forwards `max_tokens` on the request body.
+        let with_trailing_usage = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/good/chat/completions"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "max_tokens": 4096
+            })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(with_trailing_usage),
+            )
+            .mount(&server)
+            .await;
+
+        let good = provider_with_key(
+            client().unwrap(),
+            &format!("{}/good", server.uri()),
+            Api::Openai,
+            Some("gpt-test".to_string()),
+            None,
+        );
+        let mut s = good.complete(req).await.unwrap();
+        while s.next_delta().await.unwrap().is_some() {}
+        let completion = s.finish().await.expect("trailing usage frame succeeds");
+        assert_eq!(completion.message.content, "done");
+        assert_eq!(completion.usage.input_tokens, 12);
+        assert_eq!(completion.usage.output_tokens, 4);
+    }
+
+    #[tokio::test]
+    async fn test_anthropic_clean_eof_without_message_stop_fails() {
+        let server = wiremock::MockServer::start().await;
+        let sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cut off\"}}\n\n"
+        );
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/messages"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = provider_with_key(
+            client().unwrap(),
+            &server.uri(),
+            Api::Anthropic,
+            Some("claude-test".to_string()),
+            None,
+        );
+        let mut stream = provider
+            .complete(ChatRequest {
+                messages: vec![Message {
+                    role: Role::User,
+                    content: "hi".to_string(),
+                    blocks: vec![],
+                    reasoning: None,
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                }],
+                tools: vec![],
+                max_tokens: None,
+                tool_choice: ToolChoice::Auto,
+                reasoning_effort: None,
+                cache_key: None,
+            })
+            .await
+            .unwrap();
+        while stream.next_delta().await.unwrap().is_some() {}
+        let err = stream.finish().await.unwrap_err();
+        let failure = err.downcast_ref::<ModelFailure>().unwrap();
+        assert_eq!(failure.kind, ErrorKind::Network);
+        assert_eq!(failure.partial_text.as_deref(), Some("cut off"));
+    }
+
+    #[tokio::test]
+    async fn test_configurable_retries_default_zero_and_retry_on_429() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = wiremock::MockServer::start().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_resp = attempts.clone();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = attempts_resp.fetch_add(1, Ordering::SeqCst);
+                if n == 0 || n == 1 {
+                    wiremock::ResponseTemplate::new(429)
+                        .insert_header("retry-after", "0")
+                        .set_body_string("rate limited")
+                } else {
+                    wiremock::ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                        )
+                }
+            })
+            .mount(&server)
+            .await;
+
+        let req = ChatRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: "hi".to_string(),
+                blocks: vec![],
+                reasoning: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+            }],
+            tools: vec![],
+            max_tokens: None,
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
+            cache_key: None,
+        };
+
+        // Default `provider_with_key` has `max_retries == 0` -> makes exactly 1 request.
+        let zero = provider_with_key(
+            client().unwrap(),
+            &format!("{}/v1", server.uri()),
+            Api::Openai,
+            Some("gpt-test".to_string()),
+            None,
+        );
+        let err = zero.complete(req.clone()).await.err().expect("429 error");
+        assert_eq!(
+            err.downcast_ref::<ModelFailure>().unwrap().kind,
+            ErrorKind::Throttled
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        // Explicit `.with_max_retries(2)` retries the second 429 and succeeds on attempt 3.
+        let retrying = HttpModelProvider::new(
+            client().unwrap(),
+            &format!("{}/v1", server.uri()),
+            Api::Openai,
+            Some("gpt-test".to_string()),
+            None,
+        )
+        .with_max_retries(2)
+        .with_retry_base_delay(std::time::Duration::from_millis(1));
+        let mut stream = retrying.complete(req).await.expect("retry succeeds");
+        while stream.next_delta().await.unwrap().is_some() {}
+        let completion = stream.finish().await.unwrap();
+        assert_eq!(completion.message.content, "ok");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn test_tool_result_text_blocks_do_not_duplicate_fallback_text() {
+        let payload = "unique-mcp-payload-12345";
+        let fenced = format!("<untrusted_tool_result>\n{payload}\n</untrusted_tool_result>");
+        let msg = Message {
+            role: Role::Tool,
+            content: fenced.clone(),
+            blocks: vec![ContentBlock::Text(payload.to_string())],
+            reasoning: None,
+            tool_calls: vec![],
+            tool_call_id: Some("t1".to_string()),
+        };
+
+        let oai = openai_messages(std::slice::from_ref(&msg));
+        let oai_json = serde_json::to_string(&oai[0]).unwrap();
+        assert_eq!(
+            oai_json.matches(payload).count(),
+            1,
+            "OpenAI wire message must contain payload once: {oai_json}"
+        );
+        assert_eq!(oai[0]["content"], serde_json::json!(fenced));
+
+        let (_, anth) = anthropic_messages(&[msg]);
+        let anth_json = serde_json::to_string(&anth[0]).unwrap();
+        assert_eq!(
+            anth_json.matches(payload).count(),
+            1,
+            "Anthropic wire message must contain payload once: {anth_json}"
         );
     }
 }

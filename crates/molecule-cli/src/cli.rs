@@ -503,12 +503,15 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
 
     model.apply_env_defaults();
     let url = model.require_url()?.to_string();
-    let provider = crate::model::provider_with_key(
-        crate::model::client()?,
-        &url,
-        model.api.unwrap_or_default(),
-        model.name.clone(),
-        model.api_key()?,
+    let provider: Arc<dyn ModelProvider> = Arc::new(
+        crate::model::HttpModelProvider::new(
+            crate::model::client()?,
+            &url,
+            model.api.unwrap_or_default(),
+            model.name.clone(),
+            model.api_key()?,
+        )
+        .with_max_retries(3),
     );
     let action_space = match opts.action_space {
         Some(space) => space,
@@ -526,6 +529,7 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
         DEFAULT_SYSTEM_PROMPT,
     )?;
     let plan = opts.plan || agent_settings.plan.unwrap_or(false);
+    let shell_enabled = agent_settings.shell_enabled.unwrap_or(true);
     let reasoning_effort = opts
         .reasoning_effort
         .map(str::to_owned)
@@ -667,6 +671,7 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
     });
     let mut config = HostConfig::new(registry.clone())
         .limits(limits)
+        .shell_enabled(shell_enabled)
         .model_provider(metered_provider)
         .event_sink(sink.clone() as Arc<dyn EventSink>)
         .control_source(control.clone())
@@ -727,6 +732,7 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
             ActionSpaceArg::Tools => ActionSpace::Tools,
             ActionSpaceArg::Bash => ActionSpace::Bash,
         },
+        shell_enabled,
         limits: AgentLimits {
             max_turns: run_limits.max_turns,
             deadline_ms: run_limits.deadline_secs.saturating_mul(1_000),

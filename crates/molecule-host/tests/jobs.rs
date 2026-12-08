@@ -32,6 +32,7 @@ fn request(input: &str) -> RunRequest {
         config: AgentConfig {
             system_prompt: "You are a careful coding agent.".to_string(),
             action_space: ActionSpace::Tools,
+            shell_enabled: true,
             limits: AgentLimits {
                 max_turns: 16,
                 deadline_ms: 600_000,

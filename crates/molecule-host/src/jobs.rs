@@ -26,6 +26,15 @@ const OUTPUT_RETAIN_BYTES: usize = 256 * 1024;
 /// Largest output read returned to a caller. Matches the engine's 64 KiB cap.
 pub const OUTPUT_READ_LIMIT: usize = 64 * 1024;
 
+/// Maximum number of completed/terminal jobs retained in memory per session.
+/// Oldest finished jobs beyond this cap are evicted; active (`Running` or
+/// `Stopping`) jobs are never evicted.
+pub const MAX_RETAINED_TERMINAL_JOBS: usize = 64;
+
+/// Maximum buffered bytes retained in [`Readiness::pending`] for an unterminated
+/// stdout line while watching for a service `ready.log` pattern.
+const MAX_READINESS_PENDING_BYTES: usize = 64 * 1024;
+
 /// Why a wait returned before the job ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WaitAbort {
@@ -82,6 +91,9 @@ struct Job {
     abort: Option<ChildAbort>,
     /// The admitted turn that started this job, captured at insertion.
     origin: JobOrigin,
+    /// Monotonic sequence assigned when this job reaches a terminal state,
+    /// used to evict oldest finished jobs beyond [`MAX_RETAINED_TERMINAL_JOBS`].
+    finished_seq: Option<u64>,
 }
 
 enum JobBody {
@@ -327,11 +339,50 @@ impl Readiness {
         while let Some(end) = self.pending.find('\n') {
             let line: String = self.pending.drain(..=end).collect();
             if pattern.is_match(&line) {
+                self.pending.clear();
                 return true;
             }
         }
+        // Bound partial-line memory when a service writes long non-newline output.
+        if self.pending.len() > MAX_READINESS_PENDING_BYTES {
+            let mut drop_to = self.pending.len() - MAX_READINESS_PENDING_BYTES;
+            while !self.pending.is_char_boundary(drop_to) {
+                drop_to += 1;
+            }
+            self.pending.drain(..drop_to);
+        }
         // A final line without a newline can still match.
-        pattern.is_match(&self.pending)
+        if pattern.is_match(&self.pending) {
+            self.pending.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release pending buffer and disable further regex scanning once ready.
+    fn clear(&mut self) {
+        self.pattern = None;
+        self.pending.clear();
+        self.pending.shrink_to_fit();
+    }
+}
+
+/// Evict the oldest terminal jobs when their count exceeds `max_terminal`.
+/// Active (`Running` / `Stopping`) jobs are never removed.
+fn evict_excess_terminal_jobs(jobs: &mut BTreeMap<String, Job>, max_terminal: usize) {
+    let mut terminal: Vec<(u64, String)> = jobs
+        .iter()
+        .filter(|(_, job)| job.state.is_terminal())
+        .map(|(id, job)| (job.finished_seq.unwrap_or(0), id.clone()))
+        .collect();
+    if terminal.len() <= max_terminal {
+        return;
+    }
+    terminal.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let excess = terminal.len() - max_terminal;
+    for (_, id) in terminal.into_iter().take(excess) {
+        jobs.remove(&id);
     }
 }
 
@@ -343,6 +394,7 @@ pub struct SessionJobs {
 
 struct SessionInner {
     next: AtomicU64,
+    finish_seq: AtomicU64,
     jobs: RwLock<BTreeMap<String, Job>>,
     /// Foreground cancel of the reply that is running now, if any.
     foreground: Mutex<Option<Arc<AtomicBool>>>,
@@ -372,6 +424,7 @@ impl SessionJobs {
         Self {
             inner: Arc::new(SessionInner {
                 next: AtomicU64::new(1),
+                finish_seq: AtomicU64::new(0),
                 jobs: RwLock::new(BTreeMap::new()),
                 foreground: Mutex::new(None),
                 origin: Mutex::new(JobOrigin::default()),
@@ -559,6 +612,7 @@ impl SessionJobs {
             wake: wake.clone(),
             abort: None,
             origin,
+            finished_seq: None,
         };
         self.inner.jobs.write().await.insert(native_id.clone(), job);
         // Register before the drainer can observe an exit. Otherwise a
@@ -627,6 +681,7 @@ impl SessionJobs {
             wake,
             abort: Some(abort),
             origin,
+            finished_seq: None,
         };
         self.inner.jobs.write().await.insert(native_id.clone(), job);
         self.acknowledge(&native_id).await?;
@@ -858,18 +913,25 @@ impl SessionJobs {
             };
             if job.state.is_terminal() {
                 None
-            } else if job.stop.load(Ordering::SeqCst)
-                || job.state == JobState::Stopping
-                || self.session_stopping()
-            {
-                job.finish(JobState::Canceled, None, Some("stopped".to_string()));
-                Some(job.snapshot())
             } else {
-                if result_json.is_some() {
-                    job.result_json = result_json;
+                if job.stop.load(Ordering::SeqCst)
+                    || job.state == JobState::Stopping
+                    || self.session_stopping()
+                {
+                    job.finish(JobState::Canceled, None, Some("stopped".to_string()));
+                } else {
+                    if result_json.is_some() {
+                        job.result_json = result_json;
+                    }
+                    job.finish(state, None, summary);
                 }
-                job.finish(state, None, summary);
-                Some(job.snapshot())
+                if job.finished_seq.is_none() {
+                    job.finished_seq =
+                        Some(self.inner.finish_seq.fetch_add(1, Ordering::Relaxed) + 1);
+                }
+                let snap = job.snapshot();
+                evict_excess_terminal_jobs(&mut jobs, MAX_RETAINED_TERMINAL_JOBS);
+                Some(snap)
             }
         };
         if let Some(snapshot) = snapshot {
@@ -934,15 +996,26 @@ impl SessionJobs {
                         OutputChunk::Stderr(bytes) => (bytes.clone(), false),
                     };
                     let matched = is_stdout && readiness.observe(&bytes);
-                    let mut jobs = self.inner.jobs.write().await;
-                    if let Some(job) = jobs.get_mut(&native_id) {
-                        job.output.push(&bytes);
-                        if matched && !job.ready {
-                            // Readiness is distinct from exit: the job
-                            // stays running, readiness waiters wake.
-                            job.ready = true;
-                            job.wake.notify_waiters();
+                    let ready_snapshot = {
+                        let mut jobs = self.inner.jobs.write().await;
+                        if let Some(job) = jobs.get_mut(&native_id) {
+                            job.output.push(&bytes);
+                            if matched && !job.ready {
+                                // Readiness is distinct from exit: the job
+                                // stays running, readiness waiters wake.
+                                job.ready = true;
+                                job.wake.notify_waiters();
+                                Some(job.snapshot())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
                         }
+                    };
+                    if let Some(snapshot) = ready_snapshot {
+                        readiness.clear();
+                        self.notify_changed(snapshot).await;
                     }
                 }
                 Some(None) => {
@@ -981,7 +1054,12 @@ impl SessionJobs {
                 return;
             };
             job.finish(state, exit_code, summary);
-            job.snapshot()
+            if job.finished_seq.is_none() {
+                job.finished_seq = Some(self.inner.finish_seq.fetch_add(1, Ordering::Relaxed) + 1);
+            }
+            let snap = job.snapshot();
+            evict_excess_terminal_jobs(&mut jobs, MAX_RETAINED_TERMINAL_JOBS);
+            snap
         };
         self.notify_changed(snapshot).await;
     }
@@ -1502,5 +1580,182 @@ mod tests {
         );
         let snapshot = jobs.get(&id).await.expect("job retained");
         assert_eq!(snapshot.state, JobState::Running);
+    }
+
+    #[tokio::test]
+    async fn terminal_jobs_evict_oldest_beyond_cap_preserving_running_jobs() {
+        let jobs = SessionJobs::new();
+        let make_launch = |i: usize| JobLaunch {
+            disposition: JobDisposition::Background,
+            tool_call_id: format!("tool-{i}"),
+            label: format!("job-{i}"),
+            mode: JobMode::Finite,
+            name: String::new(),
+            ready_log: String::new(),
+        };
+
+        // Keep 2 active running jobs that must never be evicted.
+        let running_a = jobs
+            .insert_command_id(
+                jobs.allocate(),
+                CommandJob {
+                    launch: make_launch(0),
+                    label: "running-a".into(),
+                    command: "sleep 30".into(),
+                    cwd: "/work".into(),
+                    parent_native_id: None,
+                },
+                crate::process::ChildProcess::still_running(),
+            )
+            .await
+            .expect("running a");
+        let running_b = jobs
+            .insert_command_id(
+                jobs.allocate(),
+                CommandJob {
+                    launch: make_launch(1),
+                    label: "running-b".into(),
+                    command: "sleep 30".into(),
+                    cwd: "/work".into(),
+                    parent_native_id: None,
+                },
+                crate::process::ChildProcess::still_running(),
+            )
+            .await
+            .expect("running b");
+
+        let total_finished = MAX_RETAINED_TERMINAL_JOBS + 10;
+        let mut finished_ids = Vec::with_capacity(total_finished);
+        for i in 0..total_finished {
+            let id = jobs
+                .insert_command_id(
+                    jobs.allocate(),
+                    CommandJob {
+                        launch: make_launch(i + 2),
+                        label: format!("done-{i}"),
+                        command: "true".into(),
+                        cwd: "/work".into(),
+                        parent_native_id: None,
+                    },
+                    crate::process::ChildProcess::finished(0),
+                )
+                .await
+                .expect("finished job");
+            let snap = jobs.wait(&id).await.expect("wait finished");
+            assert_eq!(snap.state, JobState::Succeeded);
+            finished_ids.push(id);
+        }
+
+        let listed = jobs.list().await;
+        assert_eq!(listed.len(), MAX_RETAINED_TERMINAL_JOBS + 2);
+        assert!(jobs.get(&running_a).await.is_some());
+        assert!(jobs.get(&running_b).await.is_some());
+        for evicted in &finished_ids[..10] {
+            assert!(
+                jobs.get(evicted).await.is_none(),
+                "expected oldest finished job {evicted} to be evicted"
+            );
+        }
+        for kept in &finished_ids[10..] {
+            assert!(
+                jobs.get(kept).await.is_some(),
+                "expected recent finished job {kept} to be retained"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_pending_is_bounded_and_notify_changed_fires_on_ready() {
+        let launch = JobLaunch {
+            disposition: JobDisposition::Background,
+            tool_call_id: "t1".into(),
+            label: "svc".into(),
+            mode: JobMode::Service,
+            name: "api".into(),
+            ready_log: "READY".into(),
+        };
+        let mut readiness = Readiness::new(&launch).expect("readiness");
+        let giant_chunk = vec![b'x'; MAX_READINESS_PENDING_BYTES * 2];
+        assert!(!readiness.observe(&giant_chunk));
+        assert!(
+            readiness.pending.len() <= MAX_READINESS_PENDING_BYTES,
+            "pending buffer must be bounded, got {}",
+            readiness.pending.len()
+        );
+        assert!(readiness.observe(b"\nREADY\n"));
+        assert!(readiness.pending.is_empty());
+
+        // Verify `drive_command` calls `observer.changed` when `ready` flips to true.
+        struct RecordingObserver {
+            changes: std::sync::Mutex<Vec<JobSnapshot>>,
+        }
+        #[async_trait::async_trait]
+        impl JobObserver for RecordingObserver {
+            async fn registered(&self, _: JobOrigin, _: JobSnapshot) -> Result<(), String> {
+                Ok(())
+            }
+            async fn changed(&self, _: JobOrigin, snapshot: JobSnapshot) -> Result<(), String> {
+                self.changes.lock().unwrap().push(snapshot);
+                Ok(())
+            }
+        }
+
+        let jobs = SessionJobs::new();
+        let observer = Arc::new(RecordingObserver {
+            changes: std::sync::Mutex::new(Vec::new()),
+        });
+        jobs.set_observer(observer.clone());
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let child = crate::process::ChildProcess::from_channel_for_test(rx);
+        let id = jobs
+            .insert_command_id(
+                jobs.allocate(),
+                CommandJob {
+                    launch,
+                    label: "svc".into(),
+                    command: "serve".into(),
+                    cwd: "/work".into(),
+                    parent_native_id: None,
+                },
+                child,
+            )
+            .await
+            .expect("insert service");
+
+        tx.send(OutputChunk::Stdout(b"booting...\n".to_vec()))
+            .await
+            .unwrap();
+        tx.send(OutputChunk::Stdout(b"READY\n".to_vec()))
+            .await
+            .unwrap();
+
+        let ready_snap = tokio::time::timeout(Duration::from_secs(2), jobs.wait_ready(&id))
+            .await
+            .expect("ready within timeout")
+            .expect("wait_ready ok");
+        assert!(ready_snap.ready);
+        assert_eq!(ready_snap.state, JobState::Running);
+
+        // Poll briefly for the async `notify_changed` after lock drop.
+        let mut saw_ready_change = false;
+        for _ in 0..50 {
+            if observer
+                .changes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.native_id == id && s.ready && s.state == JobState::Running)
+            {
+                saw_ready_change = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            saw_ready_change,
+            "observer.changed must fire when service readiness flips to true"
+        );
+        drop(tx);
     }
 }

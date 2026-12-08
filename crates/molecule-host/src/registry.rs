@@ -14,13 +14,13 @@ pub struct Registry {
     components: HashMap<String, Component>,
     names: Vec<String>,
     _ticker: Arc<EpochTicker>,
-    /// Compiled agent binaries, keyed by their exact bytes.
+    /// Compiled agent binaries, keyed by the SHA-256 digest of their raw wasm bytes.
     ///
     /// `Host::run_agent` accepts raw wasm, so without this every run of the
-    /// same binary pays a full wasmtime compile. Keying by the bytes keeps
-    /// each component tied to the binary that produced it, and clones of the
-    /// registry share one cache.
-    agent_cache: Arc<Mutex<HashMap<Vec<u8>, Component>>>,
+    /// same binary pays a full wasmtime compile. Keying by the 32-byte digest
+    /// avoids retaining multi-megabyte wasm copies as map keys, and clones of
+    /// the registry share one cache.
+    agent_cache: Arc<Mutex<HashMap<[u8; 32], Component>>>,
     /// Where precompiled components are kept between processes, if anywhere.
     cache_dir: Option<PathBuf>,
 }
@@ -36,6 +36,18 @@ fn require_epoch_interruption(engine: &Engine) -> anyhow::Result<()> {
 }
 
 impl Registry {
+    /// Build the default Wasmtime engine used by [`Registry::load`],
+    /// [`Registry::load_cached`], and [`Registry::precompile_dir`].
+    ///
+    /// Embedders precompiling `.wasm` -> `.cwasm` at image build time MUST use
+    /// the same engine configuration so `.cwasm` files deserialize cleanly.
+    pub fn default_engine() -> anyhow::Result<Engine> {
+        let mut config = wasmtime::Config::new();
+        config.wasm_component_model(true);
+        config.epoch_interruption(true);
+        Ok(Engine::new(&config)?)
+    }
+
     /// Create a new empty Registry for an engine.
     ///
     /// The engine must have `epoch_interruption` enabled; other engines are rejected.
@@ -72,11 +84,47 @@ impl Registry {
     /// cannot be written, such as a read-only directory, only costs the
     /// compile.
     pub fn load_cached(dir: &Path, cache: Option<&Path>) -> anyhow::Result<Self> {
-        let mut config = wasmtime::Config::new();
-        config.wasm_component_model(true);
-        config.epoch_interruption(true);
-        let engine = Engine::new(&config)?;
+        let engine = Self::default_engine()?;
         Self::load_inner(dir, engine, cache)
+    }
+
+    /// Precompile every `*.wasm` in `dir` to `<stem>-<sha256>.cwasm` inside
+    /// `dir` (with `molecule-agent.wasm` stored under stem `"agent"` so
+    /// [`Registry::component_from_bytes`] hits it directly on cold start).
+    ///
+    /// Returns the number of `.wasm` components precompiled or already cached.
+    pub fn precompile_dir(dir: &Path) -> anyhow::Result<usize> {
+        Self::precompile_dir_into(dir, dir)
+    }
+
+    /// Precompile every `*.wasm` in `dir` into `cache` using [`Self::default_engine`].
+    ///
+    /// Returns the number of `.wasm` components precompiled or already cached.
+    pub fn precompile_dir_into(dir: &Path, cache: &Path) -> anyhow::Result<usize> {
+        let engine = Self::default_engine()?;
+        if !dir.exists() {
+            return Ok(0);
+        }
+        let mut count = 0usize;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("wasm") {
+                continue;
+            }
+            let Some(raw_stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let stem = if raw_stem == "molecule-agent" {
+                "agent"
+            } else {
+                raw_stem
+            };
+            let wasm_bytes = fs::read(&path)?;
+            precompile_one(&engine, cache, stem, &wasm_bytes)?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     /// Load registry using an existing engine, caching in `dir`.
@@ -111,6 +159,13 @@ impl Registry {
                     Some(s) => s.to_string(),
                     None => continue,
                 };
+                // `molecule-agent.wasm` is an agent component (compiled via
+                // `component_from_bytes` under stem `"agent"`), not a shell
+                // command. Skip loading it into command `components`/`names`
+                // so it is neither compiled twice nor exposed as a command.
+                if stem == "molecule-agent" {
+                    continue;
+                }
 
                 let wasm_bytes = fs::read(&path)?;
                 let component = compile_cached(&engine, cache, &stem, &wasm_bytes)?;
@@ -171,64 +226,103 @@ impl Registry {
         self.names.clone()
     }
 
-    /// Compile an agent binary for this registry's engine, reusing an earlier
-    /// compilation of the same bytes: in memory, then in the cache directory.
-    ///
-    /// The cache lock is held across the compile, so concurrent runs of one
-    /// binary compile it once. A different binary never reuses a component.
     /// Fast-path lookup for an already-compiled agent component without
     /// cloning `bytes` or blocking on compilation.
     pub fn cached_component_for_bytes(&self, bytes: &[u8]) -> Option<Component> {
+        let digest = sha256_bytes(bytes);
         self.agent_cache
             .lock()
             .expect("agent component cache")
-            .get(bytes)
+            .get(&digest)
             .cloned()
     }
 
+    /// Compile an agent binary for this registry's engine, reusing an earlier
+    /// compilation of the same bytes: in memory, then in the cache directory.
+    ///
+    /// Compilation runs outside the `agent_cache` mutex so concurrent lookups
+    /// and unrelated tokio tasks are never stalled behind a cold compile.
     pub fn component_from_bytes(&self, bytes: &[u8]) -> anyhow::Result<Component> {
-        let mut cache = self.agent_cache.lock().expect("agent component cache");
-        if let Some(component) = cache.get(bytes) {
-            return Ok(component.clone());
+        let digest = sha256_bytes(bytes);
+        if let Some(component) = self
+            .agent_cache
+            .lock()
+            .expect("agent component cache")
+            .get(&digest)
+            .cloned()
+        {
+            return Ok(component);
         }
         let component = compile_cached(&self.engine, self.cache_dir.as_deref(), "agent", bytes)?;
-        cache.insert(bytes.to_vec(), component.clone());
-        Ok(component)
+        let mut cache = self.agent_cache.lock().expect("agent component cache");
+        Ok(cache.entry(digest).or_insert(component).clone())
     }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+fn sha256_hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn precompile_one(engine: &Engine, cache: &Path, stem: &str, wasm: &[u8]) -> anyhow::Result<()> {
+    let digest = sha256_hex(&sha256_bytes(wasm));
+    let entry = cache.join(format!("{stem}-{digest}.cwasm"));
+    if entry.is_file() {
+        // SAFETY: cache directory is embedder-owned and wasmtime validates the
+        // version/configuration header before trusting the image.
+        if unsafe { Component::deserialize_file(engine, &entry) }.is_ok() {
+            return Ok(());
+        }
+    }
+    let precompiled = engine.precompile_component(wasm)?;
+    write_entry(cache, &entry, &precompiled)?;
+    if stem != "agent" {
+        remove_stale(cache, stem, &entry);
+    }
+    Ok(())
 }
 
 /// Compiles `wasm` for `engine`, through the cache entry
 /// `<cache>/<stem>-<sha256>.cwasm` when there is a cache. A fresh entry
 /// replaces the other `<stem>-*.cwasm` entries, except for agents, which a
 /// registry may hold several of.
+///
+/// Uses [`Component::deserialize_file`] so precompiled `.cwasm` files are
+/// `mmap`'d demand-paged rather than copied into heap RAM.
 fn compile_cached(
     engine: &Engine,
     cache: Option<&Path>,
     stem: &str,
     wasm: &[u8],
 ) -> anyhow::Result<Component> {
-    use sha2::{Digest, Sha256};
-
     let Some(cache) = cache else {
         return Ok(Component::from_binary(engine, wasm)?);
     };
-    let digest: String = Sha256::digest(wasm)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let digest = sha256_hex(&sha256_bytes(wasm));
     let entry = cache.join(format!("{stem}-{digest}.cwasm"));
-    if let Ok(precompiled) = fs::read(&entry) {
+    if entry.is_file() {
         // SAFETY: the entry was written by `precompile_component` for this
         // content, in a cache directory only the embedder writes; wasmtime
         // refuses bytes from another version or configuration, which then
         // fall through to a recompile.
-        if let Ok(component) = unsafe { Component::deserialize(engine, &precompiled) } {
+        if let Ok(component) = unsafe { Component::deserialize_file(engine, &entry) } {
             return Ok(component);
         }
     }
     let precompiled = engine.precompile_component(wasm)?;
-    if write_entry(cache, &entry, &precompiled).is_ok() && stem != "agent" {
-        remove_stale(cache, stem, &entry);
+    if write_entry(cache, &entry, &precompiled).is_ok() {
+        if stem != "agent" {
+            remove_stale(cache, stem, &entry);
+        }
+        // SAFETY: we just wrote `entry` via `precompile_component` on this engine;
+        // deserializing from the file `mmap`s the code instead of retaining a heap copy.
+        if let Ok(component) = unsafe { Component::deserialize_file(engine, &entry) } {
+            return Ok(component);
+        }
     }
     // SAFETY: `precompiled` came from `precompile_component` on this engine.
     Ok(unsafe { Component::deserialize(engine, &precompiled) }?)
@@ -393,5 +487,52 @@ mod tests {
             format!("{err:#}").contains("epoch_interruption"),
             "got: {err:#}"
         );
+    }
+
+    #[test]
+    fn test_precompile_dir_and_skip_molecule_agent_from_command_names() {
+        let dir = tempfile::tempdir().expect("components");
+        let cmd_bytes = value_component(42);
+        let agent_bytes = value_component(99);
+        std::fs::write(dir.path().join("tool.wasm"), &cmd_bytes).expect("write tool");
+        std::fs::write(dir.path().join("molecule-agent.wasm"), &agent_bytes).expect("write agent");
+
+        let count = Registry::precompile_dir(dir.path()).expect("precompile_dir");
+        assert_eq!(count, 2);
+
+        let cwasm_names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".cwasm"))
+            .collect();
+        assert!(
+            cwasm_names.iter().any(|n| n.starts_with("tool-")),
+            "expected tool-*.cwasm, got {cwasm_names:?}"
+        );
+        assert!(
+            cwasm_names.iter().any(|n| n.starts_with("agent-")),
+            "expected agent-*.cwasm for molecule-agent.wasm, got {cwasm_names:?}"
+        );
+
+        let registry = Registry::load(dir.path()).expect("load");
+        assert!(registry.get("tool").is_some());
+        assert!(
+            registry.get("molecule-agent").is_none(),
+            "molecule-agent must not be loaded as a command"
+        );
+        assert!(!registry.names().iter().any(|n| n == "molecule-agent"));
+        assert_eq!(
+            call_value(registry.engine(), registry.get("tool").unwrap()),
+            42
+        );
+
+        // Agent lookup hits precompiled `agent-*.cwasm` and populates SHA-256 cache.
+        assert!(registry.cached_component_for_bytes(&agent_bytes).is_none());
+        let agent_comp = registry
+            .component_from_bytes(&agent_bytes)
+            .expect("agent component");
+        assert_eq!(call_value(registry.engine(), &agent_comp), 99);
+        assert!(registry.cached_component_for_bytes(&agent_bytes).is_some());
     }
 }

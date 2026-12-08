@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::control::{Control, ControlSource, NoControl};
@@ -230,6 +231,27 @@ pub trait ToolHost {
             })
             .collect()
     }
+
+    /// Restores persisted file read ledger and seen scoped `AGENTS.md` paths
+    /// from a resumed [`SessionState`].
+    fn restore_session_state(
+        &mut self,
+        _read_ledger: &BTreeMap<String, u64>,
+        _seen_agents_md: &[String],
+    ) {
+    }
+
+    /// Exports the current file read ledger for persistence in [`SessionState`].
+    /// Returns `None` if this tool host does not maintain a workspace ledger.
+    fn export_read_ledger(&self) -> Option<BTreeMap<String, u64>> {
+        None
+    }
+
+    /// Exports seen scoped `AGENTS.md` paths for persistence in [`SessionState`].
+    /// Returns `None` if this tool host does not track scoped instructions.
+    fn export_seen_agents_md(&self) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// Policy boundary: every call is checked before it runs.
@@ -366,21 +388,114 @@ fn canonical_args(args_json: &str) -> String {
     }
 }
 
+/// Extracts a JSON value from `answer`:
+/// 1. Direct JSON parse of the trimmed answer.
+/// 2. A fenced code block (` ```json ... ``` ` or ` ``` ... ``` `, `~~~`) embedded
+///    in prose — requiring a single unambiguous JSON block (preferring `json`-tagged
+///    fences when present).
+/// 3. A single unambiguous outermost JSON object (`{...}`) or array (`[...]`)
+///    embedded in prose.
+pub fn extract_answer_json(answer: &str) -> Result<Value, String> {
+    let trimmed = answer.trim();
+    let direct_err = match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => return Ok(value),
+        Err(err) => err,
+    };
+
+    // 1. Scan fenced code blocks embedded in prose.
+    let mut json_tagged: Vec<Value> = Vec::new();
+    let mut untagged: Vec<Value> = Vec::new();
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim_start();
+        let fence = if line.starts_with("```") {
+            Some("```")
+        } else if line.starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        };
+        if let Some(marker) = fence {
+            let info = line[marker.len()..].trim();
+            let is_json_tag = info.eq_ignore_ascii_case("json");
+            let mut body_lines = Vec::new();
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < lines.len() {
+                if lines[j].trim_start().starts_with(marker)
+                    && lines[j].trim_start()[marker.len()..].trim().is_empty()
+                {
+                    closed = true;
+                    break;
+                }
+                body_lines.push(lines[j]);
+                j += 1;
+            }
+            if closed {
+                let candidate = body_lines.join("\n");
+                if let Ok(val) = serde_json::from_str::<Value>(candidate.trim()) {
+                    if is_json_tag {
+                        json_tagged.push(val);
+                    } else {
+                        untagged.push(val);
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if json_tagged.len() == 1 {
+        return Ok(json_tagged.pop().unwrap());
+    }
+    if json_tagged.len() > 1 {
+        return Err("answer contains multiple JSON fenced blocks".to_string());
+    }
+    if untagged.len() == 1 {
+        return Ok(untagged.pop().unwrap());
+    }
+    if untagged.len() > 1 {
+        return Err("answer contains multiple JSON fenced blocks".to_string());
+    }
+
+    // 2. Scan for a single unambiguous outermost JSON object or array in prose.
+    let mut candidates: Vec<Value> = Vec::new();
+    let mut offset = 0;
+    while offset < trimmed.len() {
+        let ch = trimmed[offset..].chars().next().unwrap();
+        if ch == '{' || ch == '[' {
+            let mut de =
+                serde_json::Deserializer::from_str(&trimmed[offset..]).into_iter::<Value>();
+            if let Some(Ok(val)) = de.next()
+                && matches!(val, Value::Object(_) | Value::Array(_))
+            {
+                let consumed = de.byte_offset().max(ch.len_utf8());
+                candidates.push(val);
+                offset += consumed;
+                continue;
+            }
+        }
+        offset += ch.len_utf8();
+    }
+    if candidates.len() == 1 {
+        return Ok(candidates.pop().unwrap());
+    }
+    if candidates.len() > 1 {
+        return Err("answer contains multiple JSON objects/arrays".to_string());
+    }
+
+    Err(format!("answer is not JSON: {direct_err}"))
+}
+
 /// Validates a final answer against an optional JSON Schema. Returns `Ok(())`
 /// when there is no schema or the answer matches it.
 pub fn check_answer(answer: &str, schema: Option<&Value>) -> Result<(), String> {
     let Some(schema) = schema else {
         return Ok(());
     };
-    let trimmed = answer.trim();
-    let json = trimmed
-        .strip_prefix("```json\n")
-        .or_else(|| trimmed.strip_prefix("```\n"))
-        .and_then(|text| text.strip_suffix("```"))
-        .map(str::trim)
-        .unwrap_or(trimmed);
-    let instance: Value =
-        serde_json::from_str(json).map_err(|e| format!("answer is not JSON: {e}"))?;
+    let instance = extract_answer_json(answer)?;
     let validator =
         jsonschema::validator_for(schema).map_err(|e| format!("invalid schema: {e}"))?;
     let errors: Vec<String> = validator
@@ -478,31 +593,71 @@ pub fn run_resumed(
         control,
     } = io;
     let start = now_ms();
+    let initial_read_ledger = stored.read_ledger;
+    let initial_seen_agents_md = stored.seen_agents_md;
+    tools.restore_session_state(&initial_read_ledger, &initial_seen_agents_md);
     let mut history = stored.history;
     history.push(Message::User(input.to_string()));
     if let Some(schema) = config.answer_schema {
         history.push(Message::Nudge(format!(
-            "Answer using JSON matching this schema:\n{schema}"
+            "{}{schema}",
+            crate::compaction::SCHEMA_NUDGE_PREFIX
         )));
     }
     let mut stuck = StuckTracker::with_failure_limit(config.max_identical_failures);
     let mut plan: Option<String> = stored.plan;
-    let mut retries_left = config.answer_repair_attempts.unwrap_or(1);
+    let mut retries_left = config.answer_repair_attempts.unwrap_or(2);
     let mut compaction =
         Compaction::from_session(&stored.summary, stored.stub_passes, stored.fold_passes);
     let mut canceled = false;
     let mut inbox: Vec<Control> = Vec::new();
     let mut steers: Vec<String> = Vec::new();
+    let mut turns_used: u32 = 0;
+    let mut msg_seq: u32 = 0;
+    let mut in_repair = false;
 
-    for step in 0..config.bounds.max_turns {
+    let session_extras = |tools: &dyn ToolHost| -> (BTreeMap<String, u64>, Vec<String>) {
+        (
+            tools
+                .export_read_ledger()
+                .unwrap_or_else(|| initial_read_ledger.clone()),
+            tools
+                .export_seen_agents_md()
+                .unwrap_or_else(|| initial_seen_agents_md.clone()),
+        )
+    };
+
+    while turns_used < config.bounds.max_turns || in_repair {
+        msg_seq += 1;
+        if !in_repair {
+            turns_used += 1;
+        }
         // Each model message gets its own id, unique within the run, so a
         // message's deltas and its final text pair up (design §2.1).
-        let msg = format!("{MODEL_MSG}-{}", step + 1);
+        let msg = format!("{MODEL_MSG}-{msg_seq}");
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-            return finish(Status::Deadline, String::new(), history, plan, &compaction);
+            let (read_ledger, seen_agents_md) = session_extras(tools);
+            return finish_with_extras(
+                Status::Deadline,
+                String::new(),
+                history,
+                plan,
+                &compaction,
+                read_ledger,
+                seen_agents_md,
+            );
         }
         if let Some(status) = drain_control(control, &mut history, &mut inbox) {
-            return finish(status, String::new(), history, plan, &compaction);
+            let (read_ledger, seen_agents_md) = session_extras(tools);
+            return finish_with_extras(
+                status,
+                String::new(),
+                history,
+                plan,
+                &compaction,
+                read_ledger,
+                seen_agents_md,
+            );
         }
         ensure_plan_in_history(&mut history, plan.as_deref());
         let bounds = config.bounds;
@@ -521,24 +676,57 @@ pub fn run_resumed(
                 }
             },
         ) {
-            Ok(Some(status)) => return finish(status, String::new(), history, plan, &compaction),
+            Ok(Some(status)) => {
+                let (read_ledger, seen_agents_md) = session_extras(tools);
+                return finish_with_extras(
+                    status,
+                    String::new(),
+                    history,
+                    plan,
+                    &compaction,
+                    read_ledger,
+                    seen_agents_md,
+                );
+            }
             Ok(None) => {}
             Err(e) => {
-                return finish(
+                let (read_ledger, seen_agents_md) = session_extras(tools);
+                return finish_with_extras(
                     Status::Failed,
                     format!("compaction error: {e}"),
                     history,
                     plan,
                     &compaction,
+                    read_ledger,
+                    seen_agents_md,
                 );
             }
         }
+        ensure_schema_in_history(&mut history, config.answer_schema);
         ensure_plan_in_history(&mut history, plan.as_deref());
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-            return finish(Status::Deadline, String::new(), history, plan, &compaction);
+            let (read_ledger, seen_agents_md) = session_extras(tools);
+            return finish_with_extras(
+                Status::Deadline,
+                String::new(),
+                history,
+                plan,
+                &compaction,
+                read_ledger,
+                seen_agents_md,
+            );
         }
         if let Some(status) = drain_control(control, &mut history, &mut inbox) {
-            return finish(status, String::new(), history, plan, &compaction);
+            let (read_ledger, seen_agents_md) = session_extras(tools);
+            return finish_with_extras(
+                status,
+                String::new(),
+                history,
+                plan,
+                &compaction,
+                read_ledger,
+                seen_agents_md,
+            );
         }
 
         let mut image_budget = crate::compaction::DEFAULT_IMAGE_BUDGET;
@@ -574,10 +762,28 @@ pub fn run_resumed(
                 sink.delta(delta);
             }
             if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-                return finish(Status::Deadline, String::new(), history, plan, &compaction);
+                let (read_ledger, seen_agents_md) = session_extras(tools);
+                return finish_with_extras(
+                    Status::Deadline,
+                    String::new(),
+                    history,
+                    plan,
+                    &compaction,
+                    read_ledger,
+                    seen_agents_md,
+                );
             }
             if let Some(status) = drain_control(control, &mut history, &mut inbox) {
-                return finish(status, String::new(), history, plan, &compaction);
+                let (read_ledger, seen_agents_md) = session_extras(tools);
+                return finish_with_extras(
+                    status,
+                    String::new(),
+                    history,
+                    plan,
+                    &compaction,
+                    read_ledger,
+                    seen_agents_md,
+                );
             }
             match res {
                 Ok(turn) => break turn,
@@ -606,33 +812,75 @@ pub fn run_resumed(
                         image_budget = 2;
                         image_chunk = 2;
                     } else {
-                        let forced_window = (bounds.context_window / 2).max(1_024);
-                        if crate::compaction::recent_start(&history, forced_window)
-                            > compaction.first_unsummarized()
-                        {
-                            let middle_start = compaction.first_unsummarized();
-                            let middle_end =
-                                crate::compaction::recent_start(&history, forced_window);
-                            let summary = model
-                                .summarize(&history[middle_start..middle_end])
-                                .unwrap_or_else(|_| compaction.summary.clone());
-                            let bounded = crate::compaction::enforce_summary_bound(&summary);
-                            history =
-                                crate::compaction::fold_middle(&history, &bounded, forced_window);
-                            compaction.summary = bounded;
-                            compaction.fold_passes += 1;
+                        let half_window = (bounds.context_window / 2).max(1_024);
+                        // If the provider rejected context length even when our byte
+                        // estimate is smaller than 30% of `half_window`, fold down to
+                        // `MIN_RECENT_TURNS` (window = 0) while keeping the real
+                        // `bounds.context_window` as the summarizer chunk budget.
+                        let forced_window =
+                            if crate::compaction::recent_start(&history, half_window)
+                                > compaction.first_unsummarized(&history)
+                            {
+                                half_window
+                            } else {
+                                0
+                            };
+                        match fold_history(
+                            &mut history,
+                            forced_window,
+                            bounds.context_window,
+                            model,
+                            &mut compaction,
+                            &mut |history| {
+                                if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
+                                    Some(Status::Deadline)
+                                } else {
+                                    drain_control(control, history, &mut inbox)
+                                }
+                            },
+                        ) {
+                            Ok(Some(status)) => {
+                                let (read_ledger, seen_agents_md) = session_extras(tools);
+                                return finish_with_extras(
+                                    status,
+                                    String::new(),
+                                    history,
+                                    plan,
+                                    &compaction,
+                                    read_ledger,
+                                    seen_agents_md,
+                                );
+                            }
+                            Ok(None) => {
+                                ensure_schema_in_history(&mut history, config.answer_schema);
+                            }
+                            Err(fold_err) => {
+                                let (read_ledger, seen_agents_md) = session_extras(tools);
+                                return finish_with_extras(
+                                    Status::Failed,
+                                    format!("compaction error: {fold_err}"),
+                                    history,
+                                    plan,
+                                    &compaction,
+                                    read_ledger,
+                                    seen_agents_md,
+                                );
+                            }
                         }
                         image_budget = 0;
                         image_chunk = 1;
                     }
                 }
                 Err(e) => {
-                    return finish(
+                    let (read_ledger, seen_agents_md) = session_extras(tools);
+                    return finish_with_extras(
                         Status::Failed,
                         format!("model error: {e}"),
                         history,
                         plan,
                         &compaction,
+                        read_ledger,
+                        seen_agents_md,
                     );
                 }
             }
@@ -648,9 +896,21 @@ pub fn run_resumed(
 
         if turn.tool_calls.is_empty() {
             match check_answer(&turn.text, config.answer_schema) {
-                Ok(()) => return finish(Status::Completed, turn.text, history, plan, &compaction),
+                Ok(()) => {
+                    let (read_ledger, seen_agents_md) = session_extras(tools);
+                    return finish_with_extras(
+                        Status::Completed,
+                        turn.text,
+                        history,
+                        plan,
+                        &compaction,
+                        read_ledger,
+                        seen_agents_md,
+                    );
+                }
                 Err(error) if retries_left > 0 => {
                     retries_left -= 1;
+                    in_repair = true;
                     history.push(Message::Assistant {
                         text: turn.text,
                         reasoning: turn.reasoning,
@@ -659,9 +919,31 @@ pub fn run_resumed(
                     history.push(Message::Nudge(format!("{SCHEMA_RETRY}\n{error}")));
                     continue;
                 }
-                Err(e) => return finish(Status::Failed, e, history, plan, &compaction),
+                Err(e) => {
+                    let (read_ledger, seen_agents_md) = session_extras(tools);
+                    return finish_with_extras(
+                        Status::Failed,
+                        e,
+                        history,
+                        plan,
+                        &compaction,
+                        read_ledger,
+                        seen_agents_md,
+                    );
+                }
             }
         }
+        if in_repair && turns_used >= config.bounds.max_turns {
+            if retries_left > 0 {
+                retries_left -= 1;
+                history.push(Message::Nudge(format!(
+                    "{SCHEMA_RETRY}\nDo not call tools; reply directly with JSON matching the schema."
+                )));
+                continue;
+            }
+            break;
+        }
+        in_repair = false;
 
         history.push(Message::Assistant {
             text: turn.text.clone(),
@@ -716,6 +998,7 @@ pub fn run_resumed(
             }
         }
         history.extend(steers.drain(..).map(Message::User));
+        let (read_ledger, seen_agents_md) = session_extras(tools);
         sink.checkpoint(&SessionState {
             history: history.clone(),
             summary: compaction.summary.clone(),
@@ -723,15 +1006,41 @@ pub fn run_resumed(
             stub_passes: compaction.stub_passes,
             fold_passes: compaction.fold_passes,
             pending_call_ids: pending.clone(),
+            read_ledger: read_ledger.clone(),
+            seen_agents_md: seen_agents_md.clone(),
         });
         if canceled {
-            return finish_pending(Status::Canceled, history, plan, &compaction, pending);
+            return finish_pending_with_extras(
+                Status::Canceled,
+                history,
+                plan,
+                &compaction,
+                pending,
+                read_ledger,
+                seen_agents_md,
+            );
         }
         if !pending.is_empty() {
-            return finish_pending(Status::Deadline, history, plan, &compaction, pending);
+            return finish_pending_with_extras(
+                Status::Deadline,
+                history,
+                plan,
+                &compaction,
+                pending,
+                read_ledger,
+                seen_agents_md,
+            );
         }
         if stop {
-            return finish(Status::Stuck, String::new(), history, plan, &compaction);
+            return finish_with_extras(
+                Status::Stuck,
+                String::new(),
+                history,
+                plan,
+                &compaction,
+                read_ledger,
+                seen_agents_md,
+            );
         }
         if nudge {
             history.push(Message::Nudge(STUCK_NUDGE.to_string()));
@@ -743,7 +1052,29 @@ pub fn run_resumed(
     } else {
         String::new()
     };
-    finish(Status::MaxTurns, answer, history, plan, &compaction)
+    let (read_ledger, seen_agents_md) = session_extras(tools);
+    finish_with_extras(
+        Status::MaxTurns,
+        answer,
+        history,
+        plan,
+        &compaction,
+        read_ledger,
+        seen_agents_md,
+    )
+}
+
+fn ensure_schema_in_history(history: &mut Vec<Message>, schema: Option<&Value>) {
+    if let Some(schema) = schema {
+        let note = format!("{}{schema}", crate::compaction::SCHEMA_NUDGE_PREFIX);
+        let present = history
+            .iter()
+            .any(|message| matches!(message, Message::Nudge(text) if text == &note));
+        if !present {
+            let insert_at = usize::from(!history.is_empty());
+            history.insert(insert_at, Message::Nudge(note));
+        }
+    }
 }
 
 fn ensure_plan_in_history(history: &mut Vec<Message>, plan: Option<&str>) {
@@ -771,6 +1102,9 @@ struct Compaction {
     fold_passes: u32,
     summary: String,
     last_usage: Option<(u64, Vec<Message>)>,
+    /// Minimum estimated tokens before another `Pressure::Stub` pass may mutate
+    /// the prefix when a prior pass could not bring usage below `STUB_AT`.
+    stub_cooldown_until_tokens: u64,
 }
 
 impl Compaction {
@@ -780,20 +1114,69 @@ impl Compaction {
             fold_passes,
             summary: crate::compaction::enforce_summary_bound(summary),
             last_usage: None,
+            stub_cooldown_until_tokens: 0,
         }
     }
 
-    /// The first history index the running summary does not cover. The task is
-    /// index 0; once a fold has run, its summary note sits at index 1.
-    fn first_unsummarized(&self) -> usize {
-        1 + usize::from(self.fold_passes > 0)
+    /// The first history index the running summary does not cover. Index 0 is
+    /// the task (plus index 1 when pinned to an `answer_schema` nudge); once a
+    /// fold has run, its summary note sits right after the pinned prefix.
+    fn first_unsummarized(&self, history: &[Message]) -> usize {
+        crate::compaction::pinned_prefix_len(history).max(1) + usize::from(self.fold_passes > 0)
     }
 }
 
+/// Transactional chunked fold used by both `Pressure::Fold` and second
+/// context-length overflow recovery. Carries `compaction.summary` forward and
+/// propagates summarization errors before replacing `history`.
+fn fold_history(
+    history: &mut Vec<Message>,
+    fold_window: u32,
+    budget_window: u32,
+    model: &mut dyn ModelClient,
+    compaction: &mut Compaction,
+    check_stop: &mut dyn FnMut(&mut Vec<Message>) -> Option<Status>,
+) -> Result<Option<Status>, String> {
+    let middle_start = compaction.first_unsummarized(history);
+    let middle_end = crate::compaction::recent_start(history, fold_window);
+    if middle_end <= middle_start {
+        return Ok(None);
+    }
+    let original_len = history.len();
+    let mut summary = compaction.summary.clone();
+    let mut budget = crate::compaction::summary_budget(fold_window, &summary);
+    if budget == 0 && budget_window > fold_window {
+        budget = crate::compaction::summary_budget(budget_window, &summary);
+    }
+    if budget == 0 {
+        return Err("context window cannot fit the summary request and output".to_string());
+    }
+    for chunk in crate::compaction::summary_chunks(&history[middle_start..middle_end], budget) {
+        if let Some(status) = check_stop(history) {
+            return Ok(Some(status));
+        }
+        let mut request = Vec::with_capacity(chunk.len() + 1);
+        request.push(Message::Nudge(format!("Summary so far: {summary}")));
+        request.extend(chunk);
+        summary = crate::compaction::enforce_summary_bound(&model.summarize(&request)?);
+    }
+    if let Some(status) = check_stop(history) {
+        return Ok(Some(status));
+    }
+    // Steers received during summarization are not covered by this fold.
+    let mut folded =
+        crate::compaction::fold_middle(&history[..original_len], &summary, fold_window);
+    folded.extend(history.drain(original_len..));
+    *history = folded;
+    compaction.summary = summary;
+    compaction.fold_passes += 1;
+    compaction.stub_cooldown_until_tokens = 0;
+    Ok(None)
+}
+
 /// Compacts the history when its estimated size reaches a threshold: at the stub
-/// threshold the bulky middle outputs are stubbed, at the fold threshold the middle
-/// is summarized by a tool-free model call. Each pass runs whenever its threshold is
-/// reached, so a window that refills after a fold is compacted again.
+/// threshold the bulky middle outputs are stubbed with hysteresis, and at the
+/// fold threshold the middle is summarized by a tool-free model call.
 fn is_context_length_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("prompt is too long")
@@ -821,53 +1204,43 @@ fn compact_if_needed(
             .map(|(tokens, history)| (*tokens, history.as_slice())),
         bounds.fixed_overhead_tokens,
     );
+    let reset_at = (f64::from(window) * crate::compaction::STUB_TARGET) as u64;
     match crate::compaction::pressure(used, u64::from(window)) {
-        crate::compaction::Pressure::None => Ok(None),
+        crate::compaction::Pressure::None => {
+            if used <= reset_at {
+                compaction.stub_cooldown_until_tokens = 0;
+            }
+            Ok(None)
+        }
         crate::compaction::Pressure::Stub => {
+            if used < compaction.stub_cooldown_until_tokens {
+                return Ok(None);
+            }
             let before_idx = crate::compaction::recent_turns_floor(history);
             let stubbed = crate::compaction::stub_before_index(history, before_idx, offload_dir);
             if stubbed != *history {
                 *history = stubbed;
                 compaction.stub_passes += 1;
+                let after = crate::compaction::estimate_context_tokens(
+                    history,
+                    compaction
+                        .last_usage
+                        .as_ref()
+                        .map(|(tokens, history)| (*tokens, history.as_slice())),
+                    bounds.fixed_overhead_tokens,
+                );
+                // Enforce hysteresis after every stub pass: if non-stubbable
+                // history keeps context near or above `STUB_AT`, require at
+                // least `STUB_HYSTERESIS` of additional window growth before
+                // mutating the prefix again (killing rolling per-turn busts).
+                let hysteresis =
+                    ((f64::from(window) * crate::compaction::STUB_HYSTERESIS) as u64).max(1);
+                compaction.stub_cooldown_until_tokens = after.saturating_add(hysteresis);
             }
             Ok(None)
         }
         crate::compaction::Pressure::Fold => {
-            // With no turns beyond the running summary there is nothing to fold, and
-            // a fold would add no summary note while still counting as a pass.
-            if crate::compaction::recent_start(history, window) <= compaction.first_unsummarized() {
-                return Ok(None);
-            }
-            let original_len = history.len();
-            let middle_start = compaction.first_unsummarized();
-            let middle_end = crate::compaction::recent_start(history, window);
-            let mut summary = compaction.summary.clone();
-            let budget = crate::compaction::summary_budget(window, &summary);
-            if budget == 0 {
-                return Err("context window cannot fit the summary request and output".to_string());
-            }
-            for chunk in
-                crate::compaction::summary_chunks(&history[middle_start..middle_end], budget)
-            {
-                if let Some(status) = check_stop(history) {
-                    return Ok(Some(status));
-                }
-                let mut request = Vec::with_capacity(chunk.len() + 1);
-                request.push(Message::Nudge(format!("Summary so far: {summary}")));
-                request.extend(chunk);
-                summary = crate::compaction::enforce_summary_bound(&model.summarize(&request)?);
-            }
-            if let Some(status) = check_stop(history) {
-                return Ok(Some(status));
-            }
-            // Steers received during summarization are not covered by this fold.
-            let mut folded =
-                crate::compaction::fold_middle(&history[..original_len], &summary, window);
-            folded.extend(history.drain(original_len..));
-            *history = folded;
-            compaction.summary = summary;
-            compaction.fold_passes += 1;
-            Ok(None)
+            fold_history(history, window, window, model, compaction, check_stop)
         }
     }
 }
@@ -891,15 +1264,25 @@ fn drain_control(
     canceled.then_some(Status::Canceled)
 }
 
-fn finish(
+fn finish_with_extras(
     status: Status,
     answer: String,
     history: Vec<Message>,
     plan: Option<String>,
     compaction: &Compaction,
+    read_ledger: BTreeMap<String, u64>,
+    seen_agents_md: Vec<String>,
 ) -> Outcome {
     let completed = status == Status::Completed;
-    let mut outcome = finish_pending(status, history.clone(), plan, compaction, Vec::new());
+    let mut outcome = finish_pending_with_extras(
+        status,
+        history.clone(),
+        plan,
+        compaction,
+        Vec::new(),
+        read_ledger,
+        seen_agents_md,
+    );
     if completed {
         outcome.session.history.push(Message::Assistant {
             text: answer.clone(),
@@ -915,12 +1298,33 @@ fn finish(
 
 /// Ends a run whose last turn left `pending` calls unanswered. They are named in
 /// the session so a resumed run knows which calls never produced an observation.
+#[cfg(test)]
 fn finish_pending(
     status: Status,
     history: Vec<Message>,
     plan: Option<String>,
     compaction: &Compaction,
     pending: Vec<String>,
+) -> Outcome {
+    finish_pending_with_extras(
+        status,
+        history,
+        plan,
+        compaction,
+        pending,
+        BTreeMap::new(),
+        Vec::new(),
+    )
+}
+
+fn finish_pending_with_extras(
+    status: Status,
+    history: Vec<Message>,
+    plan: Option<String>,
+    compaction: &Compaction,
+    pending: Vec<String>,
+    read_ledger: BTreeMap<String, u64>,
+    seen_agents_md: Vec<String>,
 ) -> Outcome {
     let answer = if matches!(status, Status::MaxTurns | Status::Deadline) {
         history
@@ -944,6 +1348,8 @@ fn finish_pending(
             stub_passes: compaction.stub_passes,
             fold_passes: compaction.fold_passes,
             pending_call_ids: pending,
+            read_ledger,
+            seen_agents_md,
         },
         history,
     }
@@ -1108,9 +1514,85 @@ fn run_one(
     }
     let offload_dir = gate.tools.offload_dir().map(std::path::Path::to_path_buf);
     let mut res = gate.tools.invoke_rich(call);
+    normalize_and_cap_tool_result(call, &mut res, offload_dir.as_deref());
     emit_tool_output(gate.sink, call, &res.text);
-    res.text = cap_tool_output(call, res.text, res.is_error, offload_dir.as_deref());
     res
+}
+
+/// Normalizes and budgets ALL textual content across `res.text` and `res.blocks`
+/// together so text is never duplicated or stored uncapped in conversation history.
+///
+/// - If `res.blocks` contains only `ContentBlock::Text` items (no images, audio,
+///   or resource links), distinct text is collapsed into `res.text`, capped/offloaded
+///   once, and `res.blocks` is cleared.
+/// - If `res.blocks` is mixed (text + non-text blocks), redundant `Text` blocks
+///   already contained in `res.text` are dropped; if total text across `res.text`
+///   and remaining `Text` blocks exceeds `RESULT_CAP_CHARS`, all textual content is
+///   collapsed into `res.text` and capped/offloaded once while non-text blocks stay
+///   intact.
+fn normalize_and_cap_tool_result(
+    call: &ToolCall,
+    res: &mut ToolResultData,
+    offload: Option<&std::path::Path>,
+) {
+    let has_non_text = res
+        .blocks
+        .iter()
+        .any(|b| !matches!(b, ContentBlock::Text(_)));
+
+    if !has_non_text {
+        for block in res.blocks.drain(..) {
+            if let ContentBlock::Text(t) = block
+                && !t.is_empty()
+                && (res.text.is_empty() || !res.text.contains(t.as_str()))
+            {
+                if !res.text.is_empty() {
+                    res.text.push('\n');
+                }
+                res.text.push_str(&t);
+            }
+        }
+        let text = std::mem::take(&mut res.text);
+        res.text = cap_tool_output(call, text, res.is_error, offload);
+        return;
+    }
+
+    // Mixed result: drop redundant Text blocks already covered by `res.text`.
+    let existing_text = res.text.clone();
+    res.blocks.retain(|block| match block {
+        ContentBlock::Text(t) => {
+            !t.is_empty() && (existing_text.is_empty() || !existing_text.contains(t.as_str()))
+        }
+        _ => true,
+    });
+
+    let total_text_chars: usize = res.text.chars().count()
+        + res
+            .blocks
+            .iter()
+            .map(|b| match b {
+                ContentBlock::Text(t) => t.chars().count(),
+                _ => 0,
+            })
+            .sum::<usize>();
+
+    if total_text_chars > tools::RESULT_CAP_CHARS {
+        let mut non_text = Vec::with_capacity(res.blocks.len());
+        for block in res.blocks.drain(..) {
+            match block {
+                ContentBlock::Text(t) => {
+                    if !res.text.is_empty() {
+                        res.text.push('\n');
+                    }
+                    res.text.push_str(&t);
+                }
+                other => non_text.push(other),
+            }
+        }
+        res.blocks = non_text;
+        let text = std::mem::take(&mut res.text);
+        res.text = cap_tool_output(call, text, res.is_error, offload);
+    }
 }
 
 fn cap_tool_output(
@@ -4468,6 +4950,7 @@ mod loop_tests {
             stub_passes: 1,
             fold_passes: 1,
             pending_call_ids: Vec::new(),
+            ..SessionState::default()
         };
         let mut model = ScriptedModel {
             turns: VecDeque::from([final_turn("second done")]),
@@ -4948,5 +5431,600 @@ mod loop_tests {
                 "window={window}: expected >250 offloaded observations across 300 turns, got {file_count}"
             );
         }
+    }
+
+    #[test]
+    fn test_mcp_text_only_and_mixed_blocks_are_canonically_capped_without_duplication() {
+        struct RichMcpTools {
+            offload: std::path::PathBuf,
+        }
+        impl ToolHost for RichMcpTools {
+            fn specs(&self) -> Vec<String> {
+                vec!["big_text".into(), "mixed".into()]
+            }
+            fn is_read_only(&self, _: &str) -> bool {
+                false
+            }
+            fn invoke(&mut self, _: &ToolCall) -> Result<String, String> {
+                unreachable!()
+            }
+            fn invoke_rich(&mut self, call: &ToolCall) -> ToolResultData {
+                if call.name == "big_text" {
+                    let huge = "X".repeat(crate::tools::RESULT_CAP_CHARS * 4);
+                    ToolResultData {
+                        text: format!("<untrusted_tool_result>\n{huge}\n</untrusted_tool_result>"),
+                        blocks: vec![ContentBlock::Text(huge)],
+                        is_error: false,
+                    }
+                } else {
+                    let huge = "Y".repeat(crate::tools::RESULT_CAP_CHARS * 3);
+                    ToolResultData {
+                        text: "summary".to_string(),
+                        blocks: vec![
+                            ContentBlock::Text(huge),
+                            ContentBlock::ImageRef {
+                                mime_type: "image/png".into(),
+                                sha256: "a".repeat(64),
+                                bytes: 123,
+                            },
+                        ],
+                        is_error: false,
+                    }
+                }
+            }
+            fn offload_dir(&self) -> Option<&std::path::Path> {
+                Some(&self.offload)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                turn_call("big_text", "{}"),
+                turn_call("mixed", "{}"),
+                final_turn("done"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = RichMcpTools {
+            offload: dir.path().join("outputs"),
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let config = RunConfig {
+            bounds: bounds(6),
+            plan_enabled: false,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let out = run(
+            "task",
+            &config,
+            &mut model,
+            &mut tools,
+            &mut policy,
+            &mut sink,
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+
+        // 1. Text-only MCP blocks collapse into capped/offloaded `output` with empty `blocks`.
+        let obs_text = out
+            .history
+            .iter()
+            .find_map(|m| match m {
+                Message::Observation { output, blocks, .. } if output.contains("XXX") => {
+                    Some((output, blocks))
+                }
+                _ => None,
+            })
+            .expect("big_text observation");
+        assert!(
+            obs_text.1.is_empty(),
+            "text-only blocks must collapse to avoid duplication"
+        );
+        assert!(
+            obs_text.0.chars().count() <= crate::tools::RESULT_CAP_CHARS + 512,
+            "capped text unexpectedly large: {}",
+            obs_text.0.chars().count()
+        );
+        assert!(obs_text.0.contains("saved to"));
+
+        // 2. Mixed blocks cap text while retaining the ImageRef.
+        let obs_mixed = out
+            .history
+            .iter()
+            .find_map(|m| match m {
+                Message::Observation { output, blocks, .. }
+                    if blocks
+                        .iter()
+                        .any(|b| matches!(b, ContentBlock::ImageRef { .. })) =>
+                {
+                    Some((output, blocks))
+                }
+                _ => None,
+            })
+            .expect("mixed observation");
+        let total_text_chars: usize = obs_mixed.0.chars().count()
+            + obs_mixed
+                .1
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::Text(t) => Some(t.chars().count()),
+                    _ => None,
+                })
+                .sum::<usize>();
+        assert!(
+            total_text_chars <= crate::tools::RESULT_CAP_CHARS + 512,
+            "mixed text exceeded cap: {total_text_chars}"
+        );
+    }
+
+    #[test]
+    fn test_compaction_hysteresis_zero_mutations_50_to_70_and_cooldown_above_70() {
+        // (a) 10 consecutive turns between 55% and 68% context perform 0 prefix mutations.
+        let mut model = UsageModel {
+            turns: VecDeque::from(
+                (0..10)
+                    .map(|_| turn_call("image", "0"))
+                    .chain(std::iter::once(final_turn("done")))
+                    .collect::<Vec<_>>(),
+            ),
+            usage: VecDeque::from([
+                Some(55_000),
+                Some(57_000),
+                Some(59_000),
+                Some(61_000),
+                Some(62_500),
+                Some(64_000),
+                Some(65_000),
+                Some(66_000),
+                Some(67_000),
+                Some(68_000),
+                None,
+            ]),
+            last_usage: None,
+            requests: Vec::new(),
+        };
+        let config = RunConfig {
+            bounds: Bounds {
+                context_window: 100_000,
+                ..bounds(20)
+            },
+            plan_enabled: false,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let out = run(
+            "task",
+            &config,
+            &mut model,
+            &mut ImageTools,
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(out.session.stub_passes, 0);
+        for pair in model.requests.windows(2) {
+            assert!(
+                pair[1].starts_with(&pair[0]),
+                "prefix must not mutate between 55% and 68% context"
+            );
+        }
+
+        // (b) Above 70% (non-stubbable prefix keeps context at 72%..79%), hysteresis cooldown
+        //     fires ONE batch stub pass and then performs ZERO prefix mutations across the
+        //     following turns until +10% growth is reached.
+        let mut model = UsageModel {
+            turns: VecDeque::from(
+                (0..8)
+                    .map(|_| turn_call("image", "0"))
+                    .chain(std::iter::once(final_turn("done")))
+                    .collect::<Vec<_>>(),
+            ),
+            usage: VecDeque::from([
+                Some(72_000),
+                Some(73_000),
+                Some(74_000),
+                Some(75_000),
+                Some(76_000),
+                Some(77_000),
+                Some(78_000),
+                Some(79_000),
+                None,
+            ]),
+            last_usage: None,
+            requests: Vec::new(),
+        };
+        let out = run(
+            "task",
+            &config,
+            &mut model,
+            &mut ImageTools,
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(
+            out.session.stub_passes, 1,
+            "hysteresis cooldown must prevent rolling per-turn stubbing above 70%"
+        );
+    }
+
+    #[test]
+    fn test_second_context_overflow_folds_transactionally_and_preserves_summary() {
+        struct OverflowModel {
+            calls: usize,
+            summary_inputs: Vec<String>,
+            fail_summary: bool,
+        }
+        impl ModelClient for OverflowModel {
+            fn respond(
+                &mut self,
+                _history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, String> {
+                self.calls += 1;
+                match self.calls {
+                    1..=4 => Ok(turn_call("read", "{}")),
+                    5 | 6 => Err("context_length_exceeded: prompt is too long".to_string()),
+                    _ => Ok(final_turn("recovered")),
+                }
+            }
+            fn summarize(&mut self, history: &[Message]) -> Result<String, String> {
+                let text: String = history
+                    .iter()
+                    .map(|m| match m {
+                        Message::User(s) | Message::Nudge(s) => s.clone(),
+                        _ => String::new(),
+                    })
+                    .collect();
+                self.summary_inputs.push(text);
+                if self.fail_summary {
+                    Err("summarizer unavailable".to_string())
+                } else {
+                    Ok("merged summary with prior facts".to_string())
+                }
+            }
+        }
+        struct BulkyTool;
+        impl ToolHost for BulkyTool {
+            fn specs(&self) -> Vec<String> {
+                vec!["read".into()]
+            }
+            fn is_read_only(&self, _: &str) -> bool {
+                false
+            }
+            fn invoke(&mut self, _: &ToolCall) -> Result<String, String> {
+                Ok("z".repeat(4_000))
+            }
+        }
+
+        let stored = SessionState {
+            history: vec![
+                Message::User("task".to_string()),
+                Message::Nudge("Summary of earlier turns:\nprior-fact-123".to_string()),
+            ],
+            summary: "prior-fact-123".to_string(),
+            fold_passes: 1,
+            ..SessionState::default()
+        };
+        let config = RunConfig {
+            bounds: Bounds {
+                context_window: 60_000,
+                ..bounds(10)
+            },
+            plan_enabled: false,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+
+        // 1. Successful overflow #2 carries prior summary into `summarize()`.
+        let mut model = OverflowModel {
+            calls: 0,
+            summary_inputs: Vec::new(),
+            fail_summary: false,
+        };
+        let mut tools = BulkyTool;
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let mut clock = 0u64;
+        let out = run_resumed(
+            "continue",
+            stored.clone(),
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(out.answer, "recovered");
+        assert!(
+            model
+                .summary_inputs
+                .iter()
+                .any(|s| s.contains("prior-fact-123")),
+            "second overflow fold must feed prior summary forward: {:?}",
+            model.summary_inputs
+        );
+
+        // 2. Failing summarizer on overflow #2 fails explicitly without silently discarding history.
+        let mut failing_model = OverflowModel {
+            calls: 0,
+            summary_inputs: Vec::new(),
+            fail_summary: true,
+        };
+        let out_err = run_resumed(
+            "continue",
+            stored,
+            &config,
+            RunIo {
+                model: &mut failing_model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+        assert_eq!(out_err.status, Status::Failed);
+        assert!(out_err.answer.contains("compaction error"));
+        assert_eq!(out_err.session.summary, "prior-fact-123");
+    }
+
+    #[test]
+    fn test_final_turn_schema_failure_gets_dedicated_repair_and_schema_pins_across_fold() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"]
+        });
+
+        // 1. max_turns = 1: final turn fails schema twice, repaired on attempt 2 (default 2 attempts).
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([
+                final_turn("not json"),
+                final_turn(r#"{"ok":"wrong-type"}"#),
+                final_turn("Here is the result:\n```json\n{\"ok\": true}\n```"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
+        let config = RunConfig {
+            bounds: bounds(1),
+            plan_enabled: false,
+            answer_schema: Some(&schema),
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let out = run(
+            "task",
+            &config,
+            &mut model,
+            &mut tools,
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(model.seen.len(), 3);
+
+        // 2. check_answer extracts fenced JSON and unambiguous outermost object, rejects ambiguous.
+        assert!(check_answer("Summary:\n```json\n{\"ok\":true}\n```", Some(&schema)).is_ok());
+        assert!(check_answer("Done! {\"ok\":true} all set.", Some(&schema)).is_ok());
+        assert!(check_answer("{\"ok\":true} and {\"ok\":false}", Some(&schema)).is_err());
+        assert!(check_answer("```json\n{\"ok\":123}\n```", Some(&schema)).is_err());
+
+        // 3. Schema nudge at history[1] remains pinned across compaction folds.
+        let mut history = vec![
+            Message::User("task".into()),
+            Message::Nudge(format!(
+                "{}{schema}",
+                crate::compaction::SCHEMA_NUDGE_PREFIX
+            )),
+        ];
+        for i in 0..8 {
+            history.push(Message::Assistant {
+                text: String::new(),
+                reasoning: None,
+                tool_calls: vec![ToolCall {
+                    id: format!("c{i}"),
+                    name: "read".into(),
+                    args_json: "{}".into(),
+                }],
+            });
+            history.push(Message::Observation {
+                call_id: format!("c{i}"),
+                output: "x".repeat(4_000),
+                blocks: vec![],
+                is_error: false,
+            });
+        }
+        let folded = crate::compaction::fold_middle(&history, "summary text", 10_000);
+        assert!(matches!(
+            &folded[1],
+            Message::Nudge(text) if text.starts_with(crate::compaction::SCHEMA_NUDGE_PREFIX)
+        ));
+        assert!(matches!(
+            &folded[2],
+            Message::Nudge(text) if text.contains("summary text")
+        ));
+    }
+
+    #[test]
+    fn test_session_state_persists_read_ledger_and_seen_agents_md_and_decodes_v1() {
+        // V1 JSON without `read_ledger` or `seen_agents_md` decodes cleanly.
+        let v1_json = br#"{"version":1,"state":{"history":[{"User":"hi"}],"summary":"","plan":null,"stub_passes":0,"fold_passes":0,"pending_call_ids":[]}}"#;
+        let decoded = SessionState::decode(v1_json).expect("v1 decode");
+        assert!(decoded.read_ledger.is_empty());
+        assert!(decoded.seen_agents_md.is_empty());
+
+        // Real Builtins-backed ToolHost persists read_ledger and seen_agents_md across `run_resumed`.
+        struct BuiltinsHost(crate::tools::Builtins);
+        impl ToolHost for BuiltinsHost {
+            fn specs(&self) -> Vec<String> {
+                crate::tools::TOOLS_ACTION_SPACE
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            }
+            fn is_read_only(&self, name: &str) -> bool {
+                crate::tools::is_builtin_read_only(name)
+            }
+            fn invoke(&mut self, call: &ToolCall) -> Result<String, String> {
+                self.0.invoke_as(&call.id, &call.name, &call.args_json)
+            }
+            fn restore_session_state(
+                &mut self,
+                read_ledger: &std::collections::BTreeMap<String, u64>,
+                seen_agents_md: &[String],
+            ) {
+                self.0.restore_session_state(read_ledger, seen_agents_md);
+            }
+            fn export_read_ledger(&self) -> Option<std::collections::BTreeMap<String, u64>> {
+                Some(self.0.export_read_ledger())
+            }
+            fn export_seen_agents_md(&self) -> Option<Vec<String>> {
+                Some(self.0.export_seen_agents_md())
+            }
+        }
+        struct NoHost;
+        impl crate::bash::CommandHost for NoHost {
+            fn commands(&self) -> Vec<String> {
+                vec![]
+            }
+            fn spawn<'a>(
+                &'a self,
+                _: &'a str,
+                _: Vec<String>,
+                _: Vec<(String, String)>,
+                _: String,
+                _: Vec<u8>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<crate::bash::SpawnOutput, String>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async { Ok(crate::bash::SpawnOutput::default()) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("pkg");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("AGENTS.md"), "scoped rule").unwrap();
+        std::fs::write(sub.join("f.txt"), "old text").unwrap();
+
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+
+        // Turn 1: reads pkg/f.txt (sees scoped AGENTS.md and populates read_ledger).
+        let mut model1 = ScriptedModel {
+            turns: VecDeque::from([
+                turn_call("read_file", r#"{"path":"pkg/f.txt"}"#),
+                final_turn("read done"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut host1 = BuiltinsHost(crate::tools::Builtins::new(
+            crate::tools::Workspace::new(dir.path()),
+            std::sync::Arc::new(NoHost),
+        ));
+        let out1 = run(
+            "read file",
+            &config,
+            &mut model1,
+            &mut host1,
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(out1.status, Status::Completed);
+        assert!(!out1.session.read_ledger.is_empty());
+        assert!(!out1.session.seen_agents_md.is_empty());
+        let encoded = out1.session.encode();
+
+        // Turn 2 (brand new Builtins instance): edits pkg/f.txt WITHOUT re-reading,
+        // and re-reading pkg/f.txt does NOT re-inject AGENTS.md.
+        let mut model2 = ScriptedModel {
+            turns: VecDeque::from([
+                turn_call(
+                    "edit_file",
+                    r#"{"path":"pkg/f.txt","old":"old text","new":"new text"}"#,
+                ),
+                turn_call("read_file", r#"{"path":"pkg/f.txt"}"#),
+                final_turn("edited"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut host2 = BuiltinsHost(crate::tools::Builtins::new(
+            crate::tools::Workspace::new(dir.path()),
+            std::sync::Arc::new(NoHost),
+        ));
+        let mut control = NoControl;
+        let out2 = run_resumed(
+            "edit file",
+            SessionState::decode(&encoded).unwrap(),
+            &config,
+            RunIo {
+                model: &mut model2,
+                tools: &mut host2,
+                policy: &mut Policy { deny: None },
+                sink: &mut Recorder::default(),
+                control: &mut control,
+            },
+            &mut || 0,
+        );
+        assert_eq!(out2.status, Status::Completed);
+        assert_eq!(
+            std::fs::read_to_string(sub.join("f.txt")).unwrap(),
+            "new text"
+        );
+        let last_obs = out2
+            .history
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                Message::Observation { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(last_obs, "new text");
+        assert!(
+            !last_obs.contains("scoped rule"),
+            "AGENTS.md should not be re-injected on resumed turn: {last_obs}"
+        );
     }
 }

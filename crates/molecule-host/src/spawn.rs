@@ -203,6 +203,7 @@ fn child_request(
         config: Config {
             system_prompt: String::new(),
             action_space: parent.action_space,
+            shell_enabled: parent.shell_enabled,
             limits: AgentLimits {
                 max_turns: parent
                     .limits
@@ -433,6 +434,7 @@ mod tests {
         let mut parent = Config {
             system_prompt: String::new(),
             action_space: crate::hooks::ActionSpace::Bash,
+            shell_enabled: true,
             limits: AgentLimits {
                 max_turns: 9,
                 deadline_ms: 1000,

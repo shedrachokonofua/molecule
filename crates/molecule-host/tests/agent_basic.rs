@@ -38,6 +38,7 @@ fn request_with_schema(
         config: AgentConfig {
             system_prompt: "You are a careful coding agent.".to_string(),
             action_space,
+            shell_enabled: true,
             limits: AgentLimits {
                 max_turns: 12,
                 // The deadline also covers component compilation, and CI runs tests in parallel (job 34006).
