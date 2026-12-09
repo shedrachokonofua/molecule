@@ -27,6 +27,108 @@ pub const MAX_SUMMARY_BYTES: usize = (MAX_SUMMARY_TOKENS * 4) as usize;
 pub const SUMMARY_MAX_TOKENS: u32 = 4_096;
 /// Estimated token overhead reserved for the summarizer prompt and instructions.
 pub const SUMMARY_PROMPT_OVERHEAD_TOKENS: u64 = 256;
+/// Trailing user prompt appended to the unchanged conversation prefix during
+/// cache-preserving on-prefix compaction.
+pub const ON_PREFIX_COMPACTION_PROMPT: &str = "\
+Context compaction is required. Summarize the conversation so far so work can continue seamlessly without losing important state. Do not call tools; reply in plain text only.\n\
+Use these concise sections:\n\
+- Goal/Constraints: what the user asked for, requirements, and constraints.\n\
+- Progress/Decisions: completed work, key findings, choices made and their rationale.\n\
+- Files/Commands: exact file paths read or edited, important commands run, and any offloaded output paths.\n\
+- Current State & Next Steps: unresolved errors/blockers, in-progress state, and concrete next actions.\n\
+Preserve specific identifiers, file paths, and error messages; do not invent details. Do not duplicate instructions from AGENTS.md files (they will be re-loaded automatically when those directories are accessed again).";
+
+/// Minimum number of alphanumeric characters required for a compaction summary
+/// to be considered meaningful (rejects empty/trivial replies like `"ok"` or `"N/A"`).
+const MIN_SUMMARY_ALNUM_CHARS: usize = 10;
+
+/// Prefixes indicating a short bare refusal or error rather than a real summary.
+const REFUSAL_OR_ERROR_PREFIXES: &[&str] = &[
+    "i cannot ",
+    "i can't ",
+    "i am unable to ",
+    "i'm unable to ",
+    "i am sorry, i cannot",
+    "i'm sorry, i cannot",
+    "sorry, i cannot",
+    "sorry, i can't",
+    "as an ai",
+    "error:",
+    "model error:",
+    "internal server error",
+    "rate limit",
+    "context_length_exceeded",
+    "prompt is too long",
+    "unable to summarize",
+    "cannot summarize",
+    "no conversation to summarize",
+];
+
+/// Validates that a compaction summary returned by a model is non-empty,
+/// carries meaningful content, and is not a bare refusal or error string,
+/// then enforces [`MAX_SUMMARY_BYTES`].
+pub fn validate_compaction_summary(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("compaction summary was empty".to_string());
+    }
+    let alnum_count = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+    if alnum_count < MIN_SUMMARY_ALNUM_CHARS {
+        return Err(format!(
+            "compaction summary was too short ({alnum_count} alphanumeric chars)"
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let single_paragraph = !trimmed.contains('\n');
+    if trimmed.len() < 300
+        && single_paragraph
+        && REFUSAL_OR_ERROR_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+    {
+        return Err(format!(
+            "compaction summary looked like a refusal or error: {trimmed}"
+        ));
+    }
+    Ok(enforce_summary_bound(trimmed))
+}
+
+/// Formats a brief deterministic note of currently active (`Running` or
+/// `Stopping`) background jobs, sorted by `native_id`, for injection into a
+/// compaction fold so running job IDs are never lost across compaction.
+pub fn format_active_jobs_note(jobs: &[crate::bash::JobSnapshot]) -> Option<String> {
+    let mut active: Vec<&crate::bash::JobSnapshot> = jobs
+        .iter()
+        .filter(|j| {
+            matches!(
+                j.state,
+                crate::bash::JobState::Running | crate::bash::JobState::Stopping
+            )
+        })
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    active.sort_by(|a, b| a.native_id.cmp(&b.native_id));
+    let mut lines = Vec::with_capacity(active.len() + 1);
+    lines.push("Active background jobs (still running; inspect via `jobs` tool):".to_string());
+    for job in active {
+        let mut line = format!(
+            "- id={} kind={} state={}",
+            job.native_id,
+            job.kind.as_str(),
+            job.state.as_str()
+        );
+        if job.mode == crate::bash::JobMode::Service {
+            line.push_str(&format!(" service={:?} ready={}", job.name, job.ready));
+        }
+        if !job.label.is_empty() {
+            line.push_str(&format!(" label={:?}", job.label));
+        }
+        lines.push(line);
+    }
+    Some(lines.join("\n"))
+}
 
 /// Prefix of a pinned structured-output schema nudge kept verbatim across folds.
 pub const SCHEMA_NUDGE_PREFIX: &str = "Answer using JSON matching this schema:\n";
@@ -1135,5 +1237,84 @@ mod tests {
             "expected clean line-boundary truncation, got tail: {:?}",
             &bounded[bounded.len().saturating_sub(40)..]
         );
+    }
+
+    #[test]
+    fn test_validate_compaction_summary_rejects_empty_tiny_and_refusals() {
+        assert!(validate_compaction_summary("").is_err());
+        assert!(validate_compaction_summary("   \n\t  ").is_err());
+        assert!(validate_compaction_summary("ok").is_err());
+        assert!(validate_compaction_summary("N/A").is_err());
+        assert!(validate_compaction_summary("...").is_err());
+        assert!(validate_compaction_summary("I cannot summarize this conversation.").is_err());
+        assert!(validate_compaction_summary("Error: context_length_exceeded").is_err());
+        assert!(validate_compaction_summary("Sorry, I can't help with that request.").is_err());
+
+        assert_eq!(
+            validate_compaction_summary("  earlier work  ").unwrap(),
+            "earlier work"
+        );
+        let structured = "Goal/Constraints: fix auth timeout\n\
+Progress/Decisions: switched to retry backoff\n\
+Files/Commands: src/auth.rs\n\
+Current State & Next Steps: Error: 401 on refresh token still pending";
+        assert_eq!(validate_compaction_summary(structured).unwrap(), structured);
+    }
+
+    #[test]
+    fn test_on_prefix_compaction_prompt_contains_required_sections_and_agents_md_rule() {
+        for needle in [
+            "Goal/Constraints",
+            "Progress/Decisions",
+            "Files/Commands",
+            "Current State & Next Steps",
+            "AGENTS.md",
+            "Do not call tools",
+        ] {
+            assert!(
+                ON_PREFIX_COMPACTION_PROMPT.contains(needle),
+                "missing {needle:?} in ON_PREFIX_COMPACTION_PROMPT"
+            );
+        }
+    }
+
+    #[test]
+    fn test_format_active_jobs_note_filters_running_and_sorts_deterministically() {
+        use crate::bash::{JobKind, JobMode, JobSnapshot, JobState};
+
+        let make = |id: &str, state: JobState, mode: JobMode, name: &str| JobSnapshot {
+            native_id: id.to_string(),
+            kind: JobKind::Command,
+            state,
+            label: format!("lbl-{id}"),
+            parent_tool_call_id: String::new(),
+            parent_native_id: None,
+            command: None,
+            cwd: None,
+            exit_code: None,
+            summary: None,
+            result_json: None,
+            output_cursor: 0,
+            mode,
+            name: name.to_string(),
+            ready: mode == JobMode::Service,
+        };
+
+        assert_eq!(
+            format_active_jobs_note(&[make("j-done", JobState::Succeeded, JobMode::Finite, "")]),
+            None
+        );
+
+        let note = format_active_jobs_note(&[
+            make("job-b", JobState::Running, JobMode::Service, "api"),
+            make("job-done", JobState::Succeeded, JobMode::Finite, ""),
+            make("job-a", JobState::Stopping, JobMode::Finite, ""),
+        ])
+        .expect("active jobs note");
+        assert!(!note.contains("job-done"));
+        let pos_a = note.find("id=job-a").expect("job-a");
+        let pos_b = note.find("id=job-b").expect("job-b");
+        assert!(pos_a < pos_b, "jobs must be sorted by native_id: {note}");
+        assert!(note.contains("service=\"api\" ready=true"));
     }
 }

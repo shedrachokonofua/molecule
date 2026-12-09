@@ -1979,6 +1979,7 @@ mod tests {
                     reasoning: None,
                     tool_calls: vec![],
                     tool_call_id: Some(format!("c{i}")),
+                    is_error: false,
                 })
                 .collect(),
             tools: vec![],

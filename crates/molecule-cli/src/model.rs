@@ -14,7 +14,7 @@ use futures::{StreamExt, stream};
 use molecule_host::bindings::molecule::model::chat::{DeltaKind as ModelDeltaKind, ErrorKind};
 use molecule_host::hooks::{
     ChatRequest, Completion, ContentBlock, Message, ModelCompletionStream, ModelDelta,
-    ModelFailure, ModelProvider, Role, ToolCall, ToolSpec, Usage,
+    ModelFailure, ModelProvider, Role, ToolCall, ToolChoice, ToolSpec, Usage,
 };
 
 /// How long a request may take to connect. The stream itself has no total
@@ -30,6 +30,18 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Anthropic requires `max_tokens` on every request; this is the stand-in when
 /// the agent did not pick one.
 const DEFAULT_MAX_TOKENS: u32 = 8192;
+/// Minimum Anthropic thinking `budget_tokens` allowed by the Messages API.
+const ANTHROPIC_THINKING_MIN_BUDGET: u32 = 1_024;
+/// Minimum `max_tokens` required to enable Anthropic thinking cleanly
+/// (`budget_tokens >= 1024` and `budget_tokens <= max_tokens / 2`).
+const ANTHROPIC_THINKING_MIN_MAX_TOKENS: u32 = 2_048;
+/// Safe upper cap on auto-sized `max_tokens` for Anthropic thinking models
+/// (fits 64k-output Claude models while leaving generous output headroom).
+const ANTHROPIC_THINKING_MAX_TOKENS_CAP: u32 = 64_000;
+/// Maximum length (in Unicode scalar values) for OpenAI `prompt_cache_key`.
+const OPENAI_PROMPT_CACHE_KEY_MAX_CHARS: usize = 64;
+/// Strict maximum number of `cache_control` breakpoints allowed by Anthropic.
+const ANTHROPIC_MAX_CACHE_BREAKPOINTS: usize = 4;
 
 /// A client for the providers: rustls for TLS, generous idle time for long
 /// generations.
@@ -167,10 +179,21 @@ impl HttpModelProvider {
                     body["max_tokens"] = serde_json::Value::from(max_tokens);
                 }
                 if let Some(key) = &request.cache_key {
-                    body["prompt_cache_key"] = serde_json::Value::String(key.clone());
+                    let clamped = clamp_prompt_cache_key(key);
+                    if !clamped.is_empty() {
+                        body["prompt_cache_key"] = serde_json::Value::String(clamped);
+                    }
                 }
                 if !request.tools.is_empty() {
                     body["tools"] = openai_tools(&request.tools);
+                    if matches!(request.tool_choice, ToolChoice::None) {
+                        body["tool_choice"] = serde_json::Value::String("none".to_string());
+                    }
+                } else if has_tool_history(&request.messages) {
+                    // Explicit empty `tools` when transcript contains prior tool
+                    // calls/results so Anthropic/Bedrock OpenAI-compat proxies do
+                    // not reject tool messages with missing `tools`.
+                    body["tools"] = serde_json::Value::Array(Vec::new());
                 }
                 if let Some(effort) = &request.reasoning_effort
                     && !effort.is_empty()
@@ -181,10 +204,14 @@ impl HttpModelProvider {
             }
             crate::config::Api::Anthropic => {
                 let (system, messages) = anthropic_messages(&request.messages);
+                let (max_tokens, thinking_budget) = anthropic_thinking_config(
+                    request.max_tokens,
+                    request.reasoning_effort.as_deref(),
+                );
                 let mut body = serde_json::json!({
                     "model": self.model_name,
                     "messages": messages,
-                    "max_tokens": request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+                    "max_tokens": max_tokens,
                     "stream": true,
                 });
                 if let Some(system) = system {
@@ -192,22 +219,17 @@ impl HttpModelProvider {
                 }
                 if !request.tools.is_empty() {
                     body["tools"] = anthropic_tools(&request.tools);
+                    if matches!(request.tool_choice, ToolChoice::None) {
+                        body["tool_choice"] = serde_json::json!({ "type": "none" });
+                    }
                 }
-                if let Some(effort) = &request.reasoning_effort
-                    && !effort.is_empty()
-                {
-                    let budget = match effort.as_str() {
-                        "low" => 2_048,
-                        "medium" => 8_192,
-                        "high" => 16_384,
-                        "max" => 32_768,
-                        _ => 8_192,
-                    };
+                if let Some(budget) = thinking_budget {
                     body["thinking"] = serde_json::json!({
                         "type": "enabled",
                         "budget_tokens": budget,
                     });
                 }
+                apply_anthropic_cache_breakpoints(&mut body);
                 body
             }
         }
@@ -334,9 +356,16 @@ async fn check_status(
         ErrorKind::Throttled
     } else if status.is_server_error() {
         ErrorKind::Network
-    } else if lower.contains("context_length")
+    } else if status.as_u16() == 413
+        || lower.contains("context_length")
         || lower.contains("context length")
         || lower.contains("prompt is too long")
+        || lower.contains("prompt too long")
+        || lower.contains("prompt 超长")
+        || lower.contains("configured input limit")
+        || lower.contains("context window exceeded")
+        || lower.contains("exceeds the context window")
+        || lower.contains("input is too long")
     {
         ErrorKind::Overflow
     } else {
@@ -360,6 +389,149 @@ fn network_error(error: impl std::fmt::Display) -> anyhow::Error {
         partial_text: None,
     }
     .into()
+}
+
+fn clamp_prompt_cache_key(key: &str) -> String {
+    key.chars()
+        .take(OPENAI_PROMPT_CACHE_KEY_MAX_CHARS)
+        .collect()
+}
+
+fn has_tool_history(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .any(|m| !m.tool_calls.is_empty() || matches!(m.role, Role::Tool))
+}
+
+/// Computes `(max_tokens, Option<budget_tokens>)` for Anthropic Messages so
+/// `max_tokens > budget_tokens` always holds when thinking is enabled.
+///
+/// When `requested_max_tokens` is `None`, `max_tokens` scales generously above
+/// the requested thinking budget (capped at [`ANTHROPIC_THINKING_MAX_TOKENS_CAP`]).
+/// When `max_tokens < 2048`, thinking is disabled rather than sending an invalid
+/// budget that triggers HTTP 400. Otherwise `budget_tokens` is clamped into
+/// `[1024, max_tokens / 2]`.
+fn anthropic_thinking_config(
+    requested_max_tokens: Option<u32>,
+    reasoning_effort: Option<&str>,
+) -> (u32, Option<u32>) {
+    let Some(effort) = reasoning_effort.filter(|e| !e.is_empty()) else {
+        return (requested_max_tokens.unwrap_or(DEFAULT_MAX_TOKENS), None);
+    };
+    let desired_budget: u32 = match effort {
+        "low" => 2_048,
+        "medium" => 8_192,
+        "high" => 16_384,
+        "max" => 32_768,
+        _ => 8_192,
+    };
+    let max_tokens = match requested_max_tokens {
+        Some(explicit) => explicit,
+        None => DEFAULT_MAX_TOKENS
+            .max(desired_budget.saturating_mul(2))
+            .min(ANTHROPIC_THINKING_MAX_TOKENS_CAP),
+    };
+    if max_tokens < ANTHROPIC_THINKING_MIN_MAX_TOKENS {
+        return (max_tokens, None);
+    }
+    let budget = desired_budget
+        .min(max_tokens / 2)
+        .max(ANTHROPIC_THINKING_MIN_BUDGET);
+    (max_tokens, Some(budget))
+}
+
+fn is_anthropic_cacheable_part(part: &serde_json::Value) -> bool {
+    let Some(obj) = part.as_object() else {
+        return false;
+    };
+    match obj.get("type").and_then(|v| v.as_str()) {
+        Some("text") => obj
+            .get("text")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| !t.is_empty()),
+        Some("tool_result" | "tool_use" | "image" | "document") => true,
+        _ => false,
+    }
+}
+
+/// Applies budgeted Anthropic ephemeral prompt caching breakpoints (`<= 4`):
+/// 1. Last tool definition (`tools[-1]["cache_control"]`)
+/// 2. First and last `system` block (`system[0]` and `system[last]` if distinct)
+/// 3. Last cacheable content part of the last message in `messages`
+fn apply_anthropic_cache_breakpoints(body: &mut serde_json::Value) {
+    let mut remaining = ANTHROPIC_MAX_CACHE_BREAKPOINTS;
+    let marker = serde_json::json!({ "type": "ephemeral" });
+
+    if remaining > 0
+        && let Some(tools) = body
+            .get_mut("tools")
+            .and_then(serde_json::Value::as_array_mut)
+        && let Some(last_tool) = tools.last_mut()
+        && let Some(obj) = last_tool.as_object_mut()
+    {
+        obj.insert("cache_control".to_string(), marker.clone());
+        remaining -= 1;
+    }
+
+    if remaining > 0
+        && let Some(system) = body
+            .get_mut("system")
+            .and_then(serde_json::Value::as_array_mut)
+        && !system.is_empty()
+    {
+        let last_idx = system.len() - 1;
+        if let Some(first) = system
+            .first_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            first.insert("cache_control".to_string(), marker.clone());
+            remaining -= 1;
+        }
+        if last_idx > 0
+            && remaining > 0
+            && let Some(last) = system
+                .get_mut(last_idx)
+                .and_then(serde_json::Value::as_object_mut)
+        {
+            last.insert("cache_control".to_string(), marker.clone());
+            remaining -= 1;
+        }
+    }
+
+    if remaining > 0
+        && let Some(messages) = body
+            .get_mut("messages")
+            .and_then(serde_json::Value::as_array_mut)
+    {
+        for msg in messages.iter_mut().rev() {
+            let Some(content) = msg.get_mut("content") else {
+                continue;
+            };
+            match content {
+                serde_json::Value::String(text) if !text.is_empty() => {
+                    let owned = std::mem::take(text);
+                    *content = serde_json::json!([{
+                        "type": "text",
+                        "text": owned,
+                        "cache_control": marker,
+                    }]);
+                    break;
+                }
+                serde_json::Value::Array(parts) => {
+                    if let Some(part) = parts
+                        .iter_mut()
+                        .rev()
+                        .find(|p| is_anthropic_cacheable_part(p))
+                        && let Some(obj) = part.as_object_mut()
+                    {
+                        obj.insert("cache_control".to_string(), marker);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn openai_tools(tools: &[ToolSpec]) -> serde_json::Value {
@@ -521,6 +693,12 @@ fn openai_messages(messages: &[Message]) -> serde_json::Value {
                         msg["content"] = serde_json::Value::String(m.content.clone());
                     }
                     if !m.tool_calls.is_empty() {
+                        if let Some(reasoning) = m.reasoning.as_deref()
+                            && !reasoning.is_empty()
+                        {
+                            msg["reasoning_content"] =
+                                serde_json::Value::String(reasoning.to_string());
+                        }
                         msg["tool_calls"] = serde_json::Value::Array(
                             m.tool_calls
                                 .iter()
@@ -564,7 +742,7 @@ fn openai_messages(messages: &[Message]) -> serde_json::Value {
 /// message that follows it, so consecutive tool messages share one turn.
 fn anthropic_messages(messages: &[Message]) -> (Option<serde_json::Value>, serde_json::Value) {
     let is_tool = |m: &Message| matches!(m.role, Role::Tool);
-    let mut system = None;
+    let mut system_blocks = Vec::new();
     let mut out = Vec::new();
     for group in messages.chunk_by(|a, b| is_tool(a) == is_tool(b)) {
         if is_tool(&group[0]) {
@@ -578,11 +756,15 @@ fn anthropic_messages(messages: &[Message]) -> (Option<serde_json::Value>, serde
                     } else {
                         anthropic_blocks_value(&m.content, &m.blocks)
                     };
-                    serde_json::json!({
+                    let mut result = serde_json::json!({
                         "type": "tool_result",
                         "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
                         "content": content,
-                    })
+                    });
+                    if m.is_error {
+                        result["is_error"] = serde_json::Value::Bool(true);
+                    }
+                    result
                 })
                 .collect();
             out.push(serde_json::json!({ "role": "user", "content": results }));
@@ -590,7 +772,14 @@ fn anthropic_messages(messages: &[Message]) -> (Option<serde_json::Value>, serde
         }
         for m in group {
             match m.role {
-                Role::System => system = Some(serde_json::Value::String(m.content.clone())),
+                Role::System => {
+                    if !m.content.is_empty() {
+                        system_blocks.push(serde_json::json!({
+                            "type": "text",
+                            "text": m.content,
+                        }));
+                    }
+                }
                 Role::User => out.push(serde_json::json!({
                     "role": "user",
                     "content": m.content,
@@ -614,6 +803,7 @@ fn anthropic_messages(messages: &[Message]) -> (Option<serde_json::Value>, serde
             }
         }
     }
+    let system = (!system_blocks.is_empty()).then_some(serde_json::Value::Array(system_blocks));
     (system, serde_json::Value::Array(out))
 }
 
@@ -644,9 +834,68 @@ struct Accumulated {
     /// parallel calls by `tool_calls[].index` (later fragments of a call omit
     /// its id and name), and Anthropic numbers its content blocks the same way.
     open_tools: std::collections::BTreeMap<u32, ToolCall>,
+    /// Next fresh tool index when a provider omits `tool_calls[].index`.
+    next_tool_index: u32,
+    /// Most recently targeted tool index, used to attach pure argument deltas
+    /// when a provider omits `tool_calls[].index`.
+    last_tool_index: Option<u32>,
 }
 
 impl Accumulated {
+    fn resolve_tool_index(
+        &mut self,
+        explicit: Option<u32>,
+        id: &str,
+        name: &str,
+        batch_pos: usize,
+        batch_len: usize,
+    ) -> u32 {
+        if let Some(idx) = explicit {
+            self.next_tool_index = self.next_tool_index.max(idx.saturating_add(1));
+            self.last_tool_index = Some(idx);
+            return idx;
+        }
+        if !id.is_empty() {
+            if let Some((&existing, _)) = self.open_tools.iter().find(|(_, tc)| tc.id == id) {
+                self.last_tool_index = Some(existing);
+                return existing;
+            }
+            let idx = self.next_tool_index;
+            self.next_tool_index = idx.saturating_add(1);
+            self.last_tool_index = Some(idx);
+            return idx;
+        }
+        if !name.is_empty() {
+            if let Some(last) = self.last_tool_index
+                && self
+                    .open_tools
+                    .get(&last)
+                    .is_some_and(|tc| tc.name.is_empty())
+            {
+                return last;
+            }
+            let idx = self.next_tool_index;
+            self.next_tool_index = idx.saturating_add(1);
+            self.last_tool_index = Some(idx);
+            return idx;
+        }
+        // Pure argument continuation with no `index`, `id`, or `name`.
+        if batch_len > 1
+            && let Ok(candidate) = u32::try_from(batch_pos)
+            && self.open_tools.contains_key(&candidate)
+        {
+            self.last_tool_index = Some(candidate);
+            return candidate;
+        }
+        if let Some(last) = self.last_tool_index {
+            return last;
+        }
+        let idx = self.next_tool_index;
+        self.next_tool_index = idx.saturating_add(1);
+        self.last_tool_index = Some(idx);
+        idx
+    }
+
     fn push_args_at(&mut self, block: u32, id: &str, name: &str, args: &str) {
         let call = self.open_tools.entry(block).or_insert_with(|| ToolCall {
             id: String::new(),
@@ -663,9 +912,11 @@ impl Accumulated {
     }
 
     fn close_tools(&mut self) {
-        for (_, mut call) in std::mem::take(&mut self.open_tools) {
-            if call.name.is_empty() {
-                call.name = "tool".to_string();
+        for (_, call) in std::mem::take(&mut self.open_tools) {
+            // Never fabricate a placeholder name or emit nameless/incomplete
+            // tool calls for execution.
+            if call.name.trim().is_empty() {
+                continue;
             }
             self.tool_calls.push(call);
         }
@@ -683,6 +934,7 @@ impl Accumulated {
                     .then(|| std::mem::take(&mut self.reasoning)),
                 tool_calls: std::mem::take(&mut self.tool_calls),
                 tool_call_id: None,
+                is_error: false,
             },
             usage: Usage {
                 input_tokens: self.input_tokens,
@@ -693,14 +945,41 @@ impl Accumulated {
     }
 }
 
+fn record_openai_usage(usage: &serde_json::Value, acc: &mut Accumulated) {
+    if let Some(prompt) = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"))
+        .and_then(as_u64)
+    {
+        acc.input_tokens = prompt;
+    }
+    if let Some(completion) = usage
+        .get("completion_tokens")
+        .or_else(|| usage.get("output_tokens"))
+        .and_then(as_u64)
+    {
+        acc.output_tokens = completion;
+    }
+    if let Some(cached) = usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .or_else(|| usage.get("prompt_cache_hit_tokens"))
+        .or_else(|| usage.get("cached_tokens"))
+        .or_else(|| usage.get("cache_read_input_tokens"))
+        .and_then(as_u64)
+    {
+        acc.cached_input_tokens = Some(cached);
+    }
+}
+
 /// One dialect's event mapping. Stateless: the stream owns the accumulation.
 trait Wire: Send + Sync {
     fn event(&self, event: &str, data: &serde_json::Value, acc: &mut Accumulated) -> Mapped;
 }
 
-/// OpenAI chunk mapping: `choices[0].delta` carries `content`,
+/// OpenAI chunk mapping: `choices[0].delta` carries `content`, `refusal`,
 /// `reasoning_content` (or `reasoning`), or appended `tool_calls` fragments;
-/// `usage` arrives on its own final chunk.
+/// `usage` arrives on its own final chunk (or inside `choices[0].usage` on
+/// providers such as Moonshot).
 struct OpenAiWire;
 
 impl Wire for OpenAiWire {
@@ -711,17 +990,19 @@ impl Wire for OpenAiWire {
         if let Some(err) = data.get("error") {
             return Mapped::End(Err(anyhow::anyhow!("model error: {err}")));
         }
-        if let Some(usage) = data.get("usage").filter(|u| !u.is_null()) {
-            acc.input_tokens = usage.get("prompt_tokens").and_then(as_u64).unwrap_or(0);
-            acc.output_tokens = usage.get("completion_tokens").and_then(as_u64).unwrap_or(0);
-            acc.cached_input_tokens = usage
-                .pointer("/prompt_tokens_details/cached_tokens")
-                .and_then(as_u64);
+        let top_usage = data.get("usage").filter(|u| !u.is_null());
+        let choice = data.get("choices").and_then(|c| c.get(0));
+        let choice_usage = choice.and_then(|c| c.get("usage")).filter(|u| !u.is_null());
+        if let Some(usage) = top_usage.or(choice_usage) {
+            record_openai_usage(usage, acc);
         }
-        let Some(choice) = data.get("choices").and_then(|c| c.get(0)) else {
+        let Some(choice) = choice else {
             return Mapped::Nothing;
         };
-        let finish_reason = choice.get("finish_reason").and_then(|v| v.as_str());
+        let finish_reason = choice
+            .get("finish_reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
         match finish_reason {
             Some("stop") | Some("tool_calls") => {
                 acc.terminated = true;
@@ -741,7 +1022,8 @@ impl Wire for OpenAiWire {
             .pointer("/delta/tool_calls")
             .and_then(|c| c.as_array())
         {
-            for call in calls {
+            let batch_len = calls.len();
+            for (batch_pos, call) in calls.iter().enumerate() {
                 let id = call.get("id").and_then(|v| v.as_str()).unwrap_or_default();
                 let name = call
                     .pointer("/function/name")
@@ -754,9 +1036,15 @@ impl Wire for OpenAiWire {
                 if id.is_empty() && name.is_empty() && args.is_empty() {
                     continue;
                 }
-                let position = call.get("index").and_then(as_u32).unwrap_or(0);
+                let explicit_idx = call.get("index").and_then(as_u32);
+                let position = acc.resolve_tool_index(explicit_idx, id, name, batch_pos, batch_len);
                 acc.push_args_at(position, id, name, args);
-                if !args.is_empty() {
+                if !args.is_empty()
+                    && acc
+                        .open_tools
+                        .get(&position)
+                        .is_some_and(|tc| !tc.name.trim().is_empty())
+                {
                     deltas.push(ModelDelta {
                         block: position,
                         kind: ModelDeltaKind::ToolArgs,
@@ -790,12 +1078,38 @@ impl Wire for OpenAiWire {
                 text: text.to_string(),
             });
         }
+        let refusal = choice
+            .pointer("/delta/refusal")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if !refusal.is_empty() {
+            acc.text.push_str(refusal);
+            deltas.push(ModelDelta {
+                block,
+                kind: ModelDeltaKind::Text,
+                text: refusal.to_string(),
+            });
+        }
         if let Some(other) = finish_reason
             && !matches!(other, "stop" | "tool_calls" | "length")
         {
-            return Mapped::End(Err(anyhow::anyhow!(
-                "model stopped early: finish_reason {other}"
-            )));
+            let partial_text = (!acc.text.is_empty()).then(|| acc.text.clone());
+            let err: anyhow::Error = match other {
+                "network_error" => ModelFailure {
+                    kind: ErrorKind::Network,
+                    message: "model stopped early: finish_reason network_error".to_string(),
+                    partial_text,
+                }
+                .into(),
+                "error" => ModelFailure {
+                    kind: ErrorKind::Other,
+                    message: "model stopped early: finish_reason error".to_string(),
+                    partial_text,
+                }
+                .into(),
+                _ => anyhow::anyhow!("model stopped early: finish_reason {other}"),
+            };
+            return Mapped::End(Err(err));
         }
         if !deltas.is_empty() {
             return Mapped::Deltas(deltas);
@@ -1176,7 +1490,6 @@ impl<W: Wire> ModelCompletionStream for SseStream<W> {
 mod tests {
     use super::*;
     use crate::config::Api;
-    use molecule_host::hooks::ToolChoice;
 
     fn feed(parser: &mut SseParser, text: &str) -> Vec<(String, serde_json::Value)> {
         parser.feed(text.as_bytes());
@@ -1554,6 +1867,7 @@ data: {"type":"message_stop"}
                 reasoning: None,
                 tool_calls: vec![],
                 tool_call_id: None,
+                is_error: false,
             },
             Message {
                 role: Role::Assistant,
@@ -1566,6 +1880,7 @@ data: {"type":"message_stop"}
                     args_json: "{}".to_string(),
                 }],
                 tool_call_id: None,
+                is_error: false,
             },
             Message {
                 role: Role::Tool,
@@ -1574,6 +1889,7 @@ data: {"type":"message_stop"}
                 reasoning: None,
                 tool_calls: vec![],
                 tool_call_id: Some("c1".to_string()),
+                is_error: false,
             },
         ];
         let body = openai_messages(&messages);
@@ -1600,6 +1916,7 @@ data: {"type":"message_stop"}
                 reasoning: None,
                 tool_calls: vec![],
                 tool_call_id: None,
+                is_error: false,
             },
             Message {
                 role: Role::Assistant,
@@ -1612,6 +1929,7 @@ data: {"type":"message_stop"}
                     args_json: "{\"x\":1}".to_string(),
                 }],
                 tool_call_id: None,
+                is_error: false,
             },
             Message {
                 role: Role::Tool,
@@ -1620,10 +1938,14 @@ data: {"type":"message_stop"}
                 reasoning: None,
                 tool_calls: vec![],
                 tool_call_id: Some("c1".to_string()),
+                is_error: false,
             },
         ];
         let (system, body) = anthropic_messages(&messages);
-        assert_eq!(system, Some(serde_json::json!("sys")));
+        assert_eq!(
+            system,
+            Some(serde_json::json!([{ "type": "text", "text": "sys" }]))
+        );
         assert_eq!(
             body,
             serde_json::json!([
@@ -1652,6 +1974,7 @@ data: {"type":"message_stop"}
             reasoning: None,
             tool_calls: vec![],
             tool_call_id: Some(id.to_string()),
+            is_error: false,
         };
         let messages = vec![
             Message {
@@ -1661,6 +1984,7 @@ data: {"type":"message_stop"}
                 reasoning: None,
                 tool_calls: vec![call("c1", "read_file"), call("c2", "glob")],
                 tool_call_id: None,
+                is_error: false,
             },
             result("c1", "one"),
             result("c2", "two"),
@@ -1693,6 +2017,7 @@ data: {"type":"message_stop"}
             reasoning: None,
             tool_calls: vec![],
             tool_call_id: Some("t1".to_string()),
+            is_error: false,
         };
         let oai = openai_messages(std::slice::from_ref(&msg));
         assert_eq!(
@@ -1739,6 +2064,7 @@ data: {"type":"message_stop"}
                     reasoning: None,
                     tool_calls: vec![],
                     tool_call_id: None,
+                    is_error: false,
                 }],
                 tools: vec![],
                 max_tokens: None,
@@ -1791,6 +2117,7 @@ data: {"type":"message_stop"}
                 reasoning: None,
                 tool_calls: vec![],
                 tool_call_id: None,
+                is_error: false,
             }],
             tools: vec![],
             max_tokens: Some(4096),
@@ -1876,6 +2203,7 @@ data: {"type":"message_stop"}
                     reasoning: None,
                     tool_calls: vec![],
                     tool_call_id: None,
+                    is_error: false,
                 }],
                 tools: vec![],
                 max_tokens: None,
@@ -1926,6 +2254,7 @@ data: {"type":"message_stop"}
                 reasoning: None,
                 tool_calls: vec![],
                 tool_call_id: None,
+                is_error: false,
             }],
             tools: vec![],
             max_tokens: None,
@@ -1977,6 +2306,7 @@ data: {"type":"message_stop"}
             reasoning: None,
             tool_calls: vec![],
             tool_call_id: Some("t1".to_string()),
+            is_error: false,
         };
 
         let oai = openai_messages(std::slice::from_ref(&msg));
@@ -1994,6 +2324,607 @@ data: {"type":"message_stop"}
             anth_json.matches(payload).count(),
             1,
             "Anthropic wire message must contain payload once: {anth_json}"
+        );
+    }
+
+    fn make_msg(role: Role, content: &str) -> Message {
+        Message {
+            role,
+            content: content.to_string(),
+            blocks: Vec::new(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            is_error: false,
+        }
+    }
+
+    fn make_tool(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.to_string(),
+            title: None,
+            description: format!("run {name}"),
+            parameters_json: r#"{"type":"object","properties":{}}"#.to_string(),
+            output_schema_json: None,
+            annotations_json: None,
+        }
+    }
+
+    fn count_cache_control(val: &serde_json::Value) -> usize {
+        match val {
+            serde_json::Value::Object(map) => {
+                usize::from(map.contains_key("cache_control"))
+                    + map.values().map(count_cache_control).sum::<usize>()
+            }
+            serde_json::Value::Array(arr) => arr.iter().map(count_cache_control).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn test_tool_choice_and_explicit_empty_tools_serialization() {
+        let oai = HttpModelProvider::new(
+            client().unwrap(),
+            "https://example.invalid/v1",
+            Api::Openai,
+            Some("gpt-test".to_string()),
+            None,
+        );
+        let anth = HttpModelProvider::new(
+            client().unwrap(),
+            "https://example.invalid",
+            Api::Anthropic,
+            Some("claude-test".to_string()),
+            None,
+        );
+
+        // 1. With tools + ToolChoice::None -> emit wire tool_choice none on both dialects.
+        let req_none = ChatRequest {
+            messages: vec![make_msg(Role::User, "wrap up")],
+            tools: vec![make_tool("bash")],
+            max_tokens: None,
+            tool_choice: ToolChoice::None,
+            reasoning_effort: None,
+            cache_key: None,
+        };
+        let oai_body = oai.build_request_body(&req_none);
+        assert_eq!(oai_body["tool_choice"], serde_json::json!("none"));
+        assert_eq!(oai_body["tools"].as_array().unwrap().len(), 1);
+
+        let anth_body = anth.build_request_body(&req_none);
+        assert_eq!(
+            anth_body["tool_choice"],
+            serde_json::json!({ "type": "none" })
+        );
+        assert_eq!(anth_body["tools"].as_array().unwrap().len(), 1);
+
+        // 2. With tools + ToolChoice::Auto -> omit tool_choice.
+        let req_auto = ChatRequest {
+            tool_choice: ToolChoice::Auto,
+            ..req_none.clone()
+        };
+        assert!(
+            oai.build_request_body(&req_auto)
+                .get("tool_choice")
+                .is_none()
+        );
+        assert!(
+            anth.build_request_body(&req_auto)
+                .get("tool_choice")
+                .is_none()
+        );
+
+        // 3. No tools + no tool history -> omit both `tools` and `tool_choice`.
+        let req_plain = ChatRequest {
+            messages: vec![make_msg(Role::User, "hi")],
+            tools: Vec::new(),
+            max_tokens: None,
+            tool_choice: ToolChoice::None,
+            reasoning_effort: None,
+            cache_key: None,
+        };
+        let oai_plain = oai.build_request_body(&req_plain);
+        assert!(oai_plain.get("tools").is_none());
+        assert!(oai_plain.get("tool_choice").is_none());
+
+        // 4. No tools + tool history -> OpenAI emits explicit `"tools": []` (Bedrock/Anthropic proxy guard).
+        let req_with_history = ChatRequest {
+            messages: vec![
+                make_msg(Role::User, "hi"),
+                Message {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    blocks: Vec::new(),
+                    reasoning: None,
+                    tool_calls: vec![ToolCall {
+                        id: "c1".to_string(),
+                        name: "bash".to_string(),
+                        args_json: "{}".to_string(),
+                    }],
+                    tool_call_id: None,
+                    is_error: false,
+                },
+                Message {
+                    role: Role::Tool,
+                    content: "ok".to_string(),
+                    blocks: Vec::new(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("c1".to_string()),
+                    is_error: false,
+                },
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            tool_choice: ToolChoice::None,
+            reasoning_effort: None,
+            cache_key: None,
+        };
+        let oai_hist = oai.build_request_body(&req_with_history);
+        assert_eq!(oai_hist["tools"], serde_json::json!([]));
+        assert!(oai_hist.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn test_anthropic_thinking_budget_always_strictly_below_max_tokens() {
+        let anth = HttpModelProvider::new(
+            client().unwrap(),
+            "https://example.invalid",
+            Api::Anthropic,
+            Some("claude-test".to_string()),
+            None,
+        );
+
+        // Unspecified max_tokens scales generously above budget_tokens for every effort level.
+        for effort in ["low", "medium", "high", "max"] {
+            let req = ChatRequest {
+                messages: vec![make_msg(Role::User, "solve")],
+                tools: Vec::new(),
+                max_tokens: None,
+                tool_choice: ToolChoice::Auto,
+                reasoning_effort: Some(effort.to_string()),
+                cache_key: None,
+            };
+            let body = anth.build_request_body(&req);
+            let max_tokens = body["max_tokens"].as_u64().unwrap();
+            let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
+            assert!(
+                max_tokens > budget,
+                "effort={effort}: max_tokens ({max_tokens}) must exceed budget_tokens ({budget})"
+            );
+            assert!(budget >= 1_024);
+            assert!(max_tokens <= u64::from(ANTHROPIC_THINKING_MAX_TOKENS_CAP));
+        }
+
+        // Explicit max_tokens=4096 with effort="high" clamps budget_tokens to max_tokens/2 (2048).
+        let clamped_req = ChatRequest {
+            messages: vec![make_msg(Role::User, "solve")],
+            tools: Vec::new(),
+            max_tokens: Some(4_096),
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: Some("high".to_string()),
+            cache_key: None,
+        };
+        let clamped = anth.build_request_body(&clamped_req);
+        assert_eq!(clamped["max_tokens"], serde_json::json!(4_096));
+        assert_eq!(
+            clamped["thinking"]["budget_tokens"],
+            serde_json::json!(2_048)
+        );
+
+        // Explicit max_tokens < 2048 disables thinking cleanly instead of returning HTTP 400.
+        let tiny_req = ChatRequest {
+            max_tokens: Some(1_500),
+            ..clamped_req.clone()
+        };
+        let tiny = anth.build_request_body(&tiny_req);
+        assert_eq!(tiny["max_tokens"], serde_json::json!(1_500));
+        assert!(tiny.get("thinking").is_none());
+
+        // Boundary max_tokens=2048 enables minimum budget_tokens=1024.
+        let boundary_req = ChatRequest {
+            max_tokens: Some(2_048),
+            ..clamped_req
+        };
+        let boundary = anth.build_request_body(&boundary_req);
+        assert_eq!(
+            boundary["thinking"]["budget_tokens"],
+            serde_json::json!(1_024)
+        );
+    }
+
+    #[test]
+    fn test_anthropic_multi_block_system_and_four_breakpoint_cache_placement() {
+        let anth = HttpModelProvider::new(
+            client().unwrap(),
+            "https://example.invalid",
+            Api::Anthropic,
+            Some("claude-test".to_string()),
+            None,
+        );
+
+        // 1. 2 system blocks + 2 tools + string user tail -> exactly 4 breakpoints.
+        let req = ChatRequest {
+            messages: vec![
+                make_msg(Role::System, "base system prompt"),
+                make_msg(Role::System, "Skills available under /skills:\n- a: desc"),
+                make_msg(Role::User, "hello"),
+            ],
+            tools: vec![make_tool("bash"), make_tool("read_file")],
+            max_tokens: None,
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
+            cache_key: None,
+        };
+        let body = anth.build_request_body(&req);
+        assert_eq!(count_cache_control(&body), 4);
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(
+            body["tools"][1]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            body["system"][1]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            body["messages"][0]["content"],
+            serde_json::json!([{
+                "type": "text",
+                "text": "hello",
+                "cache_control": { "type": "ephemeral" }
+            }])
+        );
+
+        // 2. 3 system blocks + tools + tool_result tail -> still strictly capped at 4 breakpoints
+        //    (system[0] and system[2], skipping system[1]; tail lands on last tool_result).
+        let req3 = ChatRequest {
+            messages: vec![
+                make_msg(Role::System, "sys-0"),
+                make_msg(Role::System, "sys-1"),
+                make_msg(Role::System, "sys-2"),
+                make_msg(Role::User, "run"),
+                Message {
+                    role: Role::Assistant,
+                    content: String::new(),
+                    blocks: Vec::new(),
+                    reasoning: None,
+                    tool_calls: vec![ToolCall {
+                        id: "c1".to_string(),
+                        name: "bash".to_string(),
+                        args_json: "{}".to_string(),
+                    }],
+                    tool_call_id: None,
+                    is_error: false,
+                },
+                Message {
+                    role: Role::Tool,
+                    content: "failed".to_string(),
+                    blocks: Vec::new(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("c1".to_string()),
+                    is_error: true,
+                },
+            ],
+            tools: vec![make_tool("bash")],
+            max_tokens: None,
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
+            cache_key: None,
+        };
+        let body3 = anth.build_request_body(&req3);
+        assert_eq!(count_cache_control(&body3), 4);
+        assert!(body3["system"][0].get("cache_control").is_some());
+        assert!(body3["system"][1].get("cache_control").is_none());
+        assert!(body3["system"][2].get("cache_control").is_some());
+        let last_msg = body3["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            last_msg["content"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert_eq!(last_msg["content"][0]["is_error"], serde_json::json!(true));
+
+        // 3. Single system block uses only 1 system breakpoint (total 3).
+        let req1 = ChatRequest {
+            messages: vec![
+                make_msg(Role::System, "only-sys"),
+                make_msg(Role::User, "hi"),
+            ],
+            tools: vec![make_tool("bash")],
+            max_tokens: None,
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
+            cache_key: None,
+        };
+        let body1 = anth.build_request_body(&req1);
+        assert_eq!(count_cache_control(&body1), 3);
+    }
+
+    #[test]
+    fn test_openai_prompt_cache_key_clamps_to_64_unicode_scalars() {
+        let oai = HttpModelProvider::new(
+            client().unwrap(),
+            "https://example.invalid/v1",
+            Api::Openai,
+            Some("gpt-test".to_string()),
+            None,
+        );
+        // 70 multi-byte Unicode scalar values.
+        let long_key = "λ".repeat(70);
+        let req = ChatRequest {
+            messages: vec![make_msg(Role::User, "hi")],
+            tools: Vec::new(),
+            max_tokens: None,
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
+            cache_key: Some(long_key),
+        };
+        let body = oai.build_request_body(&req);
+        let key = body["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(key.chars().count(), 64);
+        assert_eq!(key, "λ".repeat(64));
+
+        // Short key passes through unchanged.
+        let short_req = ChatRequest {
+            cache_key: Some("session-123".to_string()),
+            ..req
+        };
+        assert_eq!(
+            oai.build_request_body(&short_req)["prompt_cache_key"],
+            serde_json::json!("session-123")
+        );
+    }
+
+    #[test]
+    fn test_openai_assistant_reasoning_content_preserved_only_on_tool_call_turns() {
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                blocks: Vec::new(),
+                reasoning: Some("plan tool call".to_string()),
+                tool_calls: vec![ToolCall {
+                    id: "c1".to_string(),
+                    name: "bash".to_string(),
+                    args_json: "{}".to_string(),
+                }],
+                tool_call_id: None,
+                is_error: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: "final answer".to_string(),
+                blocks: Vec::new(),
+                reasoning: Some("final thoughts".to_string()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                is_error: false,
+            },
+        ];
+        let body = openai_messages(&messages);
+        assert_eq!(
+            body[0]["reasoning_content"],
+            serde_json::json!("plan tool call")
+        );
+        assert!(body[1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn test_anthropic_tool_result_preserves_is_error_flag() {
+        let messages = vec![
+            Message {
+                role: Role::Tool,
+                content: "boom".to_string(),
+                blocks: Vec::new(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("c1".to_string()),
+                is_error: true,
+            },
+            Message {
+                role: Role::Tool,
+                content: "ok".to_string(),
+                blocks: Vec::new(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("c2".to_string()),
+                is_error: false,
+            },
+        ];
+        let (_, body) = anthropic_messages(&messages);
+        assert_eq!(body[0]["content"][0]["is_error"], serde_json::json!(true));
+        assert!(body[0]["content"][1].get("is_error").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_openai_missing_tool_call_index_never_collides_and_nameless_dropped() {
+        // Two parallel tool calls omitting `index`, plus a continuation matching by `id`,
+        // plus a pure arg continuation for the most recent call, plus a stray nameless fragment.
+        let sse = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+            "{\"id\":\"call-a\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\"}},",
+            "{\"id\":\"call-b\",\"type\":\"function\",\"function\":{\"name\":\"glob\",\"arguments\":\"{\\\"pat\\\":\"}}",
+            "]}}]}\n\n",
+            // Continuation matching call-a by `id` (still no `index`).
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+            "{\"id\":\"call-a\",\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}",
+            "]}}]}\n\n",
+            // Continuation matching call-b by `id` (still no `index`).
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+            "{\"id\":\"call-b\",\"function\":{\"arguments\":\"\\\"*\\\"}\"}}",
+            "]}}]}\n\n",
+            // Stray nameless tool fragment at explicit index 5 must NOT become name="tool".
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+            "{\"index\":5,\"function\":{\"arguments\":\"{\\\"orphan\\\":true}\"}}",
+            "]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (_, completion) = run_wire(OpenAiWire, sse).await;
+        let completion = completion.expect("completion");
+        let calls: Vec<_> = completion
+            .message
+            .tool_calls
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str(), c.args_json.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("call-a", "bash", "{\"cmd\":\"ls\"}"),
+                ("call-b", "glob", "{\"pat\":\"*\"}"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_openai_finish_reason_error_network_error_and_delta_refusal() {
+        // 1. finish_reason: "network_error" -> ModelFailure { kind: Network }.
+        let sse_net = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"\"}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"network_error\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (_, res_net) = run_wire(OpenAiWire, sse_net).await;
+        let err_net = res_net.unwrap_err();
+        let failure_net = err_net.downcast_ref::<ModelFailure>().unwrap();
+        assert_eq!(failure_net.kind, ErrorKind::Network);
+        assert_eq!(failure_net.partial_text.as_deref(), Some("partial"));
+
+        // 2. finish_reason: "error" -> ModelFailure { kind: Other }.
+        let sse_err = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (_, res_err) = run_wire(OpenAiWire, sse_err).await;
+        let err_other = res_err.unwrap_err();
+        assert_eq!(
+            err_other.downcast_ref::<ModelFailure>().unwrap().kind,
+            ErrorKind::Other
+        );
+
+        // 3. delta.refusal is surfaced as text deltas and accumulated into content.
+        let sse_refusal = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"I cannot \"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"assist with that.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (deltas, res_refusal) = run_wire(OpenAiWire, sse_refusal).await;
+        assert_eq!(deltas.len(), 2);
+        let comp = res_refusal.expect("refusal completes cleanly");
+        assert_eq!(comp.message.content, "I cannot assist with that.");
+    }
+
+    #[tokio::test]
+    async fn test_openai_multi_provider_cached_input_tokens_and_moonshot_choice_usage() {
+        // DeepSeek `prompt_cache_hit_tokens`
+        let (_, deepseek) = run_wire(
+            OpenAiWire,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"prompt_cache_hit_tokens\":80}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let ds = deepseek.unwrap();
+        assert_eq!(ds.usage.input_tokens, 100);
+        assert_eq!(ds.usage.cached_input_tokens, Some(80));
+
+        // Z.AI `cached_tokens`
+        let (_, zai) = run_wire(
+            OpenAiWire,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":5,\"cached_tokens\":30}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        assert_eq!(zai.unwrap().usage.cached_input_tokens, Some(30));
+
+        // Anthropic-style proxy `cache_read_input_tokens`
+        let (_, proxy) = run_wire(
+            OpenAiWire,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":6,\"cache_read_input_tokens\":45}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        assert_eq!(proxy.unwrap().usage.cached_input_tokens, Some(45));
+
+        // Moonshot `choices[0].usage` fallback
+        let (_, moonshot) = run_wire(
+            OpenAiWire,
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\",\"usage\":{\"prompt_tokens\":70,\"completion_tokens\":7,\"cached_tokens\":40}}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let ms = moonshot.unwrap();
+        assert_eq!(ms.usage.input_tokens, 70);
+        assert_eq!(ms.usage.output_tokens, 7);
+        assert_eq!(ms.usage.cached_input_tokens, Some(40));
+    }
+
+    #[tokio::test]
+    async fn test_http_status_classification_separates_429_from_overflow() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/throttle/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(429).set_body_string("too many tokens per minute"),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::path("/overflow/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(400)
+                    .set_body_string("Prompt 超长: exceeds configured input limit"),
+            )
+            .mount(&server)
+            .await;
+
+        let req = ChatRequest {
+            messages: vec![make_msg(Role::User, "hi")],
+            tools: Vec::new(),
+            max_tokens: None,
+            tool_choice: ToolChoice::Auto,
+            reasoning_effort: None,
+            cache_key: None,
+        };
+
+        let p_throttle = provider_with_key(
+            client().unwrap(),
+            &format!("{}/throttle", server.uri()),
+            Api::Openai,
+            Some("m".to_string()),
+            None,
+        );
+        let err_t = p_throttle.complete(req.clone()).await.err().unwrap();
+        assert_eq!(
+            err_t.downcast_ref::<ModelFailure>().unwrap().kind,
+            ErrorKind::Throttled
+        );
+
+        let p_overflow = provider_with_key(
+            client().unwrap(),
+            &format!("{}/overflow", server.uri()),
+            Api::Openai,
+            Some("m".to_string()),
+            None,
+        );
+        let err_o = p_overflow.complete(req).await.err().unwrap();
+        assert_eq!(
+            err_o.downcast_ref::<ModelFailure>().unwrap().kind,
+            ErrorKind::Overflow
         );
     }
 }

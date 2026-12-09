@@ -222,6 +222,7 @@ impl crate::hooks::ModelProvider for ScriptedModel {
                 reasoning: None,
                 tool_calls: turn.tool_calls,
                 tool_call_id: None,
+                is_error: false,
             },
             usage: turn.usage,
         };
@@ -294,6 +295,7 @@ mod tests {
             reasoning: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            is_error: false,
         });
         request
     }

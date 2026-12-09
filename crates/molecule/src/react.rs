@@ -131,6 +131,77 @@ impl Message {
     }
 }
 
+/// Machine-readable classification of a model failure, mirroring WIT
+/// `molecule:model/chat.error-kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelErrorKind {
+    Throttled,
+    Overflow,
+    Network,
+    Truncated,
+    #[default]
+    Other,
+}
+
+/// A failure returned by [`ModelClient`], carrying both its structured
+/// [`ModelErrorKind`] and human-readable message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelError {
+    pub kind: ModelErrorKind,
+    pub message: String,
+}
+
+impl ModelError {
+    pub fn new(kind: ModelErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn other(message: impl Into<String>) -> Self {
+        Self::new(ModelErrorKind::Other, message)
+    }
+
+    /// Whether this error indicates context-window overflow and may trigger
+    /// emergency compaction.
+    ///
+    /// [`ModelErrorKind::Overflow`] always returns `true`.
+    /// [`ModelErrorKind::Throttled`], [`ModelErrorKind::Network`], and
+    /// [`ModelErrorKind::Truncated`] always return `false` so a 429 rate limit
+    /// mentioning `"too many tokens"` never triggers false-positive compaction.
+    /// [`ModelErrorKind::Other`] falls back to [`is_context_length_error`].
+    pub fn is_overflow(&self) -> bool {
+        match self.kind {
+            ModelErrorKind::Overflow => true,
+            ModelErrorKind::Throttled | ModelErrorKind::Network | ModelErrorKind::Truncated => {
+                false
+            }
+            ModelErrorKind::Other => is_context_length_error(&self.message),
+        }
+    }
+}
+
+impl std::fmt::Display for ModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+impl From<String> for ModelError {
+    fn from(message: String) -> Self {
+        Self::other(message)
+    }
+}
+
+impl From<&str> for ModelError {
+    fn from(message: &str) -> Self {
+        Self::other(message)
+    }
+}
+
 /// Model boundary. `respond` returns the assistant's turn, with deltas already
 /// pushed to `sink`.
 pub trait ModelClient {
@@ -142,7 +213,25 @@ pub trait ModelClient {
         history: &[Message],
         plan: Option<&str>,
         pieces: &mut dyn FnMut(StreamPiece),
-    ) -> Result<Turn, String>;
+    ) -> Result<Turn, ModelError>;
+
+    /// Cache-preserving on-prefix compaction fast path.
+    ///
+    /// Sends the unchanged system prompt, tool specs, and full `history` prefix
+    /// plus a trailing user compaction instruction (`prompt`) with
+    /// `tool_choice: none` so the provider reuses its warm prompt cache.
+    ///
+    /// Returns `None` when the client does not implement on-prefix compaction
+    /// (falling straight through to chunked [`ModelClient::summarize`]), or
+    /// `Some(Result)` when attempted; any error or invalid summary falls back
+    /// cleanly to chunked [`ModelClient::summarize`].
+    fn compact_on_prefix(
+        &mut self,
+        _history: &[Message],
+        _prompt: &str,
+    ) -> Option<Result<String, ModelError>> {
+        None
+    }
 
     /// A tool-free call that summarizes `history` into plain text. Compaction
     /// uses it to fold the middle of a long run. A model that cannot summarize
@@ -256,6 +345,17 @@ pub trait ToolHost {
     /// Exports seen scoped `AGENTS.md` paths for persistence in [`SessionState`].
     /// Returns `None` if this tool host does not track scoped instructions.
     fn export_seen_agents_md(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Clears tracked scoped `AGENTS.md` paths when a compaction fold commits,
+    /// so subdirectory instructions re-inject on subsequent reads.
+    fn reset_seen_agents_md(&mut self) {}
+
+    /// Returns a brief deterministic note describing currently active/running
+    /// background jobs, injected into compaction folds so running job IDs are
+    /// not lost across compaction.
+    fn active_jobs_note(&self) -> Option<String> {
         None
     }
 }
@@ -601,6 +701,7 @@ pub fn run_resumed(
     let start = now_ms();
     let initial_read_ledger = stored.read_ledger;
     let initial_seen_agents_md = stored.seen_agents_md;
+    let initial_fold_passes = stored.fold_passes;
     tools.restore_session_state(&initial_read_ledger, &initial_seen_agents_md);
     let mut history = stored.history;
     history.push(Message::User(input.to_string()));
@@ -622,16 +723,21 @@ pub fn run_resumed(
     let mut msg_seq: u32 = 0;
     let mut in_repair = false;
 
-    let session_extras = |tools: &dyn ToolHost| -> (BTreeMap<String, u64>, Vec<String>) {
-        (
-            tools
-                .export_read_ledger()
-                .unwrap_or_else(|| initial_read_ledger.clone()),
-            tools
-                .export_seen_agents_md()
-                .unwrap_or_else(|| initial_seen_agents_md.clone()),
-        )
-    };
+    let session_extras =
+        |tools: &dyn ToolHost, fold_passes: u32| -> (BTreeMap<String, u64>, Vec<String>) {
+            (
+                tools
+                    .export_read_ledger()
+                    .unwrap_or_else(|| initial_read_ledger.clone()),
+                tools.export_seen_agents_md().unwrap_or_else(|| {
+                    if fold_passes > initial_fold_passes {
+                        Vec::new()
+                    } else {
+                        initial_seen_agents_md.clone()
+                    }
+                }),
+            )
+        };
 
     while turns_used < config.bounds.max_turns || in_repair {
         msg_seq += 1;
@@ -642,7 +748,7 @@ pub fn run_resumed(
         // message's deltas and its final text pair up (design §2.1).
         let msg = format!("{MODEL_MSG}-{msg_seq}");
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-            let (read_ledger, seen_agents_md) = session_extras(tools);
+            let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
             return finish_with_extras(
                 Status::Deadline,
                 String::new(),
@@ -654,7 +760,7 @@ pub fn run_resumed(
             );
         }
         if let Some(status) = drain_control(control, &mut history, &mut inbox) {
-            let (read_ledger, seen_agents_md) = session_extras(tools);
+            let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
             return finish_with_extras(
                 status,
                 String::new(),
@@ -672,6 +778,7 @@ pub fn run_resumed(
             &mut history,
             bounds,
             model,
+            tools,
             &mut compaction,
             offload_dir.as_deref(),
             &mut |history| {
@@ -683,7 +790,7 @@ pub fn run_resumed(
             },
         ) {
             Ok(Some(status)) => {
-                let (read_ledger, seen_agents_md) = session_extras(tools);
+                let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
                 return finish_with_extras(
                     status,
                     String::new(),
@@ -696,7 +803,7 @@ pub fn run_resumed(
             }
             Ok(None) => {}
             Err(e) => {
-                let (read_ledger, seen_agents_md) = session_extras(tools);
+                let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
                 return finish_with_extras(
                     Status::Failed,
                     format!("compaction error: {e}"),
@@ -711,7 +818,7 @@ pub fn run_resumed(
         ensure_schema_in_history(&mut history, config.answer_schema);
         ensure_plan_in_history(&mut history, plan.as_deref());
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-            let (read_ledger, seen_agents_md) = session_extras(tools);
+            let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
             return finish_with_extras(
                 Status::Deadline,
                 String::new(),
@@ -723,7 +830,7 @@ pub fn run_resumed(
             );
         }
         if let Some(status) = drain_control(control, &mut history, &mut inbox) {
-            let (read_ledger, seen_agents_md) = session_extras(tools);
+            let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
             return finish_with_extras(
                 status,
                 String::new(),
@@ -781,7 +888,7 @@ pub fn run_resumed(
                 sink.delta(delta);
             }
             if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
-                let (read_ledger, seen_agents_md) = session_extras(tools);
+                let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
                 return finish_with_extras(
                     Status::Deadline,
                     String::new(),
@@ -793,7 +900,7 @@ pub fn run_resumed(
                 );
             }
             if let Some(status) = drain_control(control, &mut history, &mut inbox) {
-                let (read_ledger, seen_agents_md) = session_extras(tools);
+                let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
                 return finish_with_extras(
                     status,
                     String::new(),
@@ -806,7 +913,7 @@ pub fn run_resumed(
             }
             match res {
                 Ok(turn) => break turn,
-                Err(e) if recovery_attempt < 2 && is_context_length_error(&e) => {
+                Err(e) if recovery_attempt < 2 && e.is_overflow() => {
                     recovery_attempt += 1;
                     if recovery_attempt == 1 {
                         let cut = history.len().saturating_sub(2).max(1);
@@ -849,6 +956,7 @@ pub fn run_resumed(
                             forced_window,
                             bounds.context_window,
                             model,
+                            tools,
                             &mut compaction,
                             &mut |history| {
                                 if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
@@ -859,7 +967,8 @@ pub fn run_resumed(
                             },
                         ) {
                             Ok(Some(status)) => {
-                                let (read_ledger, seen_agents_md) = session_extras(tools);
+                                let (read_ledger, seen_agents_md) =
+                                    session_extras(tools, compaction.fold_passes);
                                 return finish_with_extras(
                                     status,
                                     String::new(),
@@ -874,7 +983,8 @@ pub fn run_resumed(
                                 ensure_schema_in_history(&mut history, config.answer_schema);
                             }
                             Err(fold_err) => {
-                                let (read_ledger, seen_agents_md) = session_extras(tools);
+                                let (read_ledger, seen_agents_md) =
+                                    session_extras(tools, compaction.fold_passes);
                                 return finish_with_extras(
                                     Status::Failed,
                                     format!("compaction error: {fold_err}"),
@@ -891,7 +1001,8 @@ pub fn run_resumed(
                     }
                 }
                 Err(e) => {
-                    let (read_ledger, seen_agents_md) = session_extras(tools);
+                    let (read_ledger, seen_agents_md) =
+                        session_extras(tools, compaction.fold_passes);
                     return finish_with_extras(
                         Status::Failed,
                         format!("model error: {e}"),
@@ -916,7 +1027,8 @@ pub fn run_resumed(
         if turn.tool_calls.is_empty() {
             match check_answer(&turn.text, config.answer_schema) {
                 Ok(()) => {
-                    let (read_ledger, seen_agents_md) = session_extras(tools);
+                    let (read_ledger, seen_agents_md) =
+                        session_extras(tools, compaction.fold_passes);
                     return finish_with_extras(
                         Status::Completed,
                         turn.text,
@@ -939,7 +1051,8 @@ pub fn run_resumed(
                     continue;
                 }
                 Err(e) => {
-                    let (read_ledger, seen_agents_md) = session_extras(tools);
+                    let (read_ledger, seen_agents_md) =
+                        session_extras(tools, compaction.fold_passes);
                     return finish_with_extras(
                         Status::Failed,
                         e,
@@ -1017,7 +1130,7 @@ pub fn run_resumed(
             }
         }
         history.extend(steers.drain(..).map(Message::User));
-        let (read_ledger, seen_agents_md) = session_extras(tools);
+        let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
         sink.checkpoint(&SessionState {
             history: history.clone(),
             summary: compaction.summary.clone(),
@@ -1071,7 +1184,7 @@ pub fn run_resumed(
     } else {
         String::new()
     };
-    let (read_ledger, seen_agents_md) = session_extras(tools);
+    let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
     finish_with_extras(
         Status::MaxTurns,
         answer,
@@ -1165,14 +1278,19 @@ impl Compaction {
     }
 }
 
-/// Transactional chunked fold used by both `Pressure::Fold` and second
-/// context-length overflow recovery. Carries `compaction.summary` forward and
-/// propagates summarization errors before replacing `history`.
+/// Transactional fold used by both `Pressure::Fold` and second
+/// context-length overflow recovery.
+///
+/// Tries the cache-preserving [`ModelClient::compact_on_prefix`] fast path
+/// first; if unsupported, errored, or invalid, falls back cleanly to the
+/// transactional chunked [`ModelClient::summarize`] loop. Injects any active
+/// background jobs note and clears `seen_agents_md` once the fold commits.
 fn fold_history(
     history: &mut Vec<Message>,
     fold_window: u32,
     budget_window: u32,
     model: &mut dyn ModelClient,
+    tools: &mut dyn ToolHost,
     compaction: &mut Compaction,
     check_stop: &mut dyn FnMut(&mut Vec<Message>) -> Option<Status>,
 ) -> Result<Option<Status>, String> {
@@ -1181,55 +1299,129 @@ fn fold_history(
     if middle_end <= middle_start {
         return Ok(None);
     }
-    let original_len = history.len();
-    let mut summary = compaction.summary.clone();
-    let mut budget = crate::compaction::summary_budget(fold_window, &summary);
-    if budget == 0 && budget_window > fold_window {
-        budget = crate::compaction::summary_budget(budget_window, &summary);
-    }
-    if budget == 0 {
-        return Err("context window cannot fit the summary request and output".to_string());
-    }
-    for chunk in crate::compaction::summary_chunks(&history[middle_start..middle_end], budget) {
-        if let Some(status) = check_stop(history) {
-            return Ok(Some(status));
-        }
-        let mut request = Vec::with_capacity(chunk.len() + 1);
-        request.push(Message::Nudge(format!("Summary so far: {summary}")));
-        request.extend(chunk);
-        summary = crate::compaction::enforce_summary_bound(&model.summarize(&request)?);
-    }
     if let Some(status) = check_stop(history) {
         return Ok(Some(status));
     }
+    let original_len = history.len();
+
+    let on_prefix_summary = match model.compact_on_prefix(
+        &history[..original_len],
+        crate::compaction::ON_PREFIX_COMPACTION_PROMPT,
+    ) {
+        Some(Ok(raw)) => crate::compaction::validate_compaction_summary(&raw).ok(),
+        Some(Err(_)) | None => None,
+    };
+
+    let summary = if let Some(valid) = on_prefix_summary {
+        if let Some(status) = check_stop(history) {
+            return Ok(Some(status));
+        }
+        valid
+    } else {
+        let mut summary = compaction.summary.clone();
+        let mut budget = crate::compaction::summary_budget(fold_window, &summary);
+        if budget == 0 && budget_window > fold_window {
+            budget = crate::compaction::summary_budget(budget_window, &summary);
+        }
+        if budget == 0 {
+            return Err("context window cannot fit the summary request and output".to_string());
+        }
+        for chunk in crate::compaction::summary_chunks(&history[middle_start..middle_end], budget) {
+            if let Some(status) = check_stop(history) {
+                return Ok(Some(status));
+            }
+            let mut request = Vec::with_capacity(chunk.len() + 1);
+            request.push(Message::Nudge(format!("Summary so far: {summary}")));
+            request.extend(chunk);
+            let raw = model.summarize(&request)?;
+            summary = crate::compaction::validate_compaction_summary(&raw)?;
+        }
+        if let Some(status) = check_stop(history) {
+            return Ok(Some(status));
+        }
+        summary
+    };
+
+    let folded_summary = match tools.active_jobs_note() {
+        Some(jobs_note) => format!("{summary}\n\n{jobs_note}"),
+        None => summary.clone(),
+    };
     // Steers received during summarization are not covered by this fold.
     let mut folded =
-        crate::compaction::fold_middle(&history[..original_len], &summary, fold_window);
+        crate::compaction::fold_middle(&history[..original_len], &folded_summary, fold_window);
     folded.extend(history.drain(original_len..));
     *history = folded;
     compaction.summary = summary;
     compaction.fold_passes += 1;
     compaction.stub_cooldown_until_tokens = 0;
+    tools.reset_seen_agents_md();
     Ok(None)
+}
+
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    if nlen == 0 || bytes.len() < nlen {
+        return false;
+    }
+    let mut pos = 0;
+    while let Some(idx) = haystack[pos..].find(needle) {
+        let start = pos + idx;
+        let end = start + nlen;
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+/// Heuristic fallback for untyped [`ModelErrorKind::Other`] errors.
+///
+/// Explicitly excludes HTTP 429 / rate-limit / TPM / `"please wait"` messages
+/// so rate-limit errors mentioning `"too many tokens"` never trigger emergency
+/// compaction.
+fn is_context_length_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    if contains_ascii_word(&lower, "429")
+        || contains_ascii_word(&lower, "tpm")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("ratelimit")
+        || lower.contains("too many requests")
+        || lower.contains("tokens per minute")
+        || lower.contains("please wait")
+        || lower.contains("retry after")
+        || lower.contains("retry-after")
+        || lower.contains("throttl")
+        || lower.contains("quota exceeded")
+    {
+        return false;
+    }
+    lower.contains("prompt is too long")
+        || lower.contains("prompt too long")
+        || lower.contains("prompt 超长")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("context length exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("context window exceeded")
+        || lower.contains("exceeds the context window")
+        || lower.contains("configured input limit")
+        || lower.contains("input is too long")
+        || lower.contains("context window")
+        || lower.contains("too many tokens")
 }
 
 /// Compacts the history when its estimated size reaches a threshold: at the stub
 /// threshold the bulky middle outputs are stubbed with hysteresis, and at the
 /// fold threshold the middle is summarized by a tool-free model call.
-fn is_context_length_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("prompt is too long")
-        || lower.contains("context_length_exceeded")
-        || lower.contains("maximum context length")
-        || lower.contains("too many tokens")
-        || lower.contains("input is too long")
-        || lower.contains("context window")
-}
-
 fn compact_if_needed(
     history: &mut Vec<Message>,
     bounds: Bounds,
     model: &mut dyn ModelClient,
+    tools: &mut dyn ToolHost,
     compaction: &mut Compaction,
     offload_dir: Option<&std::path::Path>,
     check_stop: &mut dyn FnMut(&mut Vec<Message>) -> Option<Status>,
@@ -1278,9 +1470,9 @@ fn compact_if_needed(
             }
             Ok(None)
         }
-        crate::compaction::Pressure::Fold => {
-            fold_history(history, window, window, model, compaction, check_stop)
-        }
+        crate::compaction::Pressure::Fold => fold_history(
+            history, window, window, model, tools, compaction, check_stop,
+        ),
     }
 }
 
@@ -2115,13 +2307,13 @@ mod loop_tests {
             history: &[Message],
             plan: Option<&str>,
             pieces: &mut dyn FnMut(StreamPiece),
-        ) -> Result<Turn, String> {
+        ) -> Result<Turn, ModelError> {
             self.seen.push(history.to_vec());
             self.seen_plans.push(plan.map(str::to_string));
             let turn = self
                 .turns
                 .pop_front()
-                .ok_or_else(|| "script exhausted".to_string())?;
+                .ok_or_else(|| ModelError::other("script exhausted"))?;
             if !turn.text.is_empty() {
                 pieces(StreamPiece {
                     block: 0,
@@ -2222,7 +2414,7 @@ mod loop_tests {
             history: &[Message],
             _plan: Option<&str>,
             _pieces: &mut dyn FnMut(StreamPiece),
-        ) -> Result<Turn, String> {
+        ) -> Result<Turn, ModelError> {
             self.requests.push(history.to_vec());
             self.last_usage = self.usage.pop_front().unwrap_or(None);
             Ok(self.turns.pop_front().unwrap())
@@ -2649,7 +2841,7 @@ mod loop_tests {
             _history: &[Message],
             _plan: Option<&str>,
             pieces: &mut dyn FnMut(StreamPiece),
-        ) -> Result<Turn, String> {
+        ) -> Result<Turn, ModelError> {
             pieces(StreamPiece {
                 block: 0,
                 kind: DeltaKind::Text,
@@ -2731,7 +2923,7 @@ mod loop_tests {
             _history: &[Message],
             _plan: Option<&str>,
             pieces: &mut dyn FnMut(StreamPiece),
-        ) -> Result<Turn, String> {
+        ) -> Result<Turn, ModelError> {
             let text = |block: u32, s: &str| StreamPiece {
                 block,
                 kind: DeltaKind::Text,
@@ -2834,11 +3026,11 @@ mod loop_tests {
             _history: &[Message],
             _plan: Option<&str>,
             _pieces: &mut dyn FnMut(StreamPiece),
-        ) -> Result<Turn, String> {
+        ) -> Result<Turn, ModelError> {
             self.clock.set(self.clock.get() + self.cost_ms);
             self.turn
                 .take()
-                .ok_or_else(|| "script exhausted".to_string())
+                .ok_or_else(|| ModelError::other("script exhausted"))
         }
     }
 
@@ -3999,11 +4191,11 @@ mod loop_tests {
             _history: &[Message],
             _plan: Option<&str>,
             _pieces: &mut dyn FnMut(StreamPiece),
-        ) -> Result<Turn, String> {
+        ) -> Result<Turn, ModelError> {
             self.model_done.set(true);
             self.turn
                 .take()
-                .ok_or_else(|| "script exhausted".to_string())
+                .ok_or_else(|| ModelError::other("script exhausted"))
         }
     }
 
@@ -4132,10 +4324,10 @@ mod loop_tests {
             _history: &[Message],
             _plan: Option<&str>,
             _pieces: &mut dyn FnMut(StreamPiece),
-        ) -> Result<Turn, String> {
+        ) -> Result<Turn, ModelError> {
             self.turns
                 .pop_front()
-                .ok_or_else(|| "script exhausted".to_string())
+                .ok_or_else(|| ModelError::other("script exhausted"))
         }
 
         fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
@@ -4189,10 +4381,10 @@ mod loop_tests {
             _history: &[Message],
             _plan: Option<&str>,
             _pieces: &mut dyn FnMut(StreamPiece),
-        ) -> Result<Turn, String> {
+        ) -> Result<Turn, ModelError> {
             self.turns
                 .pop_front()
-                .ok_or_else(|| "script exhausted".to_string())
+                .ok_or_else(|| ModelError::other("script exhausted"))
         }
 
         fn summarize(&mut self, history: &[Message]) -> Result<String, String> {
@@ -4304,11 +4496,11 @@ mod loop_tests {
             _history: &[Message],
             _plan: Option<&str>,
             _pieces: &mut dyn FnMut(StreamPiece),
-        ) -> Result<Turn, String> {
+        ) -> Result<Turn, ModelError> {
             self.responds += 1;
             self.turns
                 .pop_front()
-                .ok_or_else(|| "script exhausted".to_string())
+                .ok_or_else(|| ModelError::other("script exhausted"))
         }
 
         fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
@@ -4713,10 +4905,15 @@ mod loop_tests {
             fixed_overhead_tokens: 0,
         };
 
+        let mut noop_tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
         compact_if_needed(
             &mut history,
             bounds,
             &mut model,
+            &mut noop_tools,
             &mut compaction,
             None,
             &mut |_| None,
@@ -5063,7 +5260,7 @@ mod loop_tests {
                 history: &[Message],
                 _plan: Option<&str>,
                 _pieces: &mut dyn FnMut(StreamPiece),
-            ) -> Result<Turn, String> {
+            ) -> Result<Turn, ModelError> {
                 self.calls += 1;
                 match self.calls {
                     1 => Ok(Turn {
@@ -5075,7 +5272,7 @@ mod loop_tests {
                             args_json: "{}".to_string(),
                         }],
                     }),
-                    2 => Err("400 Bad Request: prompt is too long: 210000 tokens".to_string()),
+                    2 => Err("400 Bad Request: prompt is too long: 210000 tokens".into()),
                     _ => {
                         assert!(history.iter().any(|m| matches!(
                             m,
@@ -5167,7 +5364,7 @@ mod loop_tests {
                 _h: &[Message],
                 _p: Option<&str>,
                 _s: &mut dyn FnMut(StreamPiece),
-            ) -> Result<Turn, String> {
+            ) -> Result<Turn, ModelError> {
                 unreachable!()
             }
         }
@@ -5212,10 +5409,15 @@ mod loop_tests {
             let pressure = crate::compaction::pressure(used, u64::from(bounds.context_window));
             let before = history.clone();
             let passes_before = compaction.stub_passes;
+            let mut noop_tools = Tools {
+                known: vec![],
+                fail_with: None,
+            };
             compact_if_needed(
                 &mut history,
                 bounds,
                 &mut NoSummarize,
+                &mut noop_tools,
                 &mut compaction,
                 Some(&offload),
                 &mut |_| None,
@@ -5255,10 +5457,15 @@ mod loop_tests {
             });
         }
         let mut noop_compaction = Compaction::default();
+        let mut noop_tools = Tools {
+            known: vec![],
+            fail_with: None,
+        };
         compact_if_needed(
             &mut stub_at_floor,
             bounds,
             &mut NoSummarize,
+            &mut noop_tools,
             &mut noop_compaction,
             Some(&offload),
             &mut |_| None,
@@ -5298,7 +5505,7 @@ mod loop_tests {
                 history: &[Message],
                 _plan: Option<&str>,
                 _pieces: &mut dyn FnMut(StreamPiece),
-            ) -> Result<Turn, String> {
+            ) -> Result<Turn, ModelError> {
                 self.reqs.push(history.to_vec());
                 if self.sent >= self.turns {
                     return Ok(final_turn("done"));
@@ -5708,11 +5915,11 @@ mod loop_tests {
                 _history: &[Message],
                 _plan: Option<&str>,
                 _pieces: &mut dyn FnMut(StreamPiece),
-            ) -> Result<Turn, String> {
+            ) -> Result<Turn, ModelError> {
                 self.calls += 1;
                 match self.calls {
                     1..=4 => Ok(turn_call("read", "{}")),
-                    5 | 6 => Err("context_length_exceeded: prompt is too long".to_string()),
+                    5 | 6 => Err("context_length_exceeded: prompt is too long".into()),
                     _ => Ok(final_turn("recovered")),
                 }
             }
@@ -6083,7 +6290,7 @@ mod loop_tests {
                 _history: &[Message],
                 _plan: Option<&str>,
                 _pieces: &mut dyn FnMut(StreamPiece),
-            ) -> Result<Turn, String> {
+            ) -> Result<Turn, ModelError> {
                 self.meters_seen.push(self.current_meter.clone());
                 Ok(self.turns.pop_front().expect("turn"))
             }
@@ -6188,5 +6395,518 @@ mod loop_tests {
         );
         assert_eq!(out2.status, Status::Completed);
         assert_eq!(unbounded.meters_seen, vec![None]);
+    }
+
+    #[test]
+    fn test_typed_model_error_429_too_many_tokens_never_triggers_compaction_while_overflow_does() {
+        // Direct classification checks on ModelError::is_overflow().
+        assert!(
+            !ModelError::new(
+                ModelErrorKind::Throttled,
+                "429 Too Many Requests: too many tokens per minute"
+            )
+            .is_overflow()
+        );
+        assert!(
+            !ModelError::new(ModelErrorKind::Throttled, "prompt is too long").is_overflow(),
+            "Throttled must never trigger overflow compaction regardless of body text"
+        );
+        assert!(!ModelError::new(ModelErrorKind::Network, "prompt is too long").is_overflow());
+        assert!(
+            !ModelError::new(ModelErrorKind::Truncated, "context window exceeded").is_overflow()
+        );
+        assert!(ModelError::new(ModelErrorKind::Overflow, "opaque provider 413").is_overflow());
+
+        // Untyped ModelErrorKind::Other excludes 429 / rate-limit / TPM / please wait.
+        for non_overflow in [
+            "429 Too Many Requests: too many tokens",
+            "rate limit exceeded: too many tokens, please wait 10s",
+            "Rate_Limit: TPM exceeded (too many tokens)",
+            "Quota exceeded: tokens per minute limit reached",
+            "Request throttled, retry-after: 5",
+        ] {
+            assert!(
+                !ModelError::other(non_overflow).is_overflow(),
+                "must NOT classify rate limit as overflow: {non_overflow}"
+            );
+        }
+
+        // Untyped ModelErrorKind::Other includes genuine overflow phrasings (including CJK & digits containing 429).
+        for overflow in [
+            "400 Bad Request: prompt too long",
+            "400 Bad Request: prompt is too long: 210429 tokens",
+            "错误: Prompt 超长 (250000 > 128000)",
+            "request exceeds configured input limit",
+            "context window exceeded for model",
+        ] {
+            assert!(
+                ModelError::other(overflow).is_overflow(),
+                "must classify genuine overflow: {overflow}"
+            );
+        }
+
+        // End-to-end loop check: Throttled with "too many tokens" fails immediately without stubbing or folding.
+        struct ThrottledModel {
+            calls: usize,
+            summaries: usize,
+        }
+        impl ModelClient for ThrottledModel {
+            fn respond(
+                &mut self,
+                _history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, ModelError> {
+                self.calls += 1;
+                match self.calls {
+                    1 => Ok(turn_call("read", "{}")),
+                    _ => Err(ModelError::new(
+                        ModelErrorKind::Throttled,
+                        "429 Too Many Requests: too many tokens",
+                    )),
+                }
+            }
+            fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
+                self.summaries += 1;
+                Ok("should never be called".to_string())
+            }
+        }
+        let mut throttled = ThrottledModel {
+            calls: 0,
+            summaries: 0,
+        };
+        let mut tools = SizedTools { bytes: 4_000 };
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 5,
+                deadline_ms: 60_000,
+                context_window: 200_000,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let out = run(
+            "go",
+            &config,
+            &mut throttled,
+            &mut tools,
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Failed);
+        assert_eq!(throttled.calls, 2, "must not retry/compact on Throttled");
+        assert_eq!(throttled.summaries, 0);
+        assert_eq!(out.session.stub_passes, 0);
+        assert_eq!(out.session.fold_passes, 0);
+
+        // Contrast: typed ModelErrorKind::Overflow with opaque message DOES trigger recovery compaction.
+        struct TypedOverflowModel {
+            calls: usize,
+        }
+        impl ModelClient for TypedOverflowModel {
+            fn respond(
+                &mut self,
+                history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, ModelError> {
+                self.calls += 1;
+                match self.calls {
+                    1 => Ok(turn_call("read_file", "{}")),
+                    2 => Err(ModelError::new(
+                        ModelErrorKind::Overflow,
+                        "HTTP 413 Payload Too Large",
+                    )),
+                    _ => {
+                        assert!(history.iter().any(|m| matches!(
+                            m,
+                            Message::Observation { output, .. } if output == crate::compaction::STUB_TEXT
+                        )));
+                        Ok(final_turn("recovered from typed overflow"))
+                    }
+                }
+            }
+        }
+        let mut overflow_model = TypedOverflowModel { calls: 0 };
+        let out2 = run(
+            "go",
+            &config,
+            &mut overflow_model,
+            &mut tools,
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(out2.status, Status::Completed);
+        assert_eq!(out2.answer, "recovered from typed overflow");
+        assert_eq!(out2.session.stub_passes, 1);
+    }
+
+    #[test]
+    fn test_on_prefix_compaction_fast_path_fallback_validation_and_active_jobs_note() {
+        #[derive(Clone, Copy)]
+        enum OnPrefixBehavior {
+            Valid,
+            OverflowErr,
+            Empty,
+            Refusal,
+        }
+
+        struct OnPrefixModel {
+            behavior: OnPrefixBehavior,
+            summarize_reply: Result<String, String>,
+            on_prefix_calls: usize,
+            on_prefix_histories: Vec<Vec<Message>>,
+            on_prefix_prompts: Vec<String>,
+            summarize_calls: usize,
+        }
+        impl ModelClient for OnPrefixModel {
+            fn respond(
+                &mut self,
+                _history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, ModelError> {
+                unreachable!()
+            }
+            fn compact_on_prefix(
+                &mut self,
+                history: &[Message],
+                prompt: &str,
+            ) -> Option<Result<String, ModelError>> {
+                self.on_prefix_calls += 1;
+                self.on_prefix_histories.push(history.to_vec());
+                self.on_prefix_prompts.push(prompt.to_string());
+                Some(match self.behavior {
+                    OnPrefixBehavior::Valid => Ok(
+                        "Goal/Constraints: migrate cache\nProgress/Decisions: updated model wire\nFiles/Commands: src/model.rs\nCurrent State & Next Steps: run tests"
+                            .to_string(),
+                    ),
+                    OnPrefixBehavior::OverflowErr => Err(ModelError::new(
+                        ModelErrorKind::Overflow,
+                        "413 prompt too long",
+                    )),
+                    OnPrefixBehavior::Empty => Ok("   \n  ".to_string()),
+                    OnPrefixBehavior::Refusal => {
+                        Ok("I cannot summarize this conversation.".to_string())
+                    }
+                })
+            }
+            fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
+                self.summarize_calls += 1;
+                self.summarize_reply.clone()
+            }
+        }
+
+        struct JobTrackingTools {
+            active_note: Option<String>,
+            resets: usize,
+        }
+        impl ToolHost for JobTrackingTools {
+            fn specs(&self) -> Vec<String> {
+                vec![]
+            }
+            fn is_read_only(&self, _: &str) -> bool {
+                false
+            }
+            fn invoke(&mut self, _: &ToolCall) -> Result<String, String> {
+                unreachable!()
+            }
+            fn reset_seen_agents_md(&mut self) {
+                self.resets += 1;
+            }
+            fn active_jobs_note(&self) -> Option<String> {
+                self.active_note.clone()
+            }
+        }
+
+        let make_history = || {
+            let mut h = vec![Message::User("task".to_string())];
+            for i in 0..8 {
+                h.push(Message::Assistant {
+                    text: String::new(),
+                    reasoning: None,
+                    tool_calls: vec![ToolCall {
+                        id: format!("c{i}"),
+                        name: "write_file".to_string(),
+                        args_json: format!("{{\"content\":\"{}\"}}", "x".repeat(4_500)),
+                    }],
+                });
+                h.push(Message::Observation {
+                    call_id: format!("c{i}"),
+                    output: "wrote".to_string(),
+                    blocks: Vec::new(),
+                    is_error: false,
+                });
+            }
+            h
+        };
+
+        // 1. On-prefix fast path succeeds: uses full history prefix, skips `summarize()`,
+        //    injects active background jobs note, and clears `seen_agents_md`.
+        let mut h1 = make_history();
+        let h1_before = h1.clone();
+        let mut model1 = OnPrefixModel {
+            behavior: OnPrefixBehavior::Valid,
+            summarize_reply: Ok("fallback summary text".to_string()),
+            on_prefix_calls: 0,
+            on_prefix_histories: Vec::new(),
+            on_prefix_prompts: Vec::new(),
+            summarize_calls: 0,
+        };
+        let mut tools1 = JobTrackingTools {
+            active_note: Some(
+                "Active background jobs (still running; inspect via `jobs` tool):\n- id=job-42 kind=command state=running"
+                    .to_string(),
+            ),
+            resets: 0,
+        };
+        let mut comp1 = Compaction::default();
+        fold_history(
+            &mut h1,
+            10_000,
+            10_000,
+            &mut model1,
+            &mut tools1,
+            &mut comp1,
+            &mut |_| None,
+        )
+        .expect("on-prefix fold succeeds");
+        assert_eq!(model1.on_prefix_calls, 1);
+        assert_eq!(model1.summarize_calls, 0);
+        assert_eq!(model1.on_prefix_histories[0], h1_before);
+        assert_eq!(
+            model1.on_prefix_prompts[0],
+            crate::compaction::ON_PREFIX_COMPACTION_PROMPT
+        );
+        assert_eq!(tools1.resets, 1);
+        assert_eq!(comp1.fold_passes, 1);
+        assert!(matches!(
+            &h1[1],
+            Message::Nudge(n) if n.contains("Goal/Constraints: migrate cache") && n.contains("id=job-42")
+        ));
+
+        // 2. On-prefix returns Overflow -> cleanly falls back to chunked `summarize()`.
+        let mut h2 = make_history();
+        let mut model2 = OnPrefixModel {
+            behavior: OnPrefixBehavior::OverflowErr,
+            summarize_reply: Ok("chunked fallback summary".to_string()),
+            on_prefix_calls: 0,
+            on_prefix_histories: Vec::new(),
+            on_prefix_prompts: Vec::new(),
+            summarize_calls: 0,
+        };
+        let mut tools2 = JobTrackingTools {
+            active_note: None,
+            resets: 0,
+        };
+        let mut comp2 = Compaction::default();
+        fold_history(
+            &mut h2,
+            10_000,
+            20_000,
+            &mut model2,
+            &mut tools2,
+            &mut comp2,
+            &mut |_| None,
+        )
+        .expect("fallback fold succeeds");
+        assert_eq!(model2.on_prefix_calls, 1);
+        assert!(model2.summarize_calls >= 1);
+        assert_eq!(comp2.summary, "chunked fallback summary");
+        assert_eq!(tools2.resets, 1);
+
+        // 3. On-prefix returns empty or refusal -> rejected and falls back; if fallback ALSO returns
+        //    empty/refusal, fold returns Err without corrupting history or resetting seen_agents_md.
+        for bad_behavior in [OnPrefixBehavior::Empty, OnPrefixBehavior::Refusal] {
+            let mut h3 = make_history();
+            let h3_before = h3.clone();
+            let mut model3 = OnPrefixModel {
+                behavior: bad_behavior,
+                summarize_reply: Ok("   ".to_string()),
+                on_prefix_calls: 0,
+                on_prefix_histories: Vec::new(),
+                on_prefix_prompts: Vec::new(),
+                summarize_calls: 0,
+            };
+            let mut tools3 = JobTrackingTools {
+                active_note: None,
+                resets: 0,
+            };
+            let mut comp3 = Compaction::default();
+            let err = fold_history(
+                &mut h3,
+                10_000,
+                20_000,
+                &mut model3,
+                &mut tools3,
+                &mut comp3,
+                &mut |_| None,
+            )
+            .expect_err("empty/refusal summaries must be rejected");
+            assert!(err.contains("empty"), "got: {err}");
+            assert_eq!(h3, h3_before, "rejected summary must not corrupt history");
+            assert_eq!(comp3.fold_passes, 0);
+            assert_eq!(tools3.resets, 0);
+        }
+    }
+
+    #[test]
+    fn test_compaction_fold_clears_seen_agents_md_so_scoped_rules_reinject() {
+        struct BuiltinsHost(crate::tools::Builtins);
+        impl ToolHost for BuiltinsHost {
+            fn specs(&self) -> Vec<String> {
+                crate::tools::TOOLS_ACTION_SPACE
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            }
+            fn is_read_only(&self, name: &str) -> bool {
+                crate::tools::is_builtin_read_only(name)
+            }
+            fn invoke(&mut self, call: &ToolCall) -> Result<String, String> {
+                self.0.invoke_as(&call.id, &call.name, &call.args_json)
+            }
+            fn restore_session_state(
+                &mut self,
+                read_ledger: &std::collections::BTreeMap<String, u64>,
+                seen_agents_md: &[String],
+            ) {
+                self.0.restore_session_state(read_ledger, seen_agents_md);
+            }
+            fn export_read_ledger(&self) -> Option<std::collections::BTreeMap<String, u64>> {
+                Some(self.0.export_read_ledger())
+            }
+            fn export_seen_agents_md(&self) -> Option<Vec<String>> {
+                Some(self.0.export_seen_agents_md())
+            }
+            fn reset_seen_agents_md(&mut self) {
+                self.0.reset_seen_agents_md();
+            }
+        }
+        struct NoHost;
+        impl crate::bash::CommandHost for NoHost {
+            fn commands(&self) -> Vec<String> {
+                vec![]
+            }
+            fn spawn<'a>(
+                &'a self,
+                _: &'a str,
+                _: Vec<String>,
+                _: Vec<(String, String)>,
+                _: String,
+                _: Vec<u8>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<crate::bash::SpawnOutput, String>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async { Ok(crate::bash::SpawnOutput::default()) })
+            }
+        }
+
+        struct FoldingScriptedModel {
+            turns: VecDeque<Turn>,
+            observations_after_fold: Vec<String>,
+            folded: bool,
+        }
+        impl ModelClient for FoldingScriptedModel {
+            fn respond(
+                &mut self,
+                history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, ModelError> {
+                if self.folded
+                    && let Some(Message::Observation { output, .. }) = history.last()
+                {
+                    self.observations_after_fold.push(output.clone());
+                }
+                self.turns
+                    .pop_front()
+                    .ok_or_else(|| ModelError::other("script exhausted"))
+            }
+            fn compact_on_prefix(
+                &mut self,
+                _history: &[Message],
+                _prompt: &str,
+            ) -> Option<Result<String, ModelError>> {
+                self.folded = true;
+                Some(Ok("compacted earlier writes and reads".to_string()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("pkg");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("AGENTS.md"), "pkg critical rule").unwrap();
+        std::fs::write(sub.join("a.txt"), "file a").unwrap();
+        std::fs::write(sub.join("b.txt"), "file b").unwrap();
+        std::fs::write(sub.join("c.txt"), "file c").unwrap();
+
+        let big_write = |i: usize| {
+            let args = serde_json::json!({
+                "path": format!("blob-{i}.txt"),
+                "content": "z".repeat(4_500),
+            })
+            .to_string();
+            turn_call("write_file", &args)
+        };
+
+        let mut turns = VecDeque::new();
+        turns.push_back(turn_call("read_file", r#"{"path":"pkg/a.txt"}"#));
+        turns.push_back(turn_call("read_file", r#"{"path":"pkg/b.txt"}"#));
+        for i in 0..8 {
+            turns.push_back(big_write(i));
+        }
+        turns.push_back(turn_call("read_file", r#"{"path":"pkg/c.txt"}"#));
+        turns.push_back(final_turn("done"));
+
+        let mut model = FoldingScriptedModel {
+            turns,
+            observations_after_fold: Vec::new(),
+            folded: false,
+        };
+        let mut host = BuiltinsHost(crate::tools::Builtins::new(
+            crate::tools::Workspace::new(dir.path()),
+            std::sync::Arc::new(NoHost),
+        ));
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 20,
+                deadline_ms: u64::MAX,
+                context_window: 10_000,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let out = run(
+            "work in pkg",
+            &config,
+            &mut model,
+            &mut host,
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert!(out.session.fold_passes >= 1);
+        assert!(
+            model
+                .observations_after_fold
+                .iter()
+                .any(|o| o.contains("file c") && o.contains("pkg critical rule")),
+            "scoped AGENTS.md must re-inject on post-fold read: {:?}",
+            model.observations_after_fold
+        );
     }
 }

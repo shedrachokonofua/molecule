@@ -322,23 +322,17 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
         return Ok(());
     };
     // 85% of 12,000 tokens is 40,800 bytes. Each write adds about 4,068 bytes of
-    // arguments and observation, so the tenth write crosses the mark. A fold's
-    // middle is summarized in bounded chunks, so each fold makes two summary calls
-    // here, and each takes a scripted turn before the run resumes. The fold leaves
-    // the window at its threshold again after six more writes, so a second fold
-    // summarizes there, and the final answer comes last.
+    // arguments and observation, so the tenth write crosses the mark. The
+    // on-prefix compaction fast path summarizes each fold in a single request
+    // preserving the cached system prompt + tool schemas with `ToolChoice::None`.
+    // Six more writes cross the mark again for a second fold, followed by the
+    // final answer.
     let model = ScriptedModel::new(
         (0..10)
             .map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt"))
-            .chain([
-                text_turn("earlier: wrote out.txt repeatedly"),
-                text_turn("earlier: wrote out.txt repeatedly"),
-            ])
+            .chain([text_turn("earlier: wrote out.txt repeatedly")])
             .chain((10..16).map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt")))
-            .chain([
-                text_turn("earlier: wrote out.txt repeatedly, again"),
-                text_turn("earlier: wrote out.txt repeatedly, again"),
-            ])
+            .chain([text_turn("earlier: wrote out.txt repeatedly, again")])
             .chain([text_turn("done")])
             .collect(),
     );
@@ -355,11 +349,32 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
         .join()
         .await?;
 
-    assert_protocol_valid_requests(&model.requests());
+    let requests = model.requests();
+    assert_protocol_valid_requests(&requests);
     assert_eq!(outcome.status, Status::Completed);
     assert_eq!(outcome.answer, "done");
-    let after_fold = model
-        .requests()
+    let first_tools = &requests[0].tools;
+    let compaction_reqs: Vec<_> = requests
+        .iter()
+        .filter(|r| matches!(r.tool_choice, molecule_host::hooks::ToolChoice::None))
+        .collect();
+    assert_eq!(
+        compaction_reqs.len(),
+        2,
+        "expected two single-call on-prefix compaction folds"
+    );
+    for compact_req in &compaction_reqs {
+        assert_eq!(
+            compact_req.tools.len(),
+            first_tools.len(),
+            "on-prefix compaction must preserve tool prefix"
+        );
+        assert_eq!(
+            compact_req.messages[0].content, requests[0].messages[0].content,
+            "on-prefix compaction must preserve system prompt"
+        );
+    }
+    let after_fold = requests
         .last()
         .expect("the model was called")
         .messages
@@ -650,10 +665,16 @@ async fn test_skills_are_listed_in_the_system_prompt() -> anyhow::Result<()> {
         .await?;
 
     assert_eq!(outcome.status, Status::Completed);
-    let system = &model.requests()[0].messages[0].content;
+    let msgs = &model.requests()[0].messages;
+    assert_eq!(msgs[0].role, molecule_host::hooks::Role::System);
+    assert_eq!(msgs[0].content, "You are a careful coding agent.");
+    assert_eq!(msgs[1].role, molecule_host::hooks::Role::System);
     assert!(
-        system.contains("- pdf-tools: Extract text from PDFs."),
-        "the skill is listed one line each in the system prompt: {system}"
+        msgs[1]
+            .content
+            .contains("- pdf-tools: Extract text from PDFs."),
+        "the skill catalog is emitted as a distinct second System message: {:?}",
+        msgs[1]
     );
     assert_protocol_valid_requests(&model.requests());
     Ok(())
@@ -752,6 +773,133 @@ async fn test_large_system_prompt_triggers_compaction_with_compactable_history()
         last.iter()
             .any(|m| m.content.starts_with("[output elided to save context")),
         "with large system prompt, compaction stubs middle reads that would otherwise fit without overhead"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_wrap_up_preserves_tools_with_tool_choice_none() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("c0", "read_file", r#"{"path":"/work/a.txt"}"#),
+        text_turn("partial wrap-up answer"),
+    ]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("a.txt"), "hello")?;
+
+    let mut req = request("read and wrap up", 100_000, None);
+    req.config.limits.max_turns = 1;
+
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), req)
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::MaxTurns);
+    assert_eq!(outcome.answer, "partial wrap-up answer");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "expected 1 normal turn + 1 wrap-up turn");
+    assert_eq!(
+        requests[0].tool_choice,
+        molecule_host::hooks::ToolChoice::Auto
+    );
+    assert_eq!(
+        requests[1].tool_choice,
+        molecule_host::hooks::ToolChoice::None
+    );
+    assert!(!requests[1].tools.is_empty());
+    let names = |r: &molecule_host::hooks::ChatRequest| -> Vec<String> {
+        r.tools.iter().map(|t| t.name.clone()).collect()
+    };
+    assert_eq!(
+        names(&requests[1]),
+        names(&requests[0]),
+        "wrap_up must keep identical tool prefix to preserve prompt caching"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_embedder_tools_are_sorted_deterministically_and_tool_errors_preserve_is_error()
+-> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+
+    struct UnorderedTools;
+    #[async_trait::async_trait]
+    impl molecule_host::hooks::ToolProvider for UnorderedTools {
+        async fn list(&self) -> anyhow::Result<Vec<molecule_host::hooks::ToolSpec>> {
+            let spec = |name: &str| molecule_host::hooks::ToolSpec {
+                name: name.to_string(),
+                title: None,
+                description: format!("tool {name}"),
+                parameters_json: r#"{"type":"object","properties":{}}"#.to_string(),
+                output_schema_json: None,
+                annotations_json: None,
+            };
+            Ok(vec![spec("zeta"), spec("alpha"), spec("mid")])
+        }
+
+        async fn invoke(&self, _name: String, _args_json: String) -> anyhow::Result<String> {
+            Ok("ok".to_string())
+        }
+    }
+
+    let model = ScriptedModel::new(vec![
+        call_turn("err-call", "read_file", r#"{"path":"/work/missing.txt"}"#),
+        call_turn("ok-call", "alpha", "{}"),
+        text_turn("done"),
+    ]);
+    let host = host_with_tools(model.clone(), Arc::new(UnorderedTools))?;
+    let dir = tempfile::tempdir()?;
+
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("check tools and error flag", 100_000, None),
+        )
+        .join()
+        .await?;
+
+    assert_eq!(outcome.status, Status::Completed);
+    let requests = model.requests();
+    let embedder_tail: Vec<&str> = requests[0]
+        .tools
+        .iter()
+        .rev()
+        .take(3)
+        .map(|t| t.name.as_str())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    assert_eq!(
+        embedder_tail,
+        vec!["alpha", "mid", "zeta"],
+        "embedder tool specs must be deterministically sorted by name"
+    );
+
+    let last_msgs = &requests.last().unwrap().messages;
+    let err_obs = last_msgs
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("err-call"))
+        .expect("missing err-call observation");
+    assert!(
+        err_obs.is_error,
+        "failing tool observation must carry is_error=true across WIT"
+    );
+    let ok_obs = last_msgs
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("ok-call"))
+        .expect("missing ok-call observation");
+    assert!(
+        !ok_obs.is_error,
+        "succeeding tool observation must carry is_error=false across WIT"
     );
     Ok(())
 }

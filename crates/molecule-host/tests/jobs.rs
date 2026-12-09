@@ -208,6 +208,7 @@ impl molecule_host::hooks::ModelProvider for GatedChildModel {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                is_error: false,
             },
             usage: usage(1, 1),
         }))))

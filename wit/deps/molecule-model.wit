@@ -61,6 +61,7 @@ interface types {
         reasoning: option<string>,
         tool-calls: list<tool-call>,
         tool-call-id: option<string>,
+        is-error: bool,
     }
 
     record usage {

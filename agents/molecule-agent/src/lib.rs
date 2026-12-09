@@ -15,6 +15,27 @@ Errors and unresolved issues: exact error messages, failed attempts, and remaini
 Next steps: concrete actions to continue.\n\
 Preserve specific identifiers and facts; do not invent details. Plain text only; do not call tools.";
 
+/// Splits the base system prompt and optional `/skills` catalog into distinct
+/// `Role::System` message blocks so Anthropic/proxy prompt caching can place
+/// independent breakpoints on the stable base prompt and the skills catalog.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn split_system_prompt(base_system: &str, skills_catalog: &str) -> Vec<String> {
+    if skills_catalog.is_empty() {
+        vec![base_system.to_string()]
+    } else if base_system.is_empty() {
+        vec![skills_catalog.to_string()]
+    } else {
+        vec![base_system.to_string(), skills_catalog.to_string()]
+    }
+}
+
+/// Deterministically sorts embedder-supplied items by name so concurrent MCP
+/// server discovery never jitters the tool schema prefix.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn sort_by_name<T>(items: &mut [T], name_of: impl Fn(&T) -> &str) {
+    items.sort_by(|a, b| name_of(a).cmp(name_of(b)));
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -28,6 +49,29 @@ mod tests {
         ] {
             assert!(super::SUMMARY_PROMPT.contains(detail));
         }
+    }
+
+    #[test]
+    fn split_system_prompt_emits_two_blocks_only_when_skills_non_empty() {
+        assert_eq!(
+            super::split_system_prompt("base prompt", ""),
+            vec!["base prompt"]
+        );
+        assert_eq!(
+            super::split_system_prompt("base prompt", "Skills available under /skills:\n- a: b"),
+            vec!["base prompt", "Skills available under /skills:\n- a: b"]
+        );
+        assert_eq!(
+            super::split_system_prompt("", "Skills available under /skills:\n- a: b"),
+            vec!["Skills available under /skills:\n- a: b"]
+        );
+    }
+
+    #[test]
+    fn sort_by_name_orders_embedder_specs_deterministically() {
+        let mut specs = vec!["zeta", "alpha", "mid", "beta"];
+        super::sort_by_name(&mut specs, |s| s);
+        assert_eq!(specs, vec!["alpha", "beta", "mid", "zeta"]);
     }
 }
 
@@ -71,13 +115,14 @@ mod component {
                 }
                 None => None,
             };
-            let system = system_prompt_with_skills(&req.config.system_prompt);
+            let system_blocks = system_prompt_blocks(&req.config.system_prompt);
             let shell_enabled = req.config.shell_enabled;
             let has_jobs = shell_enabled && self::molecule::agent::jobs::enabled();
             // One `molecule:tools/call.list` per run: it is a host round trip
             // (for MCP, one per server), so both the model's tool specs and the
             // embedder name set below derive from this single result.
-            let embedder_specs = tool_call::list();
+            let mut embedder_specs = tool_call::list();
+            super::sort_by_name(&mut embedder_specs, |t| &t.name);
             let embedder: Vec<String> = embedder_specs.iter().map(|t| t.name.clone()).collect();
             let tools = tool_specs(
                 req.config.action_space,
@@ -87,7 +132,7 @@ mod component {
                 has_jobs,
                 embedder_specs,
             );
-            let fixed_overhead_tokens = fixed_overhead_tokens(&system, &tools);
+            let fixed_overhead_tokens = fixed_overhead_tokens(&system_blocks, &tools);
             let config = RunConfig {
                 bounds: Bounds {
                     max_turns: req.config.limits.max_turns,
@@ -102,7 +147,7 @@ mod component {
             };
 
             let mut model = WitModel {
-                system,
+                system_blocks,
                 tools,
                 reasoning_effort: req.config.reasoning_effort.clone(),
                 cache_key: req.config.cache_key.clone(),
@@ -190,14 +235,16 @@ mod component {
         }
     }
 
-    /// Tokens every completion spends before the history: the system prompt with
-    /// its skill catalog and each tool's name, description and parameter schema.
-    fn fixed_overhead_tokens(system: &str, tools: &[model_types::ToolSpec]) -> u64 {
+    /// Tokens every completion spends before the history: the system prompt
+    /// blocks (base prompt + optional skill catalog) and each tool's name,
+    /// description and parameter schema.
+    fn fixed_overhead_tokens(system_blocks: &[String], tools: &[model_types::ToolSpec]) -> u64 {
+        let system_bytes: usize = system_blocks.iter().map(String::len).sum();
         let tool_bytes: usize = tools
             .iter()
             .map(|t| t.name.len() + t.description.len() + t.parameters_json.len())
             .sum();
-        ::molecule::compaction::estimate_bytes_as_tokens(system.len() + tool_bytes)
+        ::molecule::compaction::estimate_bytes_as_tokens(system_bytes + tool_bytes)
     }
 
     fn model_error_text(error: chat::ModelError) -> String {
@@ -207,13 +254,41 @@ mod component {
         }
     }
 
+    fn to_sdk_model_error(error: chat::ModelError) -> react::ModelError {
+        let kind = match error.kind {
+            chat::ErrorKind::Throttled => react::ModelErrorKind::Throttled,
+            chat::ErrorKind::Overflow => react::ModelErrorKind::Overflow,
+            chat::ErrorKind::Network => react::ModelErrorKind::Network,
+            chat::ErrorKind::Truncated => react::ModelErrorKind::Truncated,
+            chat::ErrorKind::Other => react::ModelErrorKind::Other,
+        };
+        react::ModelError::new(kind, model_error_text(error))
+    }
+
     struct WitModel {
-        system: String,
+        system_blocks: Vec<String>,
         tools: Vec<model_types::ToolSpec>,
         reasoning_effort: Option<String>,
         cache_key: Option<String>,
         last_input_tokens: Option<u64>,
         turn_meter: Option<String>,
+    }
+
+    impl WitModel {
+        fn system_messages(&self) -> Vec<model_types::Message> {
+            self.system_blocks
+                .iter()
+                .map(|block| model_types::Message {
+                    role: model_types::Role::System,
+                    content: block.clone(),
+                    blocks: Vec::new(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    is_error: false,
+                })
+                .collect()
+        }
     }
 
     impl ModelClient for WitModel {
@@ -226,15 +301,8 @@ mod component {
             history: &[react::Message],
             _plan: Option<&str>,
             pieces: &mut dyn FnMut(StreamPiece),
-        ) -> Result<Turn, String> {
-            let mut messages = vec![model_types::Message {
-                role: model_types::Role::System,
-                content: self.system.clone(),
-                blocks: Vec::new(),
-                reasoning: None,
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-            }];
+        ) -> Result<Turn, react::ModelError> {
+            let mut messages = self.system_messages();
             messages.extend(history.iter().map(to_wit_message));
             if let Some(meter) = self.turn_meter.take() {
                 messages.push(model_types::Message {
@@ -244,6 +312,7 @@ mod component {
                     reasoning: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    is_error: false,
                 });
             }
 
@@ -255,7 +324,7 @@ mod component {
                 reasoning_effort: self.reasoning_effort.clone(),
                 cache_key: self.cache_key.clone(),
             })
-            .map_err(model_error_text)?;
+            .map_err(to_sdk_model_error)?;
             while let Some(delta) = stream.next() {
                 let kind = match delta.kind {
                     chat::DeltaKind::Text => DeltaKind::Text,
@@ -268,7 +337,7 @@ mod component {
                     text: delta.text,
                 });
             }
-            let completion = stream.finish().map_err(model_error_text)?;
+            let completion = stream.finish().map_err(to_sdk_model_error)?;
             self.last_input_tokens =
                 (completion.usage.input_tokens != 0).then_some(completion.usage.input_tokens);
             Ok(Turn {
@@ -291,6 +360,40 @@ mod component {
             self.last_input_tokens
         }
 
+        fn compact_on_prefix(
+            &mut self,
+            history: &[react::Message],
+            prompt: &str,
+        ) -> Option<Result<String, react::ModelError>> {
+            let mut messages = self.system_messages();
+            messages.extend(history.iter().map(to_wit_message));
+            messages.push(model_types::Message {
+                role: model_types::Role::User,
+                content: prompt.to_string(),
+                blocks: Vec::new(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                is_error: false,
+            });
+            let result = chat::complete(&chat::ChatRequest {
+                messages,
+                tools: self.tools.clone(),
+                max_tokens: Some(::molecule::compaction::SUMMARY_MAX_TOKENS),
+                tool_choice: chat::ToolChoice::None,
+                reasoning_effort: None,
+                cache_key: self.cache_key.clone(),
+            })
+            .map_err(to_sdk_model_error)
+            .and_then(|stream| {
+                stream
+                    .finish()
+                    .map(|c| c.message.content)
+                    .map_err(to_sdk_model_error)
+            });
+            Some(result)
+        }
+
         fn summarize(&mut self, history: &[react::Message]) -> Result<String, String> {
             let transcript: String = history
                 .iter()
@@ -310,6 +413,7 @@ mod component {
                     reasoning: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    is_error: false,
                 },
                 model_types::Message {
                     role: model_types::Role::User,
@@ -318,6 +422,7 @@ mod component {
                     reasoning: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
+                    is_error: false,
                 },
             ];
 
@@ -327,7 +432,9 @@ mod component {
                 max_tokens: Some(::molecule::compaction::SUMMARY_MAX_TOKENS),
                 tool_choice: chat::ToolChoice::None,
                 reasoning_effort: None,
-                cache_key: self.cache_key.clone(),
+                // Omit cache_key on off-prefix SUMMARY_PROMPT fallback so it
+                // does not pollute the session's warm provider cache replica.
+                cache_key: None,
             })
             .map_err(model_error_text)?;
             let completion = stream.finish().map_err(model_error_text)?;
@@ -335,23 +442,22 @@ mod component {
         }
 
         fn wrap_up(&mut self, history: &[react::Message]) -> Result<String, String> {
-            let mut messages = vec![model_types::Message {
-                role: model_types::Role::System,
-                content: self.system.clone(),
-                blocks: Vec::new(),
-                reasoning: None,
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-            }];
+            let mut messages = self.system_messages();
             messages.extend(history.iter().map(to_wit_message));
             messages.push(model_types::Message {
                 role: model_types::Role::User,
                 content: "The run is ending. Provide the best partial answer, describing what was completed and what remains. Do not call tools.".to_string(),
-                blocks: Vec::new(), reasoning: None, tool_calls: Vec::new(), tool_call_id: None,
+                blocks: Vec::new(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                is_error: false,
             });
             let stream = chat::complete(&chat::ChatRequest {
                 messages,
-                tools: Vec::new(),
+                // Keep tool definitions alongside tool_choice: none so the
+                // final wrap-up turn preserves the cached tool prefix.
+                tools: self.tools.clone(),
                 max_tokens: None,
                 tool_choice: chat::ToolChoice::None,
                 reasoning_effort: self.reasoning_effort.clone(),
@@ -362,17 +468,13 @@ mod component {
         }
     }
 
-    /// The configured prompt followed by the skill catalog under `/skills`, if the
-    /// embedder mounted any. Only names and descriptions go in; the model reads a
-    /// skill's files with its tools when a task calls for it.
-    fn system_prompt_with_skills(system: &str) -> String {
+    /// The configured prompt and, when non-empty, the `/skills` catalog as
+    /// distinct `Role::System` blocks. Only names and descriptions go in; the
+    /// model reads a skill's files with its tools when a task calls for it.
+    fn system_prompt_blocks(system: &str) -> Vec<String> {
         let skills = ::molecule::skills::scan(std::path::Path::new("/skills"));
         let catalog = ::molecule::skills::catalog_block(&skills);
-        if catalog.is_empty() {
-            system.to_string()
-        } else {
-            format!("{system}\n\n{catalog}")
-        }
+        super::split_system_prompt(system, &catalog)
     }
 
     fn to_wit_block(block: &react::ContentBlock) -> model_types::ContentBlock {
@@ -471,6 +573,7 @@ mod component {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                is_error: false,
             },
             react::Message::Assistant {
                 text,
@@ -490,12 +593,13 @@ mod component {
                     })
                     .collect(),
                 tool_call_id: None,
+                is_error: false,
             },
             react::Message::Observation {
                 call_id,
                 output,
                 blocks,
-                ..
+                is_error,
             } => model_types::Message {
                 role,
                 content: output.clone(),
@@ -503,6 +607,7 @@ mod component {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: Some(call_id.clone()),
+                is_error: *is_error,
             },
         }
     }
@@ -517,7 +622,7 @@ mod component {
         plan_enabled: bool,
         spawn_depth_remaining: u32,
         has_jobs: bool,
-        embedder_specs: Vec<model_types::ToolSpec>,
+        mut embedder_specs: Vec<model_types::ToolSpec>,
     ) -> Vec<model_types::ToolSpec> {
         let bash_only = matches!(action_space, ActionSpace::Bash);
         let mut names = ::molecule::tools::advertised_names_for(
@@ -554,6 +659,7 @@ mod component {
                 }
             })
             .collect();
+        super::sort_by_name(&mut embedder_specs, |t| &t.name);
         specs.extend(embedder_specs);
         specs
     }
@@ -959,6 +1065,21 @@ mod component {
 
         fn export_seen_agents_md(&self) -> Option<Vec<String>> {
             Some(self.builtins.export_seen_agents_md())
+        }
+
+        fn reset_seen_agents_md(&mut self) {
+            self.builtins.reset_seen_agents_md();
+        }
+
+        fn active_jobs_note(&self) -> Option<String> {
+            if !self.has_jobs {
+                return None;
+            }
+            let snapshots: Vec<::molecule::bash::JobSnapshot> = self::molecule::agent::jobs::list()
+                .iter()
+                .map(to_sdk_snapshot)
+                .collect();
+            ::molecule::compaction::format_active_jobs_note(&snapshots)
         }
     }
 

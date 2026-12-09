@@ -331,6 +331,8 @@ pub struct Workspace {
 
 /// Maximum raw byte size `read_file` will load for an image file (20 MiB).
 pub const MAX_IMAGE_FILE_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum bytes read from any single scoped `AGENTS.md` file (512 KiB).
+pub const MAX_SCOPED_AGENTS_MD_BYTES: usize = 512 * 1024;
 
 fn image_extension(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
@@ -358,6 +360,36 @@ fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Reads at most `max_bytes` from `path` as UTF-8, refusing symlinks and
+/// non-regular files. Returns `(text, truncated)` where `truncated` is `true`
+/// if the file exceeded `max_bytes` (trimmed cleanly to a UTF-8 char boundary).
+fn read_capped_utf8(path: &Path, max_bytes: usize) -> Option<(String, bool)> {
+    use std::io::Read as _;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+        if let Err(err) = std::str::from_utf8(&buf) {
+            if err.error_len().is_none() {
+                buf.truncate(err.valid_up_to());
+            } else {
+                return None;
+            }
+        }
+    }
+    let text = String::from_utf8(buf).ok()?;
+    Some((text, truncated))
 }
 
 impl Workspace {
@@ -474,6 +506,12 @@ impl Workspace {
         }
     }
 
+    /// Clear tracked scoped `AGENTS.md` paths (called after a compaction fold so
+    /// directory instructions are re-injected when those directories are read again).
+    pub fn clear_seen_agents_md(&mut self) {
+        self.seen_agents_md.clear();
+    }
+
     fn normalize_lexical(joined: &Path) -> PathBuf {
         let mut normalized = PathBuf::new();
         for component in joined.components() {
@@ -570,7 +608,9 @@ impl Workspace {
 
     /// Discovers unseen `AGENTS.md` files in subdirectories between `self.root`
     /// (exclusive) and `full.parent()` (inclusive), returning a concise footer
-    /// note once per directory.
+    /// note once per directory. Skips `candidate == full` so reading an
+    /// `AGENTS.md` file directly does not duplicate its contents, and caps each
+    /// read at [`MAX_SCOPED_AGENTS_MD_BYTES`].
     fn discover_scoped_agents_md(&mut self, full: &Path) -> Option<String> {
         let parent = full.parent()?;
         let Ok(rel_dir) = parent.strip_prefix(&self.root) else {
@@ -584,11 +624,15 @@ impl Workspace {
         for comp in rel_dir.components() {
             current.push(comp);
             let candidate = current.join("AGENTS.md");
+            if candidate == full {
+                self.seen_agents_md.insert(candidate);
+                continue;
+            }
             if self.seen_agents_md.contains(&candidate) {
                 continue;
             }
-            if candidate.is_file()
-                && let Ok(text) = std::fs::read_to_string(&candidate)
+            if let Some((text, truncated)) =
+                read_capped_utf8(&candidate, MAX_SCOPED_AGENTS_MD_BYTES)
             {
                 self.seen_agents_md.insert(candidate.clone());
                 let trimmed = text.trim();
@@ -597,21 +641,21 @@ impl Workspace {
                         .strip_prefix(&self.root)
                         .unwrap_or(&candidate)
                         .display();
-                    notes.push(format!(
-                        "[Scoped instructions from {display}]
-{trimmed}"
-                    ));
+                    let note = if truncated {
+                        format!(
+                            "[Scoped instructions from {display}]\n{trimmed}\n[truncated at 512 KiB; read {display} for the rest]"
+                        )
+                    } else {
+                        format!("[Scoped instructions from {display}]\n{trimmed}")
+                    };
+                    notes.push(note);
                 }
             }
         }
         if notes.is_empty() {
             None
         } else {
-            Some(notes.join(
-                "
-
-",
-            ))
+            Some(notes.join("\n\n"))
         }
     }
 
@@ -1349,6 +1393,22 @@ impl Builtins {
     ) {
         self.files.import_read_ledger(read_ledger);
         self.files.import_seen_agents_md(seen_agents_md);
+    }
+
+    /// Clear tracked scoped `AGENTS.md` paths so subdirectory instructions
+    /// re-inject on subsequent reads after a compaction fold.
+    pub fn reset_seen_agents_md(&mut self) {
+        self.files.clear_seen_agents_md();
+    }
+
+    /// Formats a deterministic note of any active/running session background jobs.
+    pub fn active_jobs_note(&self) -> Option<String> {
+        if !self.shell_enabled {
+            return None;
+        }
+        let jobs = self.jobs.as_ref()?;
+        let list = self.runtime.block_on(jobs.list()).ok()?;
+        crate::compaction::format_active_jobs_note(&list)
     }
 
     /// Whole-script jobs. Absent means `run_in_background` is refused.
@@ -2604,6 +2664,68 @@ mod builtin_dispatch_tests {
                 .any(|(k, v)| k == "BG_TOKEN" && v == "abc123"),
             "expected exported env in background script: {:?}",
             started[0].env
+        );
+    }
+
+    #[test]
+    fn test_scoped_agents_md_skips_self_read_caps_at_512k_and_reinjects_after_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("pkg");
+        let nested = sub.join("inner");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(sub.join("AGENTS.md"), "parent pkg rule").unwrap();
+        std::fs::write(nested.join("AGENTS.md"), "inner pkg rule").unwrap();
+        std::fs::write(sub.join("a.txt"), "hello a").unwrap();
+        std::fs::write(sub.join("b.txt"), "hello b").unwrap();
+
+        let mut ws = Workspace::new(dir.path());
+
+        // 1. Direct read of `pkg/AGENTS.md` must NOT duplicate its own content as a scoped footer.
+        let direct = ws.read_file("pkg/AGENTS.md").unwrap();
+        assert_eq!(direct, "parent pkg rule");
+        assert!(!direct.contains("[Scoped instructions from pkg/AGENTS.md]"));
+
+        // 2. Direct read of `pkg/inner/AGENTS.md` skips itself, and since `pkg/AGENTS.md` was
+        //    already marked seen on direct read, neither is duplicated.
+        let direct_nested = ws.read_file("pkg/inner/AGENTS.md").unwrap();
+        assert_eq!(direct_nested, "inner pkg rule");
+        assert!(!direct_nested.contains("[Scoped instructions from pkg/inner/AGENTS.md]"));
+
+        // 3. Clearing `seen_agents_md` (as on compaction fold) causes `pkg/AGENTS.md` to re-inject.
+        ws.clear_seen_agents_md();
+        let nested_after_clear = ws.read_file("pkg/inner/AGENTS.md").unwrap();
+        assert!(
+            nested_after_clear.contains("[Scoped instructions from pkg/AGENTS.md]"),
+            "parent AGENTS.md should inject when reading child AGENTS.md: {nested_after_clear}"
+        );
+        assert!(
+            !nested_after_clear.contains("[Scoped instructions from pkg/inner/AGENTS.md]"),
+            "self AGENTS.md must never be duplicated: {nested_after_clear}"
+        );
+
+        // 4. Subsequent read in `pkg/` skips already-seen `pkg/AGENTS.md`, then clearing re-injects it.
+        let read_a = ws.read_file("pkg/a.txt").unwrap();
+        assert_eq!(read_a, "hello a");
+        ws.clear_seen_agents_md();
+        let read_b = ws.read_file("pkg/b.txt").unwrap();
+        assert!(read_b.contains("[Scoped instructions from pkg/AGENTS.md]\nparent pkg rule"));
+
+        // 5. Oversized `AGENTS.md` (> 512 KiB, with multi-byte UTF-8 across the boundary) is capped cleanly.
+        let big_dir = dir.path().join("huge");
+        std::fs::create_dir_all(&big_dir).unwrap();
+        // Place a 3-byte UTF-8 character (`€`) right across the 512 KiB byte boundary.
+        let mut oversized = "a".repeat(MAX_SCOPED_AGENTS_MD_BYTES - 1);
+        oversized.push_str(&"€".repeat(100));
+        std::fs::write(big_dir.join("AGENTS.md"), &oversized).unwrap();
+        std::fs::write(big_dir.join("file.txt"), "body").unwrap();
+
+        let big_read = ws.read_file("huge/file.txt").unwrap();
+        assert!(big_read.contains("[Scoped instructions from huge/AGENTS.md]"));
+        assert!(big_read.contains("truncated at 512 KiB"));
+        assert!(
+            big_read.len() <= MAX_SCOPED_AGENTS_MD_BYTES + 256,
+            "scoped AGENTS.md read was not capped: {} bytes",
+            big_read.len()
         );
     }
 }

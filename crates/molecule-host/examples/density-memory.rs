@@ -56,6 +56,7 @@ impl ModelCompletionStream for BarrierStream {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                is_error: false,
             },
             usage: Usage {
                 input_tokens: 1,
