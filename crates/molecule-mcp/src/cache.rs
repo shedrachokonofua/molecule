@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rmcp::model::{CacheScope, ServerCapabilities};
+use rmcp::model::{CacheScope, ProtocolVersion, ServerCapabilities};
 use sha2::{Digest, Sha256};
 
 /// Default TTL when an MCP server omits `ttlMs`.
@@ -90,6 +90,7 @@ pub enum CacheLookup {
 struct Entry {
     tools: Arc<Vec<rmcp::model::Tool>>,
     capabilities: Option<ServerCapabilities>,
+    protocol_version: Option<ProtocolVersion>,
     fetched: Instant,
     ttl: Duration,
     used: u64,
@@ -189,9 +190,32 @@ impl McpToolCache {
         state.entries.get(key)?.capabilities.clone()
     }
 
+    /// Returns the cached negotiated [`ProtocolVersion`] for `key`, if
+    /// previously stored.
+    ///
+    /// Preserves protocol-version-gated capability visibility (such as MCP
+    /// `2026-07-28` `mcp_skills`) across warm cache hits before a session opens
+    /// a connection.
+    pub fn protocol_version(&self, key: &McpCacheKey) -> Option<ProtocolVersion> {
+        let state = self.lock();
+        state.entries.get(key)?.protocol_version.clone()
+    }
+
+    /// Atomically returns cached [`ServerCapabilities`] paired with the
+    /// negotiated [`ProtocolVersion`] for `key`, if capabilities were stored.
+    pub(crate) fn capabilities_and_version(
+        &self,
+        key: &McpCacheKey,
+    ) -> Option<(ServerCapabilities, Option<ProtocolVersion>)> {
+        let state = self.lock();
+        let entry = state.entries.get(key)?;
+        let caps = entry.capabilities.clone()?;
+        Some((caps, entry.protocol_version.clone()))
+    }
+
     /// Inserts `tools` using the default TTL.
     pub fn insert(&self, key: McpCacheKey, tools: Arc<Vec<rmcp::model::Tool>>) {
-        self.insert_with_capabilities(key, tools, None, None, None);
+        self.insert_with_capabilities_and_version(key, tools, None, None, None, None);
     }
 
     /// Inserts `tools` honoring MCP `2026-07-28` `ttlMs` and `cacheScope` hints.
@@ -205,7 +229,7 @@ impl McpToolCache {
         ttl_ms: Option<u64>,
         cache_scope: Option<CacheScope>,
     ) {
-        self.insert_with_capabilities(key, tools, ttl_ms, cache_scope, None);
+        self.insert_with_capabilities_and_version(key, tools, ttl_ms, cache_scope, None, None);
     }
 
     /// Inserts `tools` together with optional [`ServerCapabilities`] honoring
@@ -217,6 +241,28 @@ impl McpToolCache {
         ttl_ms: Option<u64>,
         cache_scope: Option<CacheScope>,
         capabilities: Option<ServerCapabilities>,
+    ) {
+        self.insert_with_capabilities_and_version(
+            key,
+            tools,
+            ttl_ms,
+            cache_scope,
+            capabilities,
+            None,
+        );
+    }
+
+    /// Inserts `tools` together with optional [`ServerCapabilities`] and
+    /// negotiated [`ProtocolVersion`], honoring MCP `2026-07-28` `ttlMs` and
+    /// `cacheScope` hints.
+    pub fn insert_with_capabilities_and_version(
+        &self,
+        key: McpCacheKey,
+        tools: Arc<Vec<rmcp::model::Tool>>,
+        ttl_ms: Option<u64>,
+        cache_scope: Option<CacheScope>,
+        capabilities: Option<ServerCapabilities>,
+        protocol_version: Option<ProtocolVersion>,
     ) {
         if cache_scope == Some(CacheScope::Private) {
             self.remove(&key);
@@ -243,6 +289,12 @@ impl McpToolCache {
                 .get(&key)
                 .and_then(|existing| existing.capabilities.clone())
         });
+        let preserved_version = protocol_version.or_else(|| {
+            state
+                .entries
+                .get(&key)
+                .and_then(|existing| existing.protocol_version.clone())
+        });
         state.clock += 1;
         let tick = state.clock;
         state.entries.insert(
@@ -250,6 +302,7 @@ impl McpToolCache {
             Entry {
                 tools,
                 capabilities: preserved_caps,
+                protocol_version: preserved_version,
                 fetched: Instant::now(),
                 ttl,
                 used: tick,
@@ -494,5 +547,76 @@ mod tests {
         let still_cached = cache.capabilities(&k).expect("preserved capabilities");
         assert!(still_cached.resources.is_some());
         assert!(still_cached.prompts.is_some());
+    }
+
+    #[test]
+    fn protocol_version_round_trips_and_is_preserved_across_hint_inserts() {
+        let cache = McpToolCache::new(Duration::from_secs(60), 4);
+        let k = key("meridian");
+        assert_eq!(cache.protocol_version(&k), None);
+
+        let mut caps = ServerCapabilities::default();
+        caps.resources = Some(Default::default());
+        cache.insert_with_capabilities_and_version(
+            k.clone(),
+            Arc::new(Vec::new()),
+            Some(60_000),
+            Some(CacheScope::Public),
+            Some(caps.clone()),
+            Some(ProtocolVersion::V_2026_07_28),
+        );
+        assert_eq!(
+            cache.protocol_version(&k),
+            Some(ProtocolVersion::V_2026_07_28)
+        );
+        let (cached_caps, cached_version) = cache
+            .capabilities_and_version(&k)
+            .expect("cached capabilities and version");
+        assert!(cached_caps.resources.is_some());
+        assert_eq!(cached_version, Some(ProtocolVersion::V_2026_07_28));
+
+        // Subsequent inserts that omit protocol_version preserve the cached value.
+        cache.insert_with_hint(k.clone(), Arc::new(Vec::new()), Some(60_000), None);
+        assert_eq!(
+            cache.protocol_version(&k),
+            Some(ProtocolVersion::V_2026_07_28)
+        );
+        cache.insert_with_capabilities(
+            k.clone(),
+            Arc::new(Vec::new()),
+            Some(60_000),
+            None,
+            Some(caps.clone()),
+        );
+        assert_eq!(
+            cache.protocol_version(&k),
+            Some(ProtocolVersion::V_2026_07_28)
+        );
+
+        // Passing an explicit new version updates the cached value.
+        cache.insert_with_capabilities_and_version(
+            k.clone(),
+            Arc::new(Vec::new()),
+            Some(60_000),
+            None,
+            Some(caps),
+            Some(ProtocolVersion::V_2025_11_25),
+        );
+        assert_eq!(
+            cache.protocol_version(&k),
+            Some(ProtocolVersion::V_2025_11_25)
+        );
+
+        // Private responses evict the shared entry including protocol_version.
+        cache.insert_with_capabilities_and_version(
+            k.clone(),
+            Arc::new(Vec::new()),
+            Some(60_000),
+            Some(CacheScope::Private),
+            None,
+            Some(ProtocolVersion::V_2026_07_28),
+        );
+        assert_eq!(cache.protocol_version(&k), None);
+        assert!(cache.capabilities_and_version(&k).is_none());
     }
 }

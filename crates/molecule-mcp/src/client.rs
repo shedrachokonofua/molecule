@@ -24,7 +24,7 @@ use rmcp::model::{
     ServerCapabilities, ServerNotification, SkillResources, SubscriptionFilter, TaskPayload,
     UrlElicitationCapability,
 };
-use rmcp::service::{NotificationContext, RoleClient};
+use rmcp::service::{ClientLifecycleMode, NotificationContext, RoleClient};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
     StreamableHttpError, StreamableHttpPostResponse,
@@ -556,6 +556,12 @@ fn shared_mcp_http_client() -> anyhow::Result<reqwest::Client> {
     Ok(CLIENT.get().cloned().unwrap_or(built))
 }
 
+#[derive(Clone)]
+struct SlotPeerMeta {
+    capabilities: ServerCapabilities,
+    protocol_version: ProtocolVersion,
+}
+
 struct McpSlot {
     state: Mutex<McpState>,
     listing: Mutex<()>,
@@ -563,7 +569,7 @@ struct McpSlot {
     /// concurrent calls across distinct servers never block each other.
     exclusive: Mutex<()>,
     key: std::sync::Mutex<McpCacheKey>,
-    capabilities: std::sync::Mutex<Option<ServerCapabilities>>,
+    peer_meta: std::sync::Mutex<Option<SlotPeerMeta>>,
     private_tools: std::sync::Mutex<Option<PrivateCache>>,
     usage: std::sync::Mutex<Usage>,
     idle: Duration,
@@ -612,7 +618,7 @@ impl McpSlot {
             listing: Mutex::new(()),
             exclusive: Mutex::new(()),
             key: std::sync::Mutex::new(key),
-            capabilities: std::sync::Mutex::new(None),
+            peer_meta: std::sync::Mutex::new(None),
             private_tools: std::sync::Mutex::new(None),
             usage: std::sync::Mutex::new(Usage {
                 in_flight: 0,
@@ -629,8 +635,8 @@ impl McpSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn capabilities(&self) -> Option<ServerCapabilities> {
-        self.capabilities
+    fn peer_meta(&self) -> Option<SlotPeerMeta> {
+        self.peer_meta
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -657,6 +663,10 @@ impl McpSlot {
                 .private_tools
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *self
+                .peer_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
     }
 
@@ -666,6 +676,10 @@ impl McpSlot {
             if let Some(old) = state.client.take() {
                 old.cancellation_token().cancel();
             }
+            *self
+                .peer_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             state.upstream = target.upstream.clone();
             state.credential = target.credential.clone();
         }
@@ -675,10 +689,12 @@ impl McpSlot {
                 let connected = Self::connect(target, self.handler.clone()).await?;
                 if let Some(info) = connected.peer_info() {
                     *self
-                        .capabilities
+                        .peer_meta
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        Some(info.capabilities.clone());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(SlotPeerMeta {
+                        capabilities: info.capabilities.clone(),
+                        protocol_version: info.protocol_version.clone(),
+                    });
                 }
                 let client = Arc::new(connected);
                 if let Some(info) = client.peer_info() {
@@ -761,9 +777,16 @@ impl McpSlot {
             .custom_headers(headers);
         let transport =
             StreamableHttpClientTransport::with_client(NoStandaloneStream(http), config);
-        rmcp::service::serve_client(handler, transport)
-            .await
-            .map_err(|error| anyhow::anyhow!("connecting to MCP server {}: {error}", target.name))
+        rmcp::service::serve_client_with_lifecycle(
+            handler,
+            transport,
+            ClientLifecycleMode::Auto {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                legacy_version: Some(ProtocolVersion::V_2025_11_25),
+            },
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("connecting to MCP server {}: {error}", target.name))
     }
 
     fn release_when_idle(slot: Arc<Self>, client: Arc<RunningMcpClient>) {
@@ -842,12 +865,14 @@ impl McpSlot {
                         .private_tools
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                    cache.insert_with_capabilities(
+                    let peer_meta = self.peer_meta();
+                    cache.insert_with_capabilities_and_version(
                         key.clone(),
                         tools.clone(),
                         merged.ttl_ms,
                         merged.cache_scope,
-                        self.capabilities(),
+                        peer_meta.as_ref().map(|meta| meta.capabilities.clone()),
+                        peer_meta.map(|meta| meta.protocol_version),
                     );
                 }
                 Ok(tools)
@@ -1158,20 +1183,26 @@ impl McpToolProvider {
         let slots = self.slots();
         for target in &targets {
             let key = self.key(target);
-            let caps = slots
+            let Some((caps, protocol_version)) = slots
                 .get(&target.name)
-                .and_then(|slot| slot.capabilities())
-                .or_else(|| self.cache.capabilities(&key));
-            let Some(caps) = caps else {
+                .and_then(|slot| {
+                    slot.peer_meta()
+                        .map(|meta| (meta.capabilities, Some(meta.protocol_version)))
+                })
+                .or_else(|| self.cache.capabilities_and_version(&key))
+            else {
                 continue;
             };
+            let is_modern = protocol_version
+                .as_ref()
+                .is_some_and(|version| *version >= ProtocolVersion::V_2026_07_28);
             if caps.resources.is_some() {
                 out.resources.push(target.name.clone());
             }
             if caps.prompts.is_some() {
                 out.prompts.push(target.name.clone());
             }
-            if caps.supports_skills() {
+            if is_modern && caps.supports_skills() {
                 out.skills.push(target.name.clone());
             }
             if caps
@@ -1505,6 +1536,15 @@ impl McpToolProvider {
         }
         let args: Args = serde_json::from_str(args_json)?;
         let (_target, _key, _slot, client) = self.lease_server(&args.server).await?;
+        let peer_info = client.peer_info();
+        let negotiated = peer_info.as_deref().map(|info| &info.protocol_version);
+        anyhow::ensure!(
+            negotiated.is_some_and(|version| *version >= ProtocolVersion::V_2026_07_28),
+            "MCP server {} negotiated protocol version {} which does not support SEP-2640 skills (requires >= {})",
+            args.server,
+            negotiated.map(ProtocolVersion::as_str).unwrap_or("unknown"),
+            ProtocolVersion::V_2026_07_28,
+        );
         match args.action.as_str() {
             "list" => {
                 let merged = client.list_all_skills_with_cache_hint().await?;
@@ -2797,6 +2837,22 @@ mod tests {
                     let id = msg["id"].clone();
                     let method = msg["method"].as_str();
                     let result = match method {
+                        Some("server/discover") => json!({
+                            "resultType": "complete",
+                            "supportedVersions": ["2026-07-28"],
+                            "capabilities": {
+                                "tools": {},
+                                "extensions": {
+                                    "io.modelcontextprotocol/tasks": {},
+                                    "io.modelcontextprotocol/events": {}
+                                }
+                            },
+                            "ttlMs": 60000,
+                            "cacheScope": "public",
+                            "_meta": {
+                                "io.modelcontextprotocol/serverInfo": { "name": "test-mcp", "version": "1.0" }
+                            }
+                        }),
                         Some("initialize") => json!({
                             "protocolVersion": "2026-07-28",
                             "capabilities": {
@@ -3189,5 +3245,455 @@ mod tests {
         let ws = Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadWrite)
             .with_skills_dir(Some(skills.path().to_path_buf()));
         assert_eq!(ws.skills_dir(), Some(skills.path()));
+    }
+
+    #[tokio::test]
+    async fn legacy_2025_11_25_server_advertising_skills_is_gated_out_of_mcp_skills() {
+        let discover_calls = Arc::new(AtomicUsize::new(0));
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let skills_list_calls = Arc::new(AtomicUsize::new(0));
+        let seen_init_version = Arc::new(std::sync::Mutex::new(None::<String>));
+
+        let dc = discover_calls.clone();
+        let ic = init_calls.clone();
+        let sc = skills_list_calls.clone();
+        let siv = seen_init_version.clone();
+
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |body: bytes::Bytes| {
+                let dc = dc.clone();
+                let ic = ic.clone();
+                let sc = sc.clone();
+                let siv = siv.clone();
+                async move {
+                    let msg: Value = serde_json::from_slice(&body).unwrap();
+                    let id = msg["id"].clone();
+                    match msg["method"].as_str() {
+                        Some("server/discover") => {
+                            dc.fetch_add(1, SeqCst);
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": "Method not found: server/discover"
+                                }
+                            }))
+                            .into_response()
+                        }
+                        Some("initialize") => {
+                            ic.fetch_add(1, SeqCst);
+                            *siv.lock().unwrap() =
+                                msg["params"]["protocolVersion"].as_str().map(str::to_owned);
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-11-25",
+                                    "capabilities": {
+                                        "tools": {},
+                                        "resources": {},
+                                        "extensions": {
+                                            "io.modelcontextprotocol/skills": {}
+                                        }
+                                    },
+                                    "serverInfo": { "name": "legacy-fastmcp", "version": "1.0" }
+                                }
+                            }))
+                            .into_response()
+                        }
+                        Some("notifications/initialized") => {
+                            axum::http::StatusCode::ACCEPTED.into_response()
+                        }
+                        Some("tools/list") => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "ping",
+                                    "description": "Legacy ping tool",
+                                    "inputSchema": { "type": "object" }
+                                }]
+                            }
+                        }))
+                        .into_response(),
+                        Some("skills/list") => {
+                            sc.fetch_add(1, SeqCst);
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": "Skills require a modern connection"
+                                }
+                            }))
+                            .into_response()
+                        }
+                        _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let upstream: url::Url = format!("http://{addr}/mcp").parse().unwrap();
+        let scope = McpScope::new("org/legacy-skills");
+        let cache = Arc::new(McpToolCache::default());
+        let servers = vec![McpServerConfig {
+            name: "legacy".to_owned(),
+            upstream: upstream.clone(),
+            credential: None,
+            allowed_tools: None,
+        }];
+        let provider = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(servers.clone())),
+            scope.clone(),
+            cache.clone(),
+        );
+
+        let specs = provider.list().await.expect("legacy list");
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(discover_calls.load(SeqCst), 1);
+        assert_eq!(init_calls.load(SeqCst), 1);
+        assert_eq!(
+            seen_init_version.lock().unwrap().as_deref(),
+            Some("2025-11-25")
+        );
+        assert!(names.contains(&"mcp__legacy__ping"), "{names:?}");
+        assert!(
+            names.contains(&provider.meta_names.resources.as_str()),
+            "{names:?}"
+        );
+        assert!(
+            provider.capability_servers().skills.is_empty(),
+            "legacy 2025-11-25 server must not be added to capability_servers().skills"
+        );
+        assert!(
+            !names.contains(&provider.meta_names.skills.as_str()),
+            "mcp_skills must not be exposed for legacy 2025-11-25 server: {names:?}"
+        );
+
+        let key = McpCacheKey::new(scope.clone(), "legacy", &upstream);
+        assert_eq!(
+            cache.protocol_version(&key),
+            Some(ProtocolVersion::V_2025_11_25)
+        );
+
+        // Warm cache hit on a fresh provider also suppresses mcp_skills without reconnecting.
+        let warm_provider = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(servers)),
+            scope,
+            cache.clone(),
+        );
+        let warm_specs = warm_provider.list().await.expect("warm legacy list");
+        let warm_names: Vec<&str> = warm_specs.iter().map(|s| s.name.as_str()).collect();
+        assert!(warm_provider.capability_servers().skills.is_empty());
+        assert!(!warm_names.contains(&warm_provider.meta_names.skills.as_str()));
+        assert_eq!(init_calls.load(SeqCst), 1, "warm cache must not reconnect");
+
+        // Direct invocation of mcp_skills against a legacy server fails fast before sending skills/list.
+        let err = provider
+            .invoke_rich(
+                provider.meta_names.skills.clone(),
+                json!({ "action": "list", "server": "legacy" }).to_string(),
+            )
+            .await
+            .expect_err("legacy server must reject mcp_skills");
+        assert!(err.to_string().contains("2025-11-25"), "{err}");
+        assert_eq!(skills_list_calls.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn modern_2026_07_28_server_negotiates_discover_and_exposes_mcp_skills() {
+        let discover_calls = Arc::new(AtomicUsize::new(0));
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let skills_list_calls = Arc::new(AtomicUsize::new(0));
+        let seen_discover_header = Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_skills_meta_version = Arc::new(std::sync::Mutex::new(None::<String>));
+
+        let dc = discover_calls.clone();
+        let ic = init_calls.clone();
+        let sc = skills_list_calls.clone();
+        let sdh = seen_discover_header.clone();
+        let ssmv = seen_skills_meta_version.clone();
+
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |headers: axum::http::HeaderMap, body: bytes::Bytes| {
+                let dc = dc.clone();
+                let ic = ic.clone();
+                let sc = sc.clone();
+                let sdh = sdh.clone();
+                let ssmv = ssmv.clone();
+                async move {
+                    let msg: Value = serde_json::from_slice(&body).unwrap();
+                    let id = msg["id"].clone();
+                    match msg["method"].as_str() {
+                        Some("server/discover") => {
+                            dc.fetch_add(1, SeqCst);
+                            *sdh.lock().unwrap() = headers
+                                .get("mcp-protocol-version")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            assert_eq!(
+                                msg["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
+                                    .as_str(),
+                                Some("2026-07-28")
+                            );
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "resultType": "complete",
+                                    "supportedVersions": ["2026-07-28", "2025-11-25"],
+                                    "capabilities": {
+                                        "tools": {},
+                                        "extensions": {
+                                            "io.modelcontextprotocol/skills": {}
+                                        }
+                                    },
+                                    "ttlMs": 60000,
+                                    "cacheScope": "public",
+                                    "_meta": {
+                                        "io.modelcontextprotocol/serverInfo": {
+                                            "name": "modern-fastmcp",
+                                            "version": "2.0"
+                                        }
+                                    }
+                                }
+                            }))
+                            .into_response()
+                        }
+                        Some("initialize") => {
+                            ic.fetch_add(1, SeqCst);
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32600,
+                                    "message": "initialize should not be called on a modern server"
+                                }
+                            }))
+                            .into_response()
+                        }
+                        Some("tools/list") => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "complete",
+                                "ttlMs": 60000,
+                                "cacheScope": "public",
+                                "tools": [{
+                                    "name": "status",
+                                    "description": "Modern status tool",
+                                    "inputSchema": { "type": "object" }
+                                }]
+                            }
+                        }))
+                        .into_response(),
+                        Some("skills/list") => {
+                            sc.fetch_add(1, SeqCst);
+                            *ssmv.lock().unwrap() =
+                                msg["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
+                                    .as_str()
+                                    .map(str::to_owned);
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "resultType": "complete",
+                                    "ttlMs": 60000,
+                                    "cacheScope": "public",
+                                    "skills": [{
+                                        "uri": "skill://deploy-guide/SKILL.md",
+                                        "frontmatter": {
+                                            "name": "deploy-guide",
+                                            "description": "Deployment workflow"
+                                        },
+                                        "resources": "dynamic"
+                                    }]
+                                }
+                            }))
+                            .into_response()
+                        }
+                        _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let upstream: url::Url = format!("http://{addr}/mcp").parse().unwrap();
+        let scope = McpScope::new("org/modern-skills");
+        let cache = Arc::new(McpToolCache::default());
+        let servers = vec![McpServerConfig {
+            name: "modern".to_owned(),
+            upstream: upstream.clone(),
+            credential: None,
+            allowed_tools: None,
+        }];
+        let provider = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(servers.clone())),
+            scope.clone(),
+            cache.clone(),
+        );
+
+        let specs = provider.list().await.expect("modern list");
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(discover_calls.load(SeqCst), 1);
+        assert_eq!(init_calls.load(SeqCst), 0);
+        assert_eq!(
+            seen_discover_header.lock().unwrap().as_deref(),
+            Some("2026-07-28")
+        );
+        assert_eq!(provider.capability_servers().skills, vec!["modern"]);
+        assert!(
+            names.contains(&provider.meta_names.skills.as_str()),
+            "mcp_skills must be exposed for modern 2026-07-28 server: {names:?}"
+        );
+
+        // skills/list works end-to-end with modern per-request protocolVersion metadata.
+        let skills_out = provider
+            .invoke_rich(
+                provider.meta_names.skills.clone(),
+                json!({ "action": "list", "server": "modern" }).to_string(),
+            )
+            .await
+            .expect("modern skills/list");
+        assert!(
+            skills_out.text.contains("deploy-guide"),
+            "{}",
+            skills_out.text
+        );
+        assert_eq!(skills_list_calls.load(SeqCst), 1);
+        assert_eq!(
+            seen_skills_meta_version.lock().unwrap().as_deref(),
+            Some("2026-07-28")
+        );
+
+        // McpToolCache preserves protocol_version so a fresh provider on a warm cache
+        // still exposes mcp_skills without reconnecting.
+        let key = McpCacheKey::new(scope.clone(), "modern", &upstream);
+        assert_eq!(
+            cache.protocol_version(&key),
+            Some(ProtocolVersion::V_2026_07_28)
+        );
+        let warm_provider = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(servers)),
+            scope,
+            cache.clone(),
+        );
+        let warm_specs = warm_provider.list().await.expect("warm modern list");
+        let warm_names: Vec<&str> = warm_specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(warm_provider.capability_servers().skills, vec!["modern"]);
+        assert!(warm_names.contains(&warm_provider.meta_names.skills.as_str()));
+        assert_eq!(
+            discover_calls.load(SeqCst),
+            1,
+            "warm cache hit must not reconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_2025_06_18_server_rejecting_discover_with_http_400_falls_back_cleanly() {
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|body: bytes::Bytes| async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap();
+                let id = msg["id"].clone();
+                match msg["method"].as_str() {
+                    Some("server/discover") => (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "Bad Request: Mcp-Session-Id required",
+                    )
+                        .into_response(),
+                    Some("initialize") => {
+                        let mut resp = axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-06-18",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "older-mcp", "version": "0.9" }
+                            }
+                        }))
+                        .into_response();
+                        resp.headers_mut().insert(
+                            "mcp-session-id",
+                            axum::http::HeaderValue::from_static("sess-2025-06-18"),
+                        );
+                        resp
+                    }
+                    Some("notifications/initialized") => {
+                        axum::http::StatusCode::ACCEPTED.into_response()
+                    }
+                    Some("tools/list") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "hello",
+                                "description": "Old server tool",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        }
+                    }))
+                    .into_response(),
+                    Some("tools/call") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "hi from 2025-06-18" }]
+                        }
+                    }))
+                    .into_response(),
+                    _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let upstream: url::Url = format!("http://{addr}/mcp").parse().unwrap();
+        let scope = McpScope::new("org/older-legacy");
+        let cache = Arc::new(McpToolCache::default());
+        let provider = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(vec![McpServerConfig {
+                name: "old".to_owned(),
+                upstream: upstream.clone(),
+                credential: None,
+                allowed_tools: None,
+            }])),
+            scope.clone(),
+            cache.clone(),
+        );
+
+        let specs = provider.list().await.expect("2025-06-18 list");
+        assert!(specs.iter().any(|s| s.name == "mcp__old__hello"));
+        let key = McpCacheKey::new(scope, "old", &upstream);
+        assert_eq!(
+            cache.protocol_version(&key),
+            Some(ProtocolVersion::V_2025_06_18)
+        );
+        let out = provider
+            .invoke_rich("mcp__old__hello".to_owned(), "{}".to_owned())
+            .await
+            .expect("2025-06-18 call");
+        assert_eq!(out.text, "hi from 2025-06-18");
     }
 }
