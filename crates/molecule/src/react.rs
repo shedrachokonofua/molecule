@@ -158,6 +158,12 @@ pub trait ModelClient {
     fn last_input_tokens(&self) -> Option<u64> {
         None
     }
+
+    /// Supplies a plain ephemeral resource meter (elapsed time and turn count)
+    /// for the next [`ModelClient::respond`] call only. Never persisted in
+    /// `history`; models that surface it append it at the tail of the wire
+    /// message list so the cached conversation prefix stays unchanged.
+    fn set_turn_meter(&mut self, _meter: Option<&str>) {}
 }
 
 /// One streamed piece of a model turn: a block of `kind`, appended with `text`.
@@ -751,7 +757,20 @@ pub fn run_resumed(
                         sink.delta(delta);
                     }
                 };
-                model.respond(&history, plan.as_deref(), &mut on_piece)
+                let meter = (!in_repair)
+                    .then(|| {
+                        format_turn_meter(
+                            now_ms().saturating_sub(start),
+                            config.bounds.deadline_ms,
+                            turns_used,
+                            config.bounds.max_turns,
+                        )
+                    })
+                    .flatten();
+                model.set_turn_meter(meter.as_deref());
+                let res = model.respond(&history, plan.as_deref(), &mut on_piece);
+                model.set_turn_meter(None);
+                res
             };
             if res.is_ok()
                 && let Some(usage) = model.last_input_tokens()
@@ -1092,6 +1111,26 @@ fn ensure_plan_in_history(history: &mut Vec<Message>, plan: Option<&str>) {
 
 fn past_deadline(now: u64, start: u64, deadline_ms: u64) -> bool {
     now.saturating_sub(start) >= deadline_ms
+}
+
+fn format_turn_meter(
+    elapsed_ms: u64,
+    deadline_ms: u64,
+    turns_used: u32,
+    max_turns: u32,
+) -> Option<String> {
+    if deadline_ms == 0 || deadline_ms == u64::MAX {
+        return None;
+    }
+    let elapsed_s = elapsed_ms / 1_000;
+    let deadline_s = deadline_ms / 1_000;
+    if max_turns == u32::MAX {
+        Some(format!("[elapsed: {elapsed_s}s / {deadline_s}s]"))
+    } else {
+        Some(format!(
+            "[elapsed: {elapsed_s}s / {deadline_s}s | turn: {turns_used}/{max_turns}]"
+        ))
+    }
 }
 
 /// The compaction passes this conversation has run and the running summary they
@@ -6026,5 +6065,128 @@ mod loop_tests {
             !last_obs.contains("scoped rule"),
             "AGENTS.md should not be re-injected on resumed turn: {last_obs}"
         );
+    }
+
+    #[test]
+    fn ephemeral_turn_meter_reports_elapsed_clock_and_never_leaks_to_history() {
+        struct MeteredModel {
+            turns: VecDeque<Turn>,
+            current_meter: Option<String>,
+            meters_seen: Vec<Option<String>>,
+        }
+        impl ModelClient for MeteredModel {
+            fn set_turn_meter(&mut self, meter: Option<&str>) {
+                self.current_meter = meter.map(str::to_owned);
+            }
+            fn respond(
+                &mut self,
+                _history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, String> {
+                self.meters_seen.push(self.current_meter.clone());
+                Ok(self.turns.pop_front().expect("turn"))
+            }
+        }
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "required": ["ok"],
+            "properties": { "ok": { "type": "boolean" } }
+        });
+        let mut model = MeteredModel {
+            turns: VecDeque::from([
+                turn_call("bash", "{\"command\":\"true\"}"),
+                final_turn("not json"),
+                final_turn("{\"ok\":true}"),
+            ]),
+            current_meter: None,
+            meters_seen: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let mut config = RunConfig {
+            bounds: Bounds {
+                max_turns: 30,
+                deadline_ms: 360_000,
+                context_window: 100_000,
+                fixed_overhead_tokens: 0,
+            },
+            plan_enabled: false,
+            answer_schema: Some(&schema),
+            answer_repair_attempts: Some(1),
+            max_identical_failures: None,
+        };
+
+        let tick = std::cell::Cell::new(0u64);
+        let out = run_resumed(
+            "check status",
+            SessionState::default(),
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || {
+                let v = tick.get();
+                tick.set(v + 5_000);
+                v
+            },
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(model.meters_seen.len(), 3);
+        let m0 = model.meters_seen[0].as_deref().expect("turn 1 meter");
+        let m1 = model.meters_seen[1].as_deref().expect("turn 2 meter");
+        assert!(
+            m0.starts_with("[elapsed: ") && m0.ends_with("/ 360s | turn: 1/30]"),
+            "got {m0}"
+        );
+        assert!(
+            m1.starts_with("[elapsed: ") && m1.ends_with("/ 360s | turn: 2/30]"),
+            "got {m1}"
+        );
+        assert_ne!(m0, m1, "elapsed seconds advance between turns");
+        assert_eq!(model.meters_seen[2], None, "schema repair turns omit meter");
+        assert_eq!(model.current_meter, None, "meter cleared after respond");
+
+        for msg in out.history.iter().chain(out.session.history.iter()) {
+            let text = format!("{msg:?}");
+            assert!(
+                !text.contains("[elapsed:"),
+                "ephemeral meter must never persist into history: {text}"
+            );
+        }
+
+        // Unbounded deadline omits the meter cleanly.
+        config.bounds.deadline_ms = u64::MAX;
+        config.answer_schema = None;
+        let mut unbounded = MeteredModel {
+            turns: VecDeque::from([final_turn("done")]),
+            current_meter: None,
+            meters_seen: Vec::new(),
+        };
+        let out2 = run_resumed(
+            "check status",
+            SessionState::default(),
+            &config,
+            RunIo {
+                model: &mut unbounded,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || 0,
+        );
+        assert_eq!(out2.status, Status::Completed);
+        assert_eq!(unbounded.meters_seen, vec![None]);
     }
 }

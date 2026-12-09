@@ -107,6 +107,7 @@ mod component {
                 reasoning_effort: req.config.reasoning_effort.clone(),
                 cache_key: req.config.cache_key.clone(),
                 last_input_tokens: None,
+                turn_meter: None,
             };
             let builtins = if matches!(req.config.action_space, ActionSpace::Bash) {
                 ::molecule::tools::Builtins::bash_only(workspace(), std::sync::Arc::new(WitHost))
@@ -212,9 +213,14 @@ mod component {
         reasoning_effort: Option<String>,
         cache_key: Option<String>,
         last_input_tokens: Option<u64>,
+        turn_meter: Option<String>,
     }
 
     impl ModelClient for WitModel {
+        fn set_turn_meter(&mut self, meter: Option<&str>) {
+            self.turn_meter = meter.map(str::to_owned);
+        }
+
         fn respond(
             &mut self,
             history: &[react::Message],
@@ -230,6 +236,16 @@ mod component {
                 tool_call_id: None,
             }];
             messages.extend(history.iter().map(to_wit_message));
+            if let Some(meter) = self.turn_meter.take() {
+                messages.push(model_types::Message {
+                    role: model_types::Role::User,
+                    content: meter,
+                    blocks: Vec::new(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                });
+            }
 
             let stream = chat::complete(&chat::ChatRequest {
                 messages,
