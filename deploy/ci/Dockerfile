@@ -43,14 +43,17 @@ RUN cd /tmp/toolchain-check \
 # by the rust base image / runner): curl or python3 for pinned downloads,
 # perl and pkg-config for the git recipe, unzip for the sqlite3 recipe.
 # git itself is molecule's own wasip2 component, not a host tool.
-RUN apt-get update \
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+RUN --mount=type=cache,id=apt-cache-molecule-ci,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lib-molecule-ci,target=/var/lib/apt,sharing=locked \
+    apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         perl \
         pkg-config \
-        unzip \
-    && rm -rf /var/lib/apt/lists/*
+        unzip
 
 # daimyo runs this image as uid 10001 with only /workspace writable: tools
 # must be readable/executable by any uid.

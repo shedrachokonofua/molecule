@@ -12,11 +12,6 @@ stages:
   - prepare
   - test
 
-variables:
-  # Nested Buildah on the k8s runners: keep vfs until the substrate changes.
-  STORAGE_DRIVER: "vfs"
-  BUILDAH_FORMAT: "docker"
-
 # Check/test jobs run in the pinned rust image (crates/molecule-host/tests/
 # spine.rs pins this line); deploy/ci carries the same toolchain for the
 # Cicada sandbox. The components job overrides it with the trixie variant
@@ -31,28 +26,51 @@ workflow:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
 
-.buildah:
-  image: quay.io/buildah/stable:latest
-  tags:
-    - buildah
+.buildkit:
+  image:
+    name: docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
+    entrypoint: [""]
   cache: []
+  variables:
+    DOCKER_CONFIG: /tmp/docker-config
   before_script:
-    - buildah --version
-    - echo "$CI_REGISTRY_PASSWORD" | buildah login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - mkdir -p "$DOCKER_CONFIG"
+    - |
+      AUTH=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+      printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$CI_REGISTRY" "$AUTH" > "$DOCKER_CONFIG/config.json"
+    - |
+      buildctl \
+        --addr "$BUILDKIT_HOST" \
+        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
+        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
+        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
+        debug workers
 
 build:ci:
-  extends: .buildah
+  extends: .buildkit
   stage: prepare
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/ci
   script:
     - CACHE_IMAGE="$IMAGE/cache"
-    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h -f deploy/ci/Dockerfile -t "$IMAGE:$CI_COMMIT_SHA" -t "$IMAGE:latest" .
-    - buildah push "$IMAGE:$CI_COMMIT_SHA"
     - |
-      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
-        buildah push "$IMAGE:latest"
+      PUSH_NAMES="$IMAGE:$CI_COMMIT_SHA"
+      if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ]; then
+        PUSH_NAMES="$PUSH_NAMES,$IMAGE:latest"
       fi
+      buildctl \
+        --addr "$BUILDKIT_HOST" \
+        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
+        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
+        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
+        build \
+        --frontend=dockerfile.v0 \
+        --local context=. \
+        --local dockerfile=deploy/ci \
+        --opt platform=linux/amd64 \
+        --import-cache "type=registry,ref=$CACHE_IMAGE" \
+        --export-cache "type=registry,ref=$CACHE_IMAGE,mode=max" \
+        --output "type=image,\"name=$PUSH_NAMES\",push=true"
 
 fmt:
   needs:
