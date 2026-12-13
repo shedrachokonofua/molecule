@@ -1,12 +1,10 @@
 # Molecule CI pipeline.
 #
 # Stages:
-#   prepare — the CI base image (deploy/ci), rebuilt on every pipeline.
-#   check/test jobs run in that image via the top-level `image:` below.
-#
-# The CI image publishes on every pipeline: ci:<full commit sha> always (the
-# digest of that tag is what Cicada picks for the writer/acceptance sandbox),
-# and :latest only on the default branch (never from an MR pipeline).
+#   prepare — single-pod content-addressed CI base image (`ci-image@1`)
+#             carrying rust:1.99.0-trixie + rustfmt/clippy/wasm targets for
+#             Cicada's sandbox (`ci:<full commit sha>`).
+#   test    — rust fmt, clippy, workspace tests, and WASI component builds.
 
 stages:
   - prepare
@@ -18,59 +16,17 @@ stages:
 # (componentize-py needs glibc 2.39).
 image: rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6
 
-# Merge request pipelines (Cicada's lander starts one per reviewed head;
-# writers push with `-o ci.skip`), the default branch and tags.
-workflow:
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-    - if: $CI_COMMIT_TAG
-
-.buildkit:
-  image:
-    name: docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
-    entrypoint: [""]
-  cache: []
-  variables:
-    DOCKER_CONFIG: /tmp/docker-config
-  before_script:
-    - mkdir -p "$DOCKER_CONFIG"
-    - |
-      AUTH=$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
-      printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$CI_REGISTRY" "$AUTH" > "$DOCKER_CONFIG/config.json"
-    - |
-      buildctl \
-        --addr "$BUILDKIT_HOST" \
-        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
-        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
-        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
-        debug workers
-
-build:ci:
-  extends: .buildkit
-  stage: prepare
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/ci
-  script:
-    - CACHE_IMAGE="$IMAGE/cache"
-    - |
-      PUSH_NAMES="$IMAGE:$CI_COMMIT_SHA"
-      if [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ]; then
-        PUSH_NAMES="$PUSH_NAMES,$IMAGE:latest"
-      fi
-      buildctl \
-        --addr "$BUILDKIT_HOST" \
-        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
-        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
-        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
-        build \
-        --frontend=dockerfile.v0 \
-        --local context=. \
-        --local dockerfile=deploy/ci \
-        --opt platform=linux/amd64 \
-        --import-cache "type=registry,ref=$CACHE_IMAGE" \
-        --export-cache "type=registry,ref=$CACHE_IMAGE,mode=max" \
-        --output "type=image,\"name=$PUSH_NAMES\",push=true"
+include:
+  - component: $CI_SERVER_FQDN/so/ci-templates/workflow@1
+    inputs:
+      mode: mr-default-tag
+  - component: $CI_SERVER_FQDN/so/ci-templates/ci-image@1
+    inputs:
+      job_name: build:ci
+      stage: prepare
+      context: .
+      dockerfile: deploy/ci/Dockerfile
+      input_paths: "deploy/ci rust-toolchain.toml"
 
 fmt:
   needs:
