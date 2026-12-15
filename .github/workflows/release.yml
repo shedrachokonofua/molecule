@@ -23,13 +23,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust toolchain & build deps
         run: |
           rustup show
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends curl perl pkg-config unzip xz-utils
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Fetch WASI toolchains & build components
         run: |
           bash tools/fetch-tool.sh wasi-sdk
@@ -39,7 +39,7 @@ jobs:
       - name: Verify components with full test suite
         run: MOLECULE_REQUIRE_COMPONENTS=1 cargo test --workspace
       - name: Upload component artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: components
           path: |
@@ -59,10 +59,10 @@ jobs:
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust toolchain
         run: rustup show
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release CLI
         run: cargo build --release -p molecule-cli --bin molecule
       - name: Package tarball
@@ -71,7 +71,7 @@ jobs:
           tar -czf "dist/molecule-${{ matrix.target }}.tar.gz" -C target/release molecule
           (cd dist && shasum -a 256 "molecule-${{ matrix.target }}.tar.gz" > "molecule-${{ matrix.target }}.tar.gz.sha256")
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-${{ matrix.target }}
           path: dist/*
@@ -81,9 +81,9 @@ jobs:
     needs: [components, cli]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: release-assets
           merge-multiple: true
