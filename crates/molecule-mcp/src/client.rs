@@ -67,6 +67,10 @@ pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
 /// Default idle timeout before closing an unused MCP HTTP session.
 pub const MCP_CLIENT_IDLE: Duration = Duration::from_secs(60);
 
+/// Default timeout for synchronous MCP `tools/list` on a cache miss so one hung
+/// upstream cannot stall `search_tools` or turn startup for minutes.
+pub const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Timeout for background stale-while-revalidate refreshes.
 const MCP_REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -831,20 +835,45 @@ impl McpSlot {
         target: &McpServerConfig,
         key: &McpCacheKey,
         reuse: bool,
+        timeout: Duration,
     ) -> anyhow::Result<Arc<Vec<rmcp::model::Tool>>> {
-        let client = match self.lease(target).await {
-            Ok(client) => client,
-            Err(error) => {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let client = match tokio::time::timeout_at(deadline, self.lease(target)).await {
+            Ok(Ok(client)) => client,
+            Ok(Err(error)) => {
                 cache.remove(key);
                 return Err(error);
             }
+            Err(_) => {
+                if reuse {
+                    cache.remove(key);
+                } else {
+                    cache.finish_refresh(key);
+                }
+                return Err(anyhow::anyhow!(
+                    "timed out connecting to MCP server {} after {:?}",
+                    target.name,
+                    timeout
+                ));
+            }
         };
-        let _listing = self.listing.lock().await;
+        let Ok(_listing) = tokio::time::timeout_at(deadline, self.listing.lock()).await else {
+            if reuse {
+                cache.remove(key);
+            } else {
+                cache.finish_refresh(key);
+            }
+            return Err(anyhow::anyhow!(
+                "timed out waiting to list MCP server {} after {:?}",
+                target.name,
+                timeout
+            ));
+        };
         if reuse && let Some(tools) = cache.peek(key) {
             return Ok(tools);
         }
-        match client.list_all_tools_with_cache_hint().await {
-            Ok(merged) => {
+        match tokio::time::timeout_at(deadline, client.list_all_tools_with_cache_hint()).await {
+            Ok(Ok(merged)) => {
                 let tools = Arc::new(merged.items);
                 if merged.cache_scope == Some(CacheScope::Private) {
                     cache.remove(key);
@@ -877,10 +906,24 @@ impl McpSlot {
                 }
                 Ok(tools)
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 cache.remove(key);
                 self.evict(&client.client).await;
                 Err(error.into())
+            }
+            Err(_) => {
+                if reuse {
+                    cache.remove(key);
+                } else {
+                    cache.finish_refresh(key);
+                }
+                self.evict(&client.client).await;
+                client.client.cancellation_token().cancel();
+                Err(anyhow::anyhow!(
+                    "timed out listing tools from MCP server {} after {:?}",
+                    target.name,
+                    timeout
+                ))
             }
         }
     }
@@ -899,6 +942,7 @@ pub struct McpToolProvider {
     meta_names: MetaToolNames,
     client_name: String,
     client_idle: Duration,
+    list_timeout: Duration,
     direct_max: usize,
     direct_server_max: usize,
     slots: std::sync::Mutex<HashMap<String, Arc<McpSlot>>>,
@@ -923,6 +967,7 @@ impl McpToolProvider {
             meta_names: MetaToolNames::default(),
             client_name: "molecule".to_owned(),
             client_idle: MCP_CLIENT_IDLE,
+            list_timeout: MCP_LIST_TIMEOUT,
             direct_max: MCP_DIRECT_MAX,
             direct_server_max: MCP_DIRECT_SERVER_MAX,
             slots: std::sync::Mutex::new(HashMap::new()),
@@ -971,6 +1016,13 @@ impl McpToolProvider {
     /// Overrides how long an idle MCP HTTP client stays open before closing.
     pub fn with_client_idle(mut self, idle: Duration) -> Self {
         self.client_idle = idle;
+        self
+    }
+
+    /// Overrides the per-server timeout for synchronous MCP `tools/list` on a
+    /// cache miss (default: [`MCP_LIST_TIMEOUT`]).
+    pub fn with_list_timeout(mut self, timeout: Duration) -> Self {
+        self.list_timeout = timeout;
         self
     }
 
@@ -1118,27 +1170,21 @@ impl McpToolProvider {
                 }
                 Ok(tools)
             }
-            CacheLookup::Miss => slot.fetch(&self.cache, target, &key, true).await,
+            CacheLookup::Miss => {
+                slot.fetch(&self.cache, target, &key, true, self.list_timeout)
+                    .await
+            }
         }
     }
 
     fn spawn_refresh(&self, slot: Arc<McpSlot>, target: McpServerConfig, key: McpCacheKey) {
         let cache = self.cache.clone();
         tokio::spawn(async move {
-            let refreshed = tokio::time::timeout(
-                MCP_REFRESH_TIMEOUT,
-                slot.fetch(&cache, &target, &key, false),
-            )
-            .await;
-            match refreshed {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(server = %target.name, %error, "background MCP tool list refresh failed");
-                }
-                Err(_) => {
-                    cache.finish_refresh(&key);
-                    tracing::warn!(server = %target.name, "background MCP tool list refresh timed out");
-                }
+            if let Err(error) = slot
+                .fetch(&cache, &target, &key, false, MCP_REFRESH_TIMEOUT)
+                .await
+            {
+                tracing::warn!(server = %target.name, %error, "background MCP tool list refresh failed");
             }
         });
     }
@@ -3695,5 +3741,168 @@ mod tests {
             .await
             .expect("2025-06-18 call");
         assert_eq!(out.text, "hi from 2025-06-18");
+    }
+
+    #[tokio::test]
+    async fn hung_tools_list_times_out_without_blocking_healthy_servers() {
+        let healthy_app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|body: bytes::Bytes| async move {
+                let msg: Value = serde_json::from_slice(&body).unwrap();
+                let id = msg["id"].clone();
+                match msg["method"].as_str() {
+                    Some("server/discover") => (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "Bad Request: Mcp-Session-Id required",
+                    )
+                        .into_response(),
+                    Some("initialize") => {
+                        let mut resp = axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "healthy", "version": "1.0" }
+                            }
+                        }))
+                        .into_response();
+                        resp.headers_mut().insert(
+                            "mcp-session-id",
+                            axum::http::HeaderValue::from_static("sess-healthy"),
+                        );
+                        resp
+                    }
+                    Some("tools/list") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "ha_search",
+                                "description": "Search Home Assistant entities",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        }
+                    }))
+                    .into_response(),
+                    _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                }
+            }),
+        );
+
+        let stall_list = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stall_flag = stall_list.clone();
+        let flaky_app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |body: bytes::Bytes| {
+                let stall_flag = stall_flag.clone();
+                async move {
+                    let msg: Value = serde_json::from_slice(&body).unwrap();
+                    let id = msg["id"].clone();
+                    match msg["method"].as_str() {
+                        Some("server/discover") => (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            "Bad Request: Mcp-Session-Id required",
+                        )
+                            .into_response(),
+                        Some("initialize") => {
+                            let mut resp = axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-11-25",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "flaky", "version": "1.0" }
+                                }
+                            }))
+                            .into_response();
+                            resp.headers_mut().insert(
+                                "mcp-session-id",
+                                axum::http::HeaderValue::from_static("sess-flaky"),
+                            );
+                            resp
+                        }
+                        Some("tools/list") => {
+                            if stall_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            }
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [{
+                                        "name": "pop_deploy",
+                                        "description": "Deploy a Pop site",
+                                        "inputSchema": { "type": "object" }
+                                    }]
+                                }
+                            }))
+                            .into_response()
+                        }
+                        _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                    }
+                }
+            }),
+        );
+
+        let healthy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(healthy_listener, healthy_app).await.ok();
+        });
+
+        let flaky_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let flaky_addr = flaky_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(flaky_listener, flaky_app).await.ok();
+        });
+
+        let servers = vec![
+            McpServerConfig {
+                name: "meridian".to_owned(),
+                upstream: format!("http://{healthy_addr}/mcp").parse().unwrap(),
+                credential: None,
+                allowed_tools: None,
+            },
+            McpServerConfig {
+                name: "pop".to_owned(),
+                upstream: format!("http://{flaky_addr}/mcp").parse().unwrap(),
+                credential: None,
+                allowed_tools: None,
+            },
+        ];
+
+        let provider = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(servers)),
+            McpScope::new("org/hung-list-timeout"),
+            Arc::new(McpToolCache::default()),
+        )
+        .with_list_timeout(Duration::from_millis(150));
+
+        let started = Instant::now();
+        let granted = provider.granted_tools().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung server stalled listing for {elapsed:?}"
+        );
+        let names: Vec<(&str, &str)> = granted
+            .iter()
+            .map(|g| (g.server.as_str(), g.tool.name.as_ref()))
+            .collect();
+        assert_eq!(names, vec![("meridian", "ha_search")]);
+
+        // Once the server recovers, the evicted slot reconnects and succeeds.
+        stall_list.store(false, std::sync::atomic::Ordering::SeqCst);
+        let recovered = provider.granted_tools().await;
+        let recovered_names: Vec<(&str, &str)> = recovered
+            .iter()
+            .map(|g| (g.server.as_str(), g.tool.name.as_ref()))
+            .collect();
+        assert_eq!(
+            recovered_names,
+            vec![("meridian", "ha_search"), ("pop", "pop_deploy")]
+        );
     }
 }
