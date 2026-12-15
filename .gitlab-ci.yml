@@ -17,6 +17,9 @@ stages:
 image: rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6
 
 include:
+  - component: $CI_SERVER_FQDN/so/ci-templates/rust-cache@8fdbc599b3f48329ea5aa3d4db0bbea3ab70b94a
+    inputs:
+      mold: true
   - component: $CI_SERVER_FQDN/so/ci-templates/workflow@1
     inputs:
       mode: mr-default-tag
@@ -36,6 +39,7 @@ fmt:
     - cargo fmt --all -- --check
 
 clippy:
+  extends: .aether-rust-cache
   needs:
     - job: build:ci
       optional: true
@@ -43,6 +47,7 @@ clippy:
     - cargo clippy --workspace --all-targets -- -D warnings
 
 test:
+  extends: .aether-rust-cache
   needs:
     - job: build:ci
       optional: true
