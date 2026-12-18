@@ -1572,15 +1572,76 @@ impl McpToolProvider {
         }
     }
 
+    async fn skill_catalog(&self, server: &str) -> anyhow::Result<Vec<Value>> {
+        let (_, _, _slot, client) = self.lease_server(server).await?;
+        let merged = client.list_all_skills_with_cache_hint().await?;
+        Ok(merged
+            .items
+            .iter()
+            .map(|s| {
+                let revision = skill_manifest(s).ok().map(|(_, revision)| revision);
+                json!({"server":server,"uri":s.uri,"name":s.name(),
+                    "description":s.frontmatter.description,"revision":revision,
+                    "fileCount":match &s.resources {
+                        SkillResources::Files(f)=>Value::from(f.len()),_=>json!("dynamic")
+                    }
+                })
+            })
+            .collect())
+    }
+
+    #[tracing::instrument(name="molecule.skills", skip_all, fields(action=tracing::field::Empty, revision=tracing::field::Empty))]
     async fn handle_skills(&self, args_json: &str) -> anyhow::Result<ToolOutput> {
         #[derive(serde::Deserialize)]
         struct Args {
             action: String,
-            server: String,
             #[serde(default)]
+            server: String,
             uri: Option<String>,
+            path: Option<String>,
+            revision: Option<String>,
         }
         let args: Args = serde_json::from_str(args_json)?;
+        let servers = self.capability_servers().skills;
+        anyhow::ensure!(
+            matches!(
+                args.action.as_str(),
+                "catalog" | "list" | "get" | "read" | "materialize"
+            ),
+            "unsupported skill action"
+        );
+        tracing::Span::current().record("action", &args.action);
+        if args.action == "catalog" {
+            let results =
+                futures::future::join_all(servers.iter().map(|server| {
+                    tokio::time::timeout(self.list_timeout, self.skill_catalog(server))
+                }))
+                .await;
+            let mut items = Vec::new();
+            let mut unavailable = Vec::new();
+            for (server, result) in servers.iter().zip(results) {
+                match result {
+                    Ok(Ok(entries)) => {
+                        items.extend(entries.into_iter().filter(|v| v["revision"].is_string()))
+                    }
+                    _ => unavailable.push(server),
+                }
+            }
+            tracing::info!(
+                available = items.len(),
+                unavailable = unavailable.len(),
+                "skill discovery"
+            );
+            return Ok(text_output(
+                json!({"items":items,"unavailable":unavailable}).to_string(),
+            ));
+        }
+        anyhow::ensure!(servers.contains(&args.server), "skill server unavailable");
+        if args.action == "list" {
+            return Ok(text_output(serde_json::to_string(
+                &self.skill_catalog(&args.server).await?,
+            )?));
+        }
         let (_target, _key, _slot, client) = self.lease_server(&args.server).await?;
         let peer_info = client.peer_info();
         let negotiated = peer_info.as_deref().map(|info| &info.protocol_version);
@@ -1591,113 +1652,98 @@ impl McpToolProvider {
             negotiated.map(ProtocolVersion::as_str).unwrap_or("unknown"),
             ProtocolVersion::V_2026_07_28,
         );
-        match args.action.as_str() {
-            "list" => {
-                let merged = client.list_all_skills_with_cache_hint().await?;
-                let summary: Vec<Value> = merged
-                    .items
-                    .iter()
-                    .map(|s| {
-                        json!({
-                            "uri": s.uri,
-                            "name": s.name(),
-                            "description": s.frontmatter.description,
-                            "fileCount": match &s.resources {
-                                SkillResources::Files(f) => Value::from(f.len()),
-                                SkillResources::Dynamic => Value::String("dynamic".to_owned()),
-                                _ => Value::Null,
-                            },
-                        })
-                    })
-                    .collect();
-                Ok(text_output(serde_json::to_string_pretty(&summary)?))
-            }
-            "get" | "materialize" => {
-                let uri = args
-                    .uri
-                    .ok_or_else(|| anyhow::anyhow!("skills {} requires \"uri\"", args.action))?;
-                let result = client.get_skill(GetSkillRequestParams::new(uri)).await?;
-                let skill = &result.skill;
-                let mut verified_files: Vec<(String, Vec<u8>)> = Vec::new();
-                let mut skill_md = None;
-                let skill_files = match &skill.resources {
-                    SkillResources::Files(f) => f.as_slice(),
-                    _ => &[],
-                };
-                for res in skill_files {
-                    let bytes = if let Some(cached) = self.cache.skills().get(
-                        res.digest
-                            .strip_prefix("sha256:")
-                            .unwrap_or(&res.digest)
-                            .to_ascii_lowercase()
-                            .as_str(),
-                    ) {
-                        cached.to_vec()
-                    } else {
-                        let read = client
-                            .read_resource(ReadResourceRequestParams::new(res.uri.clone()))
-                            .await?;
-                        let raw = extract_resource_bytes(&read.contents)?;
-                        self.cache
-                            .skills()
-                            .verify_and_insert(&res.digest, raw)
-                            .map_err(anyhow::Error::msg)?
-                            .to_vec()
-                    };
-                    let rel = res
-                        .uri
-                        .strip_prefix(&skill.uri)
-                        .unwrap_or(&res.uri)
-                        .trim_start_matches('/')
-                        .to_owned();
-                    let rel = if rel.is_empty() {
-                        "SKILL.md".to_owned()
-                    } else {
-                        rel
-                    };
-                    if rel == "SKILL.md" {
-                        skill_md = Some(String::from_utf8_lossy(&bytes).into_owned());
-                    }
-                    verified_files.push((rel, bytes));
-                }
-                if args.action == "materialize" {
-                    let skills_root = self
-                        .skills_dir
-                        .as_deref()
-                        .ok_or_else(|| anyhow::anyhow!("no skills directory attached"))?;
-                    let dest = materialize_mcp_skill(
-                        skills_root,
-                        &args.server,
-                        skill.name(),
-                        &verified_files,
-                    )?;
-                    Ok(text_output(
-                        json!({
-                            "skill": skill.name(),
-                            "uri": skill.uri,
-                            "materializedPath": format!("/skills/mcp/{}/{}", args.server, skill.name()),
-                            "hostPath": dest.display().to_string(),
-                            "files": verified_files.iter().map(|(p, _)| p).collect::<Vec<_>>(),
-                        })
-                        .to_string(),
-                    ))
-                } else {
-                    Ok(text_output(
-                        json!({
-                            "skill": skill.name(),
-                            "uri": skill.uri,
-                            "description": skill.frontmatter.description,
-                            "skillMd": skill_md,
-                            "files": verified_files.iter().map(|(p, _)| p).collect::<Vec<_>>(),
-                        })
-                        .to_string(),
-                    ))
-                }
-            }
-            other => anyhow::bail!(
-                "unknown skills action {other:?}; use \"list\", \"get\", or \"materialize\""
-            ),
+        let uri = args
+            .uri
+            .ok_or_else(|| anyhow::anyhow!("skill URI required"))?;
+        let result = client
+            .get_skill(GetSkillRequestParams::new(uri.clone()))
+            .await?;
+        let skill = &result.skill;
+        anyhow::ensure!(skill.uri == uri, "skill URI changed");
+        let (files, revision) = skill_manifest(skill)?;
+        tracing::Span::current().record("revision", &revision);
+        if let Some(expected) = args.revision {
+            anyhow::ensure!(
+                expected == revision,
+                "skill changed since discovery, refresh catalog"
+            );
         }
+        let requested = if args.action == "read" {
+            args.path
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("skill file path required"))?
+        } else {
+            "SKILL.md"
+        };
+        anyhow::ensure!(files.contains_key(requested), "unknown skill file");
+        let mut verified = Vec::new();
+        for (&path, res) in &files {
+            if args.action != "materialize" && path != requested {
+                continue;
+            }
+            let digest = res.digest.trim_start_matches("sha256:");
+            let cached = self.cache.skills().get(digest);
+            tracing::info!(
+                cache_hit = cached.is_some(),
+                bytes = res.size,
+                "skill resource"
+            );
+            let bytes = if let Some(bytes) = cached {
+                bytes
+            } else {
+                let read = client
+                    .read_resource(ReadResourceRequestParams::new(res.uri.clone()))
+                    .await?;
+                anyhow::ensure!(read.contents.len() == 1, "expected a single skill resource");
+                let raw = extract_resource_bytes(&read.contents)?;
+                anyhow::ensure!(raw.len() as u64 == res.size, "skill file size mismatch");
+                self.cache
+                    .skills()
+                    .verify_and_insert(digest, raw)
+                    .map_err(anyhow::Error::msg)?
+            };
+            res.verify(&bytes)?;
+            if path == "SKILL.md" {
+                let (fields, _) = molecule_skills::decode(std::str::from_utf8(&bytes)?)
+                    .map_err(anyhow::Error::msg)?;
+                anyhow::ensure!(
+                    fields == serde_json::to_value(&skill.frontmatter)?,
+                    "skill metadata mismatch"
+                );
+            }
+            verified.push((path.to_owned(), bytes.to_vec()));
+        }
+        let mut out = json!({"server":args.server,"skill":skill.name(),"uri":uri,"revision":revision,
+            "description":skill.frontmatter.description,"files":files.keys().collect::<Vec<_>>()});
+        if args.action == "materialize" {
+            let workspace = molecule_host::workspace::current_tool_workspace();
+            let (root, guest) = match &workspace {
+                Some(ws) => (
+                    ws.remote_skills_root()
+                        .ok_or_else(|| anyhow::anyhow!("remote skill mount unavailable"))?,
+                    "/remote-skills",
+                ),
+                None => (
+                    self.skills_dir
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("no skills directory attached"))?,
+                    "/skills",
+                ),
+            };
+            let version = &revision[7..];
+            let dest =
+                materialize_mcp_skill(&root.join(version), &args.server, skill.name(), &verified)?;
+            out["materializedPath"] =
+                json!(format!("{guest}/{}", dest.strip_prefix(root)?.display()));
+        } else {
+            let key = if args.action == "get" {
+                "skillMd"
+            } else {
+                "content"
+            };
+            out[key] = json!(std::str::from_utf8(&verified[0].1)?);
+        }
+        Ok(text_output(out.to_string()))
     }
 
     /// Executes a sandboxed TypeScript/JavaScript snippet inside `js.wasm` with
@@ -1736,7 +1782,16 @@ impl McpToolProvider {
         let mut ws = Workspace::new(cm.work_dir.clone(), WorkspaceMode::ReadWrite)
             .with_workspace_alias(cm.workspace_alias)
             .with_mounts(cm.extra_mounts.clone());
-        if let Some(skills) = &self.skills_dir {
+        if let Some(active) = molecule_host::workspace::current_tool_workspace() {
+            ws = ws.with_skills_dir(active.skills_dir().map(PathBuf::from));
+            if let Some(mount) = active
+                .extra_mounts()
+                .iter()
+                .find(|m| m.guest_path() == "/remote-skills")
+            {
+                ws = ws.with_mount(mount.clone());
+            }
+        } else if let Some(skills) = &self.skills_dir {
             ws = ws.with_skills_dir(Some(skills.clone()));
         }
         let mut cmd_args = vec!["-e".to_owned(), args.code];
@@ -2305,7 +2360,16 @@ impl ToolProvider for McpToolProvider {
             specs.push(mcp_events_spec(&self.meta_names, &caps.events));
         }
         if !caps.skills.is_empty() {
-            specs.push(mcp_skills_spec(&self.meta_names, &caps.skills));
+            let mut spec = mcp_skills_spec(&self.meta_names, &caps.skills);
+            // Only the host agent's discovery pass needs the catalog. Raw protocol
+            // clients and command tool lists stay lazy.
+            if molecule_host::workspace::current_tool_workspace().is_some() {
+                let output = self.handle_skills(r#"{"action":"catalog"}"#).await?;
+                let catalog: Value = serde_json::from_str(&output.text)?;
+                spec.annotations_json =
+                    Some(json!({"readOnlyHint":false,"moleculeSkillCatalog":catalog}).to_string());
+            }
+            specs.push(spec);
         }
         if self
             .code_mode
@@ -2434,6 +2498,44 @@ fn split_input_requests(
         }
     }
     (auto, elicitations)
+}
+
+fn skill_manifest(
+    skill: &rmcp::model::Skill,
+) -> anyhow::Result<(BTreeMap<&str, &rmcp::model::SkillResource>, String)> {
+    skill.validate()?;
+    let SkillResources::Files(resources) = &skill.resources else {
+        anyhow::bail!("dynamic skills lack a verifiable manifest")
+    };
+    let root = skill
+        .uri
+        .strip_suffix("SKILL.md")
+        .ok_or_else(|| anyhow::anyhow!("missing SKILL.md"))?;
+    let mut files = BTreeMap::new();
+    let mut bytes = 0u64;
+    for res in resources {
+        bytes = bytes.saturating_add(res.size);
+        anyhow::ensure!(
+            resources.len() <= 512 && bytes <= 16 * 1024 * 1024,
+            "skill exceeds resource limits"
+        );
+        let path = res
+            .uri
+            .strip_prefix(root)
+            .ok_or_else(|| anyhow::anyhow!("resource outside skill"))?;
+        anyhow::ensure!(
+            !path.contains(['\\', '?', '#', '%', '\0'])
+                && path.split('/').all(|p| !matches!(p, "" | "." | "..")),
+            "invalid skill file path"
+        );
+        files.insert(path, res);
+    }
+    let revision = molecule_skills::revision(&serde_json::to_vec(&(
+        &skill.uri,
+        &skill.frontmatter,
+        &files,
+    ))?);
+    Ok((files, revision))
 }
 
 fn extract_resource_bytes(contents: &[ResourceContents]) -> anyhow::Result<Vec<u8>> {
@@ -2825,15 +2927,15 @@ fn mcp_skills_spec(names: &MetaToolNames, servers: &[String]) -> ToolSpec {
         parameters_json: json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["list", "get", "materialize"] },
-                "server": { "type": "string" },
+                "action": { "type": "string", "enum": ["catalog","list","get","read","materialize"] },
+                "server": { "type": "string", "enum":servers }, "path":{"type":"string"},"revision":{"type":"string"},
                 "uri": { "type": "string", "description": "Skill URI (required for action=\"get\" or \"materialize\")." }
             },
-            "required": ["action", "server"]
+            "required": ["action"]
         })
         .to_string(),
         output_schema_json: None,
-        annotations_json: Some(json!({"readOnlyHint": true}).to_string()),
+        annotations_json: Some(json!({"readOnlyHint": false, "moleculeSkillCatalog":true}).to_string()),
     }
 }
 

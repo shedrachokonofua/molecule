@@ -1332,7 +1332,13 @@ impl bindings::molecule::process::spawn::Host for Arc<RunState> {
 impl bindings::molecule::tools::call::Host for Arc<RunState> {
     async fn list(&mut self) -> Vec<bindings::molecule::tools::call::ToolSpec> {
         if let Some(provider) = &self.tool_provider {
-            provider.list().await.unwrap_or_default()
+            crate::workspace::TOOL_WORKSPACE
+                .scope(self.workspace.clone(), provider.list())
+                .await
+                .unwrap_or_else(|_| {
+                    tracing::warn!("tool discovery failed");
+                    Vec::new()
+                })
         } else {
             Vec::new()
         }
@@ -1446,7 +1452,10 @@ impl bindings::molecule::tools::call::Host for Arc<RunState> {
                 .find(|(_, tool_name, _)| tool_name == &name)
                 .map(|(_, _, span)| span.clone())
         };
-        let invoke_fut = provider.invoke_rich_for_job(name, args_json, job);
+        let invoke_fut = crate::workspace::TOOL_WORKSPACE.scope(
+            self.workspace.clone(),
+            provider.invoke_rich_for_job(name, args_json, job),
+        );
         let mut output = match active_span {
             Some(span) => {
                 use tracing::Instrument as _;

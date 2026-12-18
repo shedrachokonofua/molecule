@@ -14,6 +14,7 @@ pub enum WorkspaceMode {
 /// (for example `/memory/main` or `/mnt/annas`).
 #[derive(Debug, Clone)]
 pub struct ExtraMount {
+    remote_root: Option<Arc<tempfile::TempDir>>,
     guest_path: String,
     host_path: PathBuf,
     mode: WorkspaceMode,
@@ -41,6 +42,7 @@ impl ExtraMount {
             .canonicalize()
             .unwrap_or_else(|_| host_path.clone());
         Ok(Self {
+            remote_root: None,
             guest_path,
             host_path: canonical,
             mode,
@@ -103,7 +105,40 @@ pub struct Workspace {
     dir: Arc<std::io::Result<fs::File>>,
 }
 
+tokio::task_local! {
+    pub(crate) static TOOL_WORKSPACE: Workspace;
+}
+
+/// Effective mounts for this invocation, including a deliberately empty local selection.
+pub fn current_tool_workspace() -> Option<Workspace> {
+    TOOL_WORKSPACE.try_with(Clone::clone).ok()
+}
+
 impl Workspace {
+    pub(crate) fn with_remote_skills(self) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !self
+                .extra_mounts
+                .iter()
+                .any(|m| m.guest_path() == "/remote-skills"),
+            "reserved remote skills mount already in use"
+        );
+        let root = Arc::new(tempfile::tempdir()?);
+        let mut mount = ExtraMount::new(
+            "/remote-skills",
+            root.path().to_owned(),
+            WorkspaceMode::ReadOnly,
+        )?;
+        mount.remote_root = Some(root);
+        Ok(self.with_mount(mount))
+    }
+
+    pub fn remote_skills_root(&self) -> Option<&Path> {
+        self.extra_mounts
+            .iter()
+            .find_map(|m| m.remote_root.as_ref().map(|dir| dir.path()))
+    }
+
     pub fn new(root: PathBuf, mode: WorkspaceMode) -> Self {
         let dir_res = if !root.exists() {
             match fs::create_dir_all(&root) {

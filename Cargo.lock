@@ -2782,6 +2782,7 @@ dependencies = [
  "brush-core",
  "glob",
  "jsonschema",
+ "molecule-skills",
  "regex",
  "serde",
  "serde_json",
@@ -2873,6 +2874,7 @@ dependencies = [
  "hex",
  "http",
  "molecule-host",
+ "molecule-skills",
  "reqwest 0.13.5",
  "rmcp",
  "serde",
@@ -2883,6 +2885,15 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "molecule-skills"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
 ]
 
 [[package]]

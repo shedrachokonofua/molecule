@@ -175,13 +175,24 @@ pub fn materialize_mcp_skill(
         );
     }
     let dest = skills_root.join("mcp").join(server).join(skill_name);
-    std::fs::create_dir_all(&dest)?;
+    let parent = dest.parent().expect("skill parent");
+    std::fs::create_dir_all(parent)?;
+    let stage = tempfile::tempdir_in(parent)?;
     for (rel, bytes) in files {
-        let path = safe_relative_join(&dest, rel)?;
+        let path = safe_relative_join(stage.path(), rel)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&path, bytes)?;
+    }
+    if let Err(e) = std::fs::rename(stage.path(), &dest) {
+        // Concurrent publication of the exact same immutable version is idempotent.
+        if !files
+            .iter()
+            .all(|(path, bytes)| std::fs::read(dest.join(path)).is_ok_and(|b| b == *bytes))
+        {
+            return Err(e.into());
+        }
     }
     Ok(dest)
 }

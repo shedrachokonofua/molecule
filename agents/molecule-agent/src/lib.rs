@@ -115,13 +115,60 @@ mod component {
                 }
                 None => None,
             };
-            let system_blocks = system_prompt_blocks(&req.config.system_prompt);
+
             let shell_enabled = req.config.shell_enabled;
             let has_jobs = shell_enabled && self::molecule::agent::jobs::enabled();
             // One `molecule:tools/call.list` per run: it is a host round trip
             // (for MCP, one per server), so both the model's tool specs and the
             // embedder name set below derive from this single result.
             let mut embedder_specs = tool_call::list();
+            let mut skills = ::molecule::skills::Catalog::local(std::path::Path::new("/skills"));
+            for spec in &mut embedder_specs {
+                if spec.name.starts_with("mcp__")
+                    && spec.name.ends_with("__mcp_skills")
+                    && let Some(mut annotations) = spec
+                        .annotations_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    && let Some(items) = annotations["moleculeSkillCatalog"]["items"].as_array()
+                {
+                    skills.extend_remote(&spec.name, items);
+                    annotations
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("moleculeSkillCatalog");
+                    spec.annotations_json = Some(annotations.to_string());
+                }
+            }
+            let catalog = skills.prompt();
+            if !catalog.is_empty() {
+                for (name, description, properties, required) in [
+                    (
+                        "load_skill",
+                        "Load a skill by its exact catalog name. Remote skills are namespaced by server.",
+                        serde_json::json!({"name":{"type":"string"}}),
+                        vec!["name"],
+                    ),
+                    (
+                        "read_skill_file",
+                        "Read a supporting text file relative to a skill.",
+                        serde_json::json!({"name":{"type":"string"},"path":{"type":"string"}}),
+                        vec!["name", "path"],
+                    ),
+                    (
+                        "search_skills",
+                        "Find available skills by substring. Returns up to 32 matches per page.",
+                        serde_json::json!({"query":{"type":"string"},"offset":{"type":"integer","minimum":0}}),
+                        vec!["query"],
+                    ),
+                ] {
+                    if embedder_specs.iter().any(|s| s.name == name) {
+                        return Err(format!("reserved skill tool name {name}"));
+                    }
+                    embedder_specs.push(model_types::ToolSpec{name:name.into(),title:None,description:description.into(),parameters_json:serde_json::json!({"type":"object","properties":properties,"required":required}).to_string(),output_schema_json:None,annotations_json:None});
+                }
+            }
+            let system_blocks = super::split_system_prompt(&req.config.system_prompt, &catalog);
             super::sort_by_name(&mut embedder_specs, |t| &t.name);
             let embedder: Vec<String> = embedder_specs.iter().map(|t| t.name.clone()).collect();
             let tools = tool_specs(
@@ -168,6 +215,7 @@ mod component {
             let builtins = builtins.with_blob_store(std::sync::Arc::new(WitBlobs));
             let mut tools = WitTools {
                 builtins,
+                skills,
                 embedder,
                 spawn_depth_remaining: req.config.limits.spawn_depth_remaining,
                 shell_enabled,
@@ -466,15 +514,6 @@ mod component {
             .map_err(model_error_text)?;
             Ok(stream.finish().map_err(model_error_text)?.message.content)
         }
-    }
-
-    /// The configured prompt and, when non-empty, the `/skills` catalog as
-    /// distinct `Role::System` blocks. Only names and descriptions go in; the
-    /// model reads a skill's files with its tools when a task calls for it.
-    fn system_prompt_blocks(system: &str) -> Vec<String> {
-        let skills = ::molecule::skills::scan(std::path::Path::new("/skills"));
-        let catalog = ::molecule::skills::catalog_block(&skills);
-        super::split_system_prompt(system, &catalog)
     }
 
     fn to_wit_block(block: &react::ContentBlock) -> model_types::ContentBlock {
@@ -969,6 +1008,7 @@ mod component {
     /// Built-in tools run in the SDK; every other name is an embedder tool and
     /// goes to `molecule:tools/call`.
     struct WitTools {
+        skills: ::molecule::skills::Catalog,
         builtins: ::molecule::tools::Builtins,
         embedder: Vec<String>,
         spawn_depth_remaining: u32,
@@ -1019,6 +1059,27 @@ mod component {
         }
 
         fn invoke_rich(&mut self, call: &ToolCall) -> react::ToolResultData {
+            if matches!(
+                call.name.as_str(),
+                "load_skill" | "read_skill_file" | "search_skills"
+            ) && !self.skills.prompt().is_empty()
+            {
+                let result = self
+                    .skills
+                    .invoke(&call.name, &call.args_json, |name, args| {
+                        let out = tool_call::invoke(name, &args)?;
+                        if out.is_error {
+                            Err(out.text)
+                        } else {
+                            Ok(out.text)
+                        }
+                    });
+                return react::ToolResultData {
+                    is_error: result.is_err(),
+                    text: result.unwrap_or_else(|e| e),
+                    blocks: Vec::new(),
+                };
+            }
             if self.builtins.handles(&call.name) {
                 return self
                     .builtins

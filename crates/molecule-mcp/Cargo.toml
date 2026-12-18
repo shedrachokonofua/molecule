@@ -9,6 +9,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+tempfile = "3"
+molecule-skills = { path = "../molecule-skills" }
 molecule-host = { path = "../molecule-host" }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -33,5 +35,4 @@ url = "2"
 [dev-dependencies]
 axum = "0.8"
 bytes = "1"
-tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

@@ -177,6 +177,15 @@ pub fn child_workspace(
             let ws = Workspace::new(dir.path().to_path_buf(), WorkspaceMode::ReadWrite)
                 .with_workspace_alias(parent.alias_workspace())
                 .with_skills_dir(parent.skills_dir().map(std::path::Path::to_path_buf));
+            let ws = ws.with_mounts(
+                parent
+                    .extra_mounts()
+                    .iter()
+                    .filter(|m| {
+                        m.guest_path() == "/remote-skills" && parent.remote_skills_root().is_some()
+                    })
+                    .cloned(),
+            );
             (ws, Some(dir))
         }
     };

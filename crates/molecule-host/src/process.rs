@@ -549,8 +549,11 @@ impl crate::bindings::molecule::tools::call::Host for CommandStoreState {
                 decision?;
             }
         }
-        provider
-            .invoke_rich_for_job(name, args_json, self.context.job_identity.clone())
+        crate::workspace::TOOL_WORKSPACE
+            .scope(
+                self.workspace.clone(),
+                provider.invoke_rich_for_job(name, args_json, self.context.job_identity.clone()),
+            )
             .await
             .map_err(|e| format!("{e:#}"))
     }

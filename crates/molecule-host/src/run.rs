@@ -517,6 +517,14 @@ impl Host {
                 .min(Duration::from_millis(request.config.limits.deadline_ms));
         let effective_shell = self.config.shell_enabled && request.config.shell_enabled;
         request.config.shell_enabled = effective_shell;
+        let workspace = if self.config.tool_provider.is_some() {
+            workspace.clone().with_remote_skills().unwrap_or_else(|_| {
+                tracing::warn!("remote materialization unavailable");
+                workspace
+            })
+        } else {
+            workspace
+        };
         let mut run_state = RunState::from_config(&self.config, workspace.clone(), "root");
         run_state.shell_enabled = effective_shell;
         run_state.deadline_at = budget_deadline_at;
