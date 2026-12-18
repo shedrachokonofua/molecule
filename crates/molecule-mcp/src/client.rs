@@ -4051,12 +4051,12 @@ mod tests {
             }),
         );
 
-        let stall_list = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let stall_flag = stall_list.clone();
+        let list_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = list_requests.clone();
         let flaky_app = axum::Router::new().route(
             "/mcp",
             axum::routing::post(move |body: bytes::Bytes| {
-                let stall_flag = stall_flag.clone();
+                let requests = requests.clone();
                 async move {
                     let msg: Value = serde_json::from_slice(&body).unwrap();
                     let id = msg["id"].clone();
@@ -4084,8 +4084,8 @@ mod tests {
                             resp
                         }
                         Some("tools/list") => {
-                            if stall_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            if requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                                std::future::pending::<()>().await;
                             }
                             axum::Json(json!({
                                 "jsonrpc": "2.0",
@@ -4138,16 +4138,15 @@ mod tests {
             McpScope::new("org/hung-list-timeout"),
             Arc::new(McpToolCache::default()),
         )
-        .with_list_timeout(Duration::from_millis(150));
+        // The budget includes the HTTP handshake and discovery fallback.
+        // Give both local servers time to start on a loaded runner, then prove
+        // that the first list request actually stalled, not just the connection.
+        .with_list_timeout(Duration::from_secs(3));
 
-        let started = Instant::now();
-        let granted = provider.granted_tools().await;
-        let elapsed = started.elapsed();
-
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "hung server stalled listing for {elapsed:?}"
-        );
+        let granted = tokio::time::timeout(Duration::from_secs(8), provider.granted_tools())
+            .await
+            .expect("hung server stalled listing");
+        assert_eq!(list_requests.load(std::sync::atomic::Ordering::SeqCst), 1);
         let names: Vec<(&str, &str)> = granted
             .iter()
             .map(|g| (g.server.as_str(), g.tool.name.as_ref()))
@@ -4155,7 +4154,6 @@ mod tests {
         assert_eq!(names, vec![("meridian", "ha_search")]);
 
         // Once the server recovers, the evicted slot reconnects and succeeds.
-        stall_list.store(false, std::sync::atomic::Ordering::SeqCst);
         let recovered = provider.granted_tools().await;
         let recovered_names: Vec<(&str, &str)> = recovered
             .iter()
