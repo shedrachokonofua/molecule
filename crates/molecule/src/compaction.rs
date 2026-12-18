@@ -400,6 +400,63 @@ pub fn evict_images_chunked(history: &[Message], budget: usize, chunk: usize) ->
         .collect()
 }
 
+/// Preserve references only. Reloading the content goes through the current
+/// catalog, permissions and revision checks. Never promote a tool body to a nudge.
+const SKILL_RELOAD: &str = "Previously loaded skills (use load_skill if still relevant): ";
+
+fn skill_reload_note(history: &[Message]) -> String {
+    let mut recent = Vec::<String>::new();
+    let mut calls = std::collections::HashMap::new();
+    for message in history {
+        match message {
+            Message::Nudge(text) if text.starts_with("Summary of earlier work: ") => {
+                if let Some(raw) = text
+                    .lines()
+                    .last()
+                    .and_then(|s| s.strip_prefix(SKILL_RELOAD))
+                    && let Ok(names) = serde_json::from_str::<Vec<String>>(raw)
+                {
+                    recent = names;
+                }
+            }
+            Message::Assistant { tool_calls, .. } => {
+                calls.clear();
+                for call in tool_calls.iter().filter(|c| c.name == "load_skill") {
+                    calls.insert(&call.id, &call.args_json);
+                }
+            }
+            Message::Observation {
+                call_id,
+                is_error: false,
+                ..
+            } => {
+                if let Some(args) = calls.remove(call_id)
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(args)
+                    && let Some(name) = v["name"].as_str().filter(|n| n.len() <= 128)
+                {
+                    recent.retain(|s| s != name);
+                    recent.push(name.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    let names: Vec<_> = recent
+        .into_iter()
+        .rev()
+        .filter(|s| s.len() <= 128)
+        .take(4)
+        .collect();
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n{SKILL_RELOAD}{}",
+            serde_json::json!(names.into_iter().rev().collect::<Vec<_>>())
+        )
+    }
+}
+
 /// Replaces the middle of the history with one summary note. The task (and any
 /// pinned schema nudge at index 1) plus the recent window stay verbatim.
 pub fn fold_middle(history: &[Message], summary: &str, window: u32) -> Vec<Message> {
@@ -412,7 +469,8 @@ pub fn fold_middle(history: &[Message], summary: &str, window: u32) -> Vec<Messa
     folded.extend(history[..pinned].iter().cloned());
     if start > pinned {
         folded.push(Message::Nudge(format!(
-            "Summary of earlier work: {summary}"
+            "Summary of earlier work: {summary}{}",
+            skill_reload_note(&history[pinned..start])
         )));
     }
     folded.extend(history[start..].iter().cloned());
@@ -856,6 +914,28 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, vec!["c0", "c1", "tail-a", "tail-b"]);
+    }
+
+    #[test]
+    fn folded_skills_keep_reload_names_without_tool_text() {
+        let mut call = assistant("s");
+        if let Message::Assistant { tool_calls, .. } = &mut call {
+            tool_calls[0].name = "load_skill".into();
+            tool_calls[0].args_json = r#"{"name":"team/debug"}"#.into();
+        }
+        let mut history = vec![
+            Message::User("task".into()),
+            call,
+            observation("s", "private instructions"),
+        ];
+        for _ in 0..MIN_RECENT_TURNS {
+            history.push(assistant("later"));
+        }
+        let folded = fold_middle(&history, "summary", 1);
+        let Message::Nudge(text) = &folded[1] else {
+            panic!("missing summary")
+        };
+        assert!(text.contains("team/debug") && !text.contains("private instructions"));
     }
 
     #[test]

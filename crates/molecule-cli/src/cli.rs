@@ -598,7 +598,9 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
         out_rate,
         run_limits.cost_limit_usd,
     ));
-    let sink = Arc::new(CliEventSink::new(opts.format, cost.clone()));
+    let retain_events =
+        opts.is_chat || opts.output.is_some() || agent_settings.trajectory_dir.is_some();
+    let sink = Arc::new(CliEventSink::new(opts.format, cost.clone()).retain_events(retain_events));
     let control: Arc<dyn ControlSource> = Arc::new(CliControls {
         stdin: stdin.clone(),
         interrupt: interrupt.clone(),

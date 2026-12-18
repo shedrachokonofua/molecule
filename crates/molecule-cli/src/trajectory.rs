@@ -81,6 +81,7 @@ pub struct CliEventSink {
     started_at: String,
     cost: Arc<CostTracker>,
     entries: Mutex<Vec<TrajectoryEntry>>,
+    retain_events: bool,
 }
 
 impl CliEventSink {
@@ -95,7 +96,13 @@ impl CliEventSink {
             started_at: crate::sessions::utc_stamp(SystemTime::now()),
             cost,
             entries: Mutex::new(Vec::new()),
+            retain_events: true,
         }
+    }
+
+    pub(crate) fn retain_events(mut self, enabled: bool) -> Self {
+        self.retain_events = enabled;
+        self
     }
 
     fn write_stderr(&self, text: &str) {
@@ -122,6 +129,9 @@ impl CliEventSink {
         {
             self.write_stderr(&format!("{line}\n"));
         }
+        if !self.retain_events {
+            return;
+        }
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -131,7 +141,7 @@ impl CliEventSink {
     fn record_model_usage(&self, path: &str, usage: molecule_host::hooks::Usage) {
         let input_tokens = usage.input_tokens;
         let output_tokens = usage.output_tokens;
-        let exceeded = self.cost.record(input_tokens, output_tokens);
+        let exceeded = self.cost.record_usage(usage);
         let snap = self.cost.snapshot();
         self.record_entry(
             path,
@@ -410,6 +420,7 @@ mod tests {
         assert_eq!(saved.events[2].data["cached_input_tokens"], 42);
         assert_eq!(saved.usage.input_tokens, 1_000);
         assert_eq!(saved.usage.output_tokens, 500);
+        assert_eq!(saved.usage.cached_input_tokens, Some(42));
         let parsed: Value =
             serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
         assert_eq!(parsed["status"], "completed");

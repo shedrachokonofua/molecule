@@ -85,6 +85,8 @@ impl ModeState {
 /// Snapshot of cumulative token usage and estimated USD cost.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct UsageSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub turns: u32,
@@ -95,6 +97,7 @@ pub struct UsageSnapshot {
 
 /// Tracks token usage and enforces an optional `--cost-limit` USD ceiling.
 pub struct CostTracker {
+    cached_input_tokens: Mutex<Option<u64>>,
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
     turns: AtomicU32,
@@ -112,6 +115,7 @@ impl CostTracker {
         limit_usd: Option<f64>,
     ) -> Self {
         Self {
+            cached_input_tokens: Mutex::new(None),
             input_tokens: AtomicU64::new(0),
             output_tokens: AtomicU64::new(0),
             turns: AtomicU32::new(0),
@@ -121,6 +125,17 @@ impl CostTracker {
             exceeded_reason: Mutex::new(None),
             exceeded_delivered: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn record_usage(&self, usage: molecule_host::hooks::Usage) -> Option<String> {
+        if let Some(cached) = usage.cached_input_tokens {
+            let mut total = self
+                .cached_input_tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *total = Some(total.unwrap_or_default().saturating_add(cached));
+        }
+        self.record(usage.input_tokens, usage.output_tokens)
     }
 
     /// Records usage from one model step. Returns `Some(reason)` the first time
@@ -164,6 +179,10 @@ impl CostTracker {
         let input_tokens = self.input_tokens.load(Ordering::SeqCst);
         let output_tokens = self.output_tokens.load(Ordering::SeqCst);
         UsageSnapshot {
+            cached_input_tokens: *self
+                .cached_input_tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             input_tokens,
             output_tokens,
             turns: self.turns.load(Ordering::SeqCst),

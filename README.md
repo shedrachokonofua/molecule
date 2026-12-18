@@ -266,6 +266,8 @@ from connected MCP servers advertising the skills extension. It lists up to
 | `load_skill` | `{"name":"meridian/deploy-guide"}` | Server identity, manifest revision, verified instructions and list of files |
 | `read_skill_file` | `{"name":"meridian/deploy-guide","path":"refs/check.md"}` | The requested text file |
 
+Compaction carries up to four recent skill names forward as reload hints.
+Reloading goes through the current catalog and policy checks.
 Remote manifests are checked again at load time. If the revision changed,
 start a new run to refresh discovery. Dynamic manifests without digests
 cannot be loaded. Only configure sources you trust to supply instructions.
