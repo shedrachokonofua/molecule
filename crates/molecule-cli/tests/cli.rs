@@ -948,12 +948,18 @@ async fn run_with_json_trajectory_plan_and_custom_system_prompt() {
         return;
     }
     let components = components_dir().expect("components directory");
-    let (server, requests) = openai_script(vec![openai_text_reply("all good")]).await;
+    let usage = sse(
+        json!({"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":600},"completion_tokens":100}}),
+    );
+    let response =
+        openai_text_reply("all good").replace("data: [DONE]", &format!("{usage}data: [DONE]"));
+    let (server, requests) = openai_script(vec![response]).await;
     let url = format!("{}/v1", server.uri());
     let home = TempDir::new().unwrap();
     let ws = TempDir::new().unwrap();
     let extra = TempDir::new().unwrap();
     std::fs::write(extra.path().join("note.txt"), "hello extra").unwrap();
+    std::fs::write(home.path().join("billing.toml"),"[model]\ninput_cost_per_mtok=3.0\noutput_cost_per_mtok=15.0\ncached_input_cost_per_mtok=0.30\n").unwrap();
     let traj = home.path().join("out/run.traj.json");
 
     let out = tokio::task::spawn_blocking({
@@ -966,7 +972,10 @@ async fn run_with_json_trajectory_plan_and_custom_system_prompt() {
         move || {
             molecule(&home)
                 .env(KEY_VAR, KEY)
+                .env("MOLECULE_TRACE_FILE", home.join("trace.ndjson"))
                 .args(["run", "--model", &url, "--api-key-env", KEY_VAR])
+                .arg("--config")
+                .arg(home.join("billing.toml"))
                 .arg("--components")
                 .arg(&components)
                 .arg("--workspace")
@@ -1005,6 +1014,27 @@ async fn run_with_json_trajectory_plan_and_custom_system_prompt() {
     assert_eq!(traj_val["answer"], "all good");
     assert!(!traj_val["events"].as_array().unwrap().is_empty());
 
+    let trace = std::fs::read_to_string(home.path().join("trace.ndjson")).unwrap();
+    assert!(!trace.contains("Custom persona prompt") && !trace.contains("all good"));
+    let models: Vec<_> = trace
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|v| v["name"] == "gen_ai.model")
+        .collect();
+    assert_eq!(models.len(), 1);
+    let cost = &models[0]["fields"]["molecule.estimated_cost_usd"];
+    assert_eq!(cost, &json!(0.00288));
+    assert_eq!(cost, &summary["usage"]["cost_usd"]);
+    assert_eq!(cost, &traj_val["usage"]["cost_usd"]);
+    assert_eq!(summary["usage"]["turns"], 1);
+    assert_eq!(summary["usage"]["cached_input_tokens"], 600);
+    assert!(
+        traj_val["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "delta" && e["data"]["msg"].is_string())
+    );
     // Request carried custom system prompt and update_plan tool.
     let body: Value = serde_json::from_slice(&requests.lock().unwrap()[0].body).expect("req JSON");
     let sys = body["messages"][0]["content"].as_str().unwrap_or_default();

@@ -957,6 +957,40 @@ pub struct McpToolProvider {
     event_hub: Arc<McpEventHub>,
 }
 
+/// Without an OpenTelemetry layer, correlate outbound calls with a local
+/// dispatch span. Keep the upstream trace and flags, never reuse its span ID.
+fn child_traceparent(parent: Option<&str>) -> Option<String> {
+    let mut random = [0u8; 24];
+    getrandom::fill(&mut random).ok()?;
+    let (trace, flags) = match parent {
+        None => (hex::encode(&random[..16]), "00"),
+        Some(value) => {
+            let mut fields = value.split('-');
+            let version = fields.next()?;
+            let trace = fields.next()?;
+            let span = fields.next()?;
+            let flags = fields.next()?;
+            let valid = |s: &str, n| {
+                s.len() == n
+                    && s.bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            };
+            if version != "00"
+                || fields.next().is_some()
+                || !valid(trace, 32)
+                || !valid(span, 16)
+                || !valid(flags, 2)
+                || trace.bytes().all(|b| b == b'0')
+                || span.bytes().all(|b| b == b'0')
+            {
+                return None;
+            }
+            (trace.to_owned(), flags)
+        }
+    };
+    Some(format!("00-{trace}-{}-{flags}", hex::encode(&random[16..])))
+}
+
 impl McpToolProvider {
     /// Creates an [`McpToolProvider`] backed by `source`, `scope`, and shared `cache`.
     pub fn new(source: Arc<dyn ServerSource>, scope: McpScope, cache: Arc<McpToolCache>) -> Self {
@@ -974,7 +1008,7 @@ impl McpToolProvider {
             interceptor: None,
             skills_dir: None,
             progress_cb: Arc::new(std::sync::Mutex::new(None)),
-            traceparent: std::sync::Mutex::new(None),
+            traceparent: std::sync::Mutex::new(child_traceparent(None)),
             code_mode: std::sync::Mutex::new(None),
             job_identity: std::sync::Mutex::new(None),
             memory_budget: std::sync::Mutex::new(None),
@@ -1048,6 +1082,39 @@ impl McpToolProvider {
         self.meta_names.is_meta_tool(name)
     }
 
+    fn dispatch_traceparent(&self) -> Option<String> {
+        use opentelemetry::trace::TraceContextExt;
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        let span = tracing::Span::current();
+        let context = span.context();
+        let otel = context.span();
+        let sc = otel.span_context();
+        let value = if sc.is_valid() {
+            format!(
+                "00-{}-{}-{:02x}",
+                sc.trace_id(),
+                sc.span_id(),
+                sc.trace_flags().to_u8()
+            )
+        } else {
+            let parent = self
+                .traceparent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            child_traceparent(parent.as_deref())?
+        };
+        span.record("molecule.mcp.traceparent", value.as_str());
+        Some(value)
+    }
+
+    fn resource_request(&self, uri: String) -> ReadResourceRequestParams {
+        let mut params = ReadResourceRequestParams::new(uri);
+        if let Some(tp) = self.dispatch_traceparent() {
+            params.set_traceparent(&tp);
+        }
+        params
+    }
+
     /// Sets per-turn hooks (live progress sink, W3C `traceparent`, Code Mode
     /// context, and elicitation notification hook).
     pub fn set_turn_context(
@@ -1064,7 +1131,8 @@ impl McpToolProvider {
         *self
             .traceparent
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = traceparent;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            traceparent.or_else(|| child_traceparent(None));
         *self
             .code_mode
             .lock()
@@ -1368,6 +1436,7 @@ impl McpToolProvider {
         Ok((target, key, slot, client))
     }
 
+    #[tracing::instrument(name="molecule.mcp.dispatch",skip_all,fields(molecule.mcp.traceparent=tracing::field::Empty))]
     async fn handle_resources(&self, args_json: &str) -> anyhow::Result<ToolOutput> {
         #[derive(serde::Deserialize)]
         struct Args {
@@ -1387,9 +1456,7 @@ impl McpToolProvider {
                 let uri = args
                     .uri
                     .ok_or_else(|| anyhow::anyhow!("resources read requires \"uri\""))?;
-                let res = client
-                    .read_resource(ReadResourceRequestParams::new(uri))
-                    .await?;
+                let res = client.read_resource(self.resource_request(uri)).await?;
                 let mut texts = Vec::new();
                 let mut blocks = Vec::new();
                 for content in res.contents {
@@ -1701,9 +1768,18 @@ impl McpToolProvider {
             let bytes = if let Some(bytes) = cached {
                 bytes
             } else {
-                let read = client
-                    .read_resource(ReadResourceRequestParams::new(res.uri.clone()))
-                    .await?;
+                use tracing::Instrument;
+                let span = tracing::info_span!(
+                    "molecule.mcp.skill_read",
+                    molecule.mcp.traceparent = tracing::field::Empty
+                );
+                let read = async {
+                    client
+                        .read_resource(self.resource_request(res.uri.clone()))
+                        .await
+                }
+                .instrument(span)
+                .await?;
                 anyhow::ensure!(read.contents.len() == 1, "expected a single skill resource");
                 let raw = extract_resource_bytes(&read.contents)?;
                 anyhow::ensure!(raw.len() as u64 == res.size, "skill file size mismatch");
@@ -2003,6 +2079,7 @@ impl McpToolProvider {
 
     /// Resumes a paused [`PendingMrtr`] elicitation (either MRTR `requestState`
     /// or SEP-2663 `tasks/update`) using the user's next-turn input.
+    #[tracing::instrument(name="molecule.mcp.dispatch",skip_all,fields(molecule.mcp.traceparent=tracing::field::Empty))]
     pub async fn resume_pending_mrtr(
         &self,
         pending: &PendingMrtr,
@@ -2100,11 +2177,7 @@ impl McpToolProvider {
 
         let arguments: rmcp::model::JsonObject =
             pending.arguments.as_object().cloned().unwrap_or_default();
-        let traceparent = self
-            .traceparent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let traceparent = self.dispatch_traceparent();
         let mut request_state: Option<String> = pending
             .request_state
             .as_ref()
@@ -2175,6 +2248,7 @@ impl McpToolProvider {
         )
     }
 
+    #[tracing::instrument(name="molecule.mcp.dispatch",skip_all,fields(molecule.mcp.traceparent=tracing::field::Empty))]
     async fn call_rich(&self, name: &str, args_json: &str) -> anyhow::Result<ToolOutput> {
         let Some((server, tool)) = split_mcp_name(name) else {
             anyhow::bail!("{name} is not an MCP tool");
@@ -2203,11 +2277,7 @@ impl McpToolProvider {
             None
         };
 
-        let traceparent = self
-            .traceparent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let traceparent = self.dispatch_traceparent();
 
         if let Some(interceptor) = &self.interceptor
             && let Some(intercepted) = interceptor
@@ -2974,6 +3044,28 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     use axum::response::IntoResponse;
+
+    #[test]
+    fn mcp_dispatch_and_resource_reads_have_distinct_parents_in_one_trace() {
+        let p = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(vec![])),
+            McpScope::default(),
+            Arc::default(),
+        );
+        let parent = "00-00112233445566778899aabbccddeeff-0123456789abcdef-01";
+        p.set_turn_context(None, Some(parent.into()), None, None);
+        let a = p.dispatch_traceparent().unwrap();
+        let b = p.dispatch_traceparent().unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, parent);
+        assert_eq!(&a[..36], &parent[..36]);
+        let request = serde_json::to_value(p.resource_request("skill://x".into())).unwrap();
+        let read = request["_meta"]["traceparent"].as_str().unwrap();
+        assert_ne!(read, a);
+        assert_eq!(&read[..36], &a[..36]);
+        assert!(read.ends_with("-01"));
+        assert!(child_traceparent(Some("invalid")).is_none());
+    }
 
     #[test]
     fn manifest_tracks_supporting_files_and_stable_order() {

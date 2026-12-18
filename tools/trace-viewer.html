@@ -40,19 +40,44 @@ function display(rows){
   const missing=models.filter(r=>!('gen_ai.usage.input_tokens' in r.fields)).length
   const stats=byId('stats')
   stats.replaceChildren()
-  for(const [label,value] of [['Elapsed',(total/1e6).toFixed(2)+' s'],['Model requests',models.length],['Input tokens',sum('input_tokens')],['Cached input',sum('cache_read.input_tokens')],['Output tokens',sum('output_tokens')]]){
+  const metrics=[['Elapsed',(total/1e6).toFixed(2)+' s'],['Model requests',models.length],['Input tokens',sum('input_tokens')],['Cached input',sum('cache_read.input_tokens')],['Output tokens',sum('output_tokens')]]
+  const costs=models.map(r=>r.fields['molecule.estimated_cost_usd']).filter(Number.isFinite)
+  if(models.length){
+    const estimated=costs.reduce((sum,cost)=>sum+cost,0)
+    metrics.push(['Cache writes',sum('cache_creation.input_tokens')],
+      ['Est. model cost',costs.length===models.length?'$'+estimated.toFixed(6):'Incomplete'],
+      ['Priced requests',costs.length+' / '+models.length])
+  }
+  const routes=rows.filter(r=>r.name==='molecule.skill.route')
+  const loads=rows.filter(r=>r.name==='gen_ai.tool'&&r.fields['gen_ai.tool.name']==='load_skill'&&r.fields['molecule.outcome']==='success')
+  if(routes.length){
+    const durations=routes.map(r=>r.duration_us).sort((a,b)=>a-b)
+    const p95=durations[Math.ceil(durations.length*0.95)-1]/1000
+    const usage=routes.filter(r=>Number.isFinite(r.fields['gen_ai.usage.input_tokens']))
+    const tokens=usage.reduce((n,r)=>n+r.fields['gen_ai.usage.input_tokens'],0)
+    metrics.push(['Skill decisions',routes.length],['Decision p95',p95.toFixed(1)+' ms'],
+      ['Reported decision tokens',usage.length?tokens:'Unknown'],
+      ['Router timeouts',routes.filter(r=>r.fields['molecule.outcome']==='timeout').length])
+  }
+  if(routes.length||loads.length){
+    metrics.push(['Skills loaded',loads.length],['Automatic loads',loads.filter(r=>r.fields['molecule.skill.activation']==='automatic').length])
+  }
+  for(const [label,value] of metrics){
     const item=node('article',label);item.append(node('strong',value.toLocaleString()));stats.append(item)
   }
   byId('status').textContent=rows.length+' spans · '+missing+' model requests without usage · Select a span for details'
   const chart=byId('chart');chart.replaceChildren()
   let selected
   for(const row of rows){
-    const f=row.fields,failed=f['otel.status_code']==='ERROR'||['error','Failed','Canceled','Stuck','Deadline','MaxTurns'].includes(f['molecule.outcome'])
+    const f=row.fields,failed=f['otel.status_code']==='ERROR'||['stream_limit','abandoned','timeout','invalid','error','Failed','Canceled','Stuck','Deadline','MaxTurns'].includes(f['molecule.outcome'])
     const button=node('button',''),track=node('i',''),bar=node('b','')
-    const label=[row.name,f['gen_ai.tool.name']||f['gen_ai.request.model']||f.action||f.decision||f['molecule.agent.path'],failed?'⚠':''].filter(Boolean).join(' · ')
+    const routing=row.name==='molecule.skill.route'
+    const skill=String(f['molecule.skill.id']||'').slice(0,8)
+    const detail=routing?['Skill decision',f['molecule.outcome'],skill]:[row.name,f['gen_ai.tool.name']||f['gen_ai.request.model']||f.action||f.decision||f['molecule.agent.path'],f['molecule.skill.activation'],skill]
+    const label=[...detail,failed?'⚠':''].filter(Boolean).join(' · ')
     bar.style.marginLeft=(row.start_us-start)*100/total+'%'
     bar.style.width=row.duration_us*100/total+'%'
-    bar.style.background=failed?'#bc4039':row.name==='gen_ai.model'?'#425cb0':row.name==='gen_ai.agent'?'#164334':'#23877b'
+    bar.style.background=failed?'#bc4039':routing?'#8056b2':row.name==='gen_ai.model'?'#425cb0':row.name==='gen_ai.agent'?'#164334':'#23877b'
     track.append(bar);button.append(node('span',label),track,node('time',(row.duration_us/1000).toLocaleString(undefined,{maximumFractionDigits:1})+' ms'))
     button.setAttribute('aria-pressed','false')
     button.onclick=()=>{

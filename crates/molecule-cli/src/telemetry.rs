@@ -32,12 +32,20 @@ impl SpanData {
                 | "gen_ai.usage.input_tokens"
                 | "gen_ai.usage.output_tokens"
                 | "gen_ai.usage.cache_read.input_tokens"
+                | "gen_ai.usage.cache_creation.input_tokens"
+                | "molecule.mcp.traceparent"
+                | "molecule.estimated_cost_usd"
                 | "molecule.outcome"
                 | "molecule.first_delta_ms"
                 | "molecule.message_count"
                 | "molecule.tool_count"
                 | "molecule.agent.path"
                 | "molecule.skill.revision"
+                | "molecule.skill.activation"
+                | "molecule.skill.step"
+                | "molecule.skill.confidence"
+                | "molecule.skill.index"
+                | "molecule.skill.id"
                 | "otel.status_code"
                 | "decision"
                 | "action"
@@ -62,6 +70,9 @@ impl Visit for SpanData {
     fn record_str(&mut self, f: &Field, v: &str) {
         self.put(f, json!(v));
     }
+    fn record_f64(&mut self, f: &Field, v: f64) {
+        self.put(f, json!(v));
+    }
     fn record_bool(&mut self, f: &Field, v: bool) {
         self.put(f, json!(v));
     }
@@ -72,6 +83,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Recorder {
         if !matches!(
             attrs.metadata().target(),
             "molecule_host::linker"
+                | "molecule_host::routing"
                 | "molecule_host::run"
                 | "molecule_host::spawn"
                 | "molecule_mcp::client"

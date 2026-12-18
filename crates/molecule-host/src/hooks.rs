@@ -38,6 +38,16 @@ pub trait ModelCompletionStream: Send + Sync {
         None
     }
 
+    /// Override when the wire format permits completions without token counts.
+    fn usage_reported(&self) -> bool {
+        true
+    }
+
+    /// Cache creation tokens included in total input, when reported.
+    fn cache_write_tokens(&self) -> Option<u64> {
+        None
+    }
+
     async fn next_delta(&mut self) -> anyhow::Result<Option<ModelDelta>>;
     async fn finish(&mut self) -> anyhow::Result<Completion>;
 }
@@ -262,6 +272,17 @@ pub trait EventSink: Send + Sync {
     /// Authoritative host usage, once per metered attempt, independent of guest events.
     fn model_usage(&self, _path: &str, _usage: Usage) {}
 
+    fn model_usage_missing(&self, _path: &str) {}
+
+    /// Optional estimate for one billable attempt. None means unpriced.
+    fn estimate_cost(&self, _usage: Usage, _writes: Option<u64>) -> Option<f64> {
+        None
+    }
+
+    fn model_usage_with_cache(&self, path: &str, usage: Usage, _writes: Option<u64>) {
+        self.model_usage(path, usage);
+    }
+
     async fn emit(&self, path: &str, event: Event);
 }
 
@@ -353,6 +374,7 @@ pub struct HostConfig {
     pub registry: Registry,
     pub skills_dir: Option<PathBuf>,
     pub model_provider: Option<Arc<dyn ModelProvider>>,
+    pub skill_router: Option<crate::routing::SkillRouter>,
     pub tool_provider: Option<Arc<dyn ToolProvider>>,
     pub policy_hook: Arc<dyn PolicyHook>,
     pub control_source: Arc<dyn ControlSource>,
@@ -402,6 +424,7 @@ impl HostConfig {
             registry,
             skills_dir: None,
             model_provider: None,
+            skill_router: None,
             tool_provider: None,
             policy_hook: Arc::new(DefaultPolicyHook),
             control_source: Arc::new(EmptyControlSource),
@@ -441,6 +464,11 @@ impl HostConfig {
 
     pub fn model_provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
         self.model_provider = Some(provider);
+        self
+    }
+
+    pub fn skill_router(mut self, router: crate::routing::SkillRouter) -> Self {
+        self.skill_router = Some(router);
         self
     }
 

@@ -274,6 +274,11 @@ pub struct Turn {
 /// Tool boundary. `invoke` returns the observation text; `Err` is an error
 /// observation, not a loop failure.
 pub trait ToolHost {
+    /// Select at most one skill for this step. Activation remains policy gated.
+    fn suggest_skill(&mut self, _input: &str, _history: &[Message], _step: u32) -> Option<String> {
+        None
+    }
+
     fn specs(&self) -> Vec<String>;
     fn is_read_only(&self, name: &str) -> bool;
     fn invoke(&mut self, call: &ToolCall) -> Result<String, String>;
@@ -770,6 +775,64 @@ pub fn run_resumed(
                 read_ledger,
                 seen_agents_md,
             );
+        }
+        // Run once per outer step, before budgeting context. Recovery retries
+        // and schema repairs must not trigger additional routing requests.
+        if !in_repair && let Some(name) = tools.suggest_skill(input, &history, turns_used) {
+            let call = ToolCall {
+                id: format!("auto_skill_{}_{}", history.len(), turns_used),
+                name: "load_skill".into(),
+                args_json: serde_json::json!({"name":name}).to_string(),
+            };
+            let mut gate = Gate {
+                tools,
+                policy,
+                sink,
+                plan: &mut plan,
+                control,
+                inbox: &mut inbox,
+                steers: &mut steers,
+                canceled: &mut canceled,
+            };
+            poll_after_result(&mut gate);
+            if !*gate.canceled
+                && gate.steers.is_empty()
+                && !past_deadline(now_ms(), start, config.bounds.deadline_ms)
+            {
+                let mut results = run_calls(
+                    std::slice::from_ref(&call),
+                    config.plan_enabled,
+                    &mut gate,
+                    &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
+                );
+                if let Some(Some(obs)) = results.pop() {
+                    let call_id = call.id.clone();
+                    history.push(Message::Assistant {
+                        text: String::new(),
+                        reasoning: None,
+                        tool_calls: vec![call],
+                    });
+                    history.push(Message::Observation {
+                        call_id,
+                        output: obs.text,
+                        blocks: obs.blocks,
+                        is_error: obs.is_error,
+                    });
+                }
+            }
+            history.extend(steers.drain(..).map(Message::User));
+            if canceled {
+                let (ledger, seen) = session_extras(tools, compaction.fold_passes);
+                return finish_with_extras(
+                    Status::Canceled,
+                    String::new(),
+                    history,
+                    plan,
+                    &compaction,
+                    ledger,
+                    seen,
+                );
+            }
         }
         ensure_plan_in_history(&mut history, plan.as_deref());
         let bounds = config.bounds;
@@ -1445,7 +1508,13 @@ fn compact_if_needed(
                 return Ok(None);
             }
             let before_idx = crate::compaction::recent_turns_floor(history);
-            let stubbed = crate::compaction::stub_before_index(history, before_idx, offload_dir);
+            let stubbed = crate::compaction::stub_before_index_until(
+                history,
+                before_idx,
+                None,
+                window,
+                offload_dir,
+            );
             if stubbed != *history {
                 *history = stubbed;
                 compaction.stub_passes += 1;

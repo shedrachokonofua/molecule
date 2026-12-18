@@ -110,6 +110,18 @@ struct ForwardingEventSink {
 
 #[async_trait::async_trait]
 impl EventSink for ForwardingEventSink {
+    fn model_usage_missing(&self, path: &str) {
+        self.external.model_usage_missing(path);
+    }
+
+    fn estimate_cost(&self, usage: crate::hooks::Usage, writes: Option<u64>) -> Option<f64> {
+        self.external.estimate_cost(usage, writes)
+    }
+
+    fn model_usage_with_cache(&self, path: &str, usage: crate::hooks::Usage, writes: Option<u64>) {
+        self.external.model_usage_with_cache(path, usage, writes);
+    }
+
     fn model_usage(&self, path: &str, usage: crate::hooks::Usage) {
         self.external.model_usage(path, usage);
     }

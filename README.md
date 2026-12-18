@@ -266,7 +266,11 @@ from connected MCP servers advertising the skills extension. It lists up to
 | `load_skill` | `{"name":"meridian/deploy-guide"}` | Server identity, manifest revision, verified instructions and list of files |
 | `read_skill_file` | `{"name":"meridian/deploy-guide","path":"refs/check.md"}` | The requested text file |
 
-Compaction carries up to four recent skill names forward as reload hints.
+When folding older history, compaction keeps up to four distinct successful
+`load_skill` calls and their results, newest first for budget purposes. These
+remain tool exchanges. The budget is 10% of estimated context bytes, capped
+at 32 KiB. Oversized results and forced eviction leave a reload hint with
+the skill name and SHA-256 revision when available. Failed loads are excluded.
 Reloading goes through the current catalog and policy checks.
 Remote manifests are checked again at load time. If the revision changed,
 start a new run to refresh discovery. Dynamic manifests without digests
@@ -275,6 +279,49 @@ The explicit MCP `materialize` action returns the actual guest path under
 `/remote-skills/<revision>/mcp/<server>/<skill>/` for hosted calls.
 This directory lasts for the run and its dependent jobs. Re-materialize on
 a later run. The local skills directory remains untouched.
+
+### Optional skill routing
+
+The stock agent checks the catalog before acting. Manual `load_skill` works
+without a second model. To evaluate recommendations on a workload approved
+for Gemini, configure these variables in the CLI host environment.
+
+| Setting | Meaning |
+|---|---|
+| `MOLECULE_SKILL_ROUTING` | `off` (default), `shadow` to record recommendations, or `activate` to request one skill before inference |
+| `MOLECULE_DECISIONS_URL` | Full HTTPS URL of the trusted LiteLLM `/v1/decisions` endpoint |
+| `MOLECULE_DECISIONS_KEY` | Host credential scoped to `gemini/gemini-decision-2` |
+| `MOLECULE_TRACE_FILE` | New JSONL file outside the workspace for the local timeline |
+
+**Both enabled modes send data to the configured provider.** Only enable
+them for trusted agents and approved data, including child agents. The stock
+agent includes up to 2 KiB of the latest user message, 1 KiB of recent
+assistant text and the last 1 KiB of each of three recent tool outputs.
+These excerpts may contain source code or sensitive data. They are truncated,
+not redacted. Skill tool responses, structured reasoning and tool arguments
+are excluded. Up to 64 unambiguous inactive names and descriptions are shared.
+Additional skills remain searchable manually. Shadow mode also waits for
+the decision so that its latency is measurable.
+
+The router evaluates the assignment and changed evidence before the next
+model call. It skips schema repairs and overflow retries. A unique top score
+of at least 0.8 can trigger a `load_skill` call through normal policy and
+revision checks. A tie, timeout (500 ms), or provider error leaves selection
+to the agent. The timeout covers scoring only. Policy approval and MCP reads
+can take longer. These defaults are provisional. A recommendation cannot
+change actions already issued in the same batch.
+
+In the trace, compare `molecule.skill.route` with `gen_ai.tool` by agent path
+and `molecule.skill.id` (SHA-256 of the exact catalog name). Selection,
+successful loading and following instructions are distinct events. The
+trace records the first two. Decision input tokens are separate from the
+main model usage and CLI spend limits.
+
+Rust embedders can attach a `molecule_host::routing::SkillRouter` through
+`HostConfig::skill_router`, with a `GeminiDecision` provider or their own
+`DecisionProvider`. Upgrade the host before deploying the new stock agent,
+which imports `molecule:agent/skill-routing@0.1.0` even when routing is off.
+Existing agent components can continue to run without the new import.
 
 ### Inspecting a run
 
@@ -289,15 +336,38 @@ Open [the run inspector](tools/trace-viewer.html) locally in a browser and
 choose that file. It reads closed spans with relative microsecond timestamps,
 parent IDs, model usage, tool and policy timings, and skill revisions where
 available. Some spans overlap. A logical tool interval includes policy and
-waiting. Provider dispatch is a separate span. The viewer sums model usage
-only. A missing provider count can leave totals incomplete.
+waiting. Provider dispatch is a separate span. The viewer sums model spans only. MCP dispatches
+use the active OpenTelemetry context when available and record the outgoing
+`traceparent` for correlation.
 
-The CLI refuses to overwrite a recording. Trace metadata includes model and
-tool identifiers. The separate `-o` trajectory can contain prompts, reasoning,
-arguments and results. Keep both files private. Embedders own their tracing
-subscriber and can implement `EventSink::model_usage` for per-agent usage.
-Implement `ModelCompletionStream::reported_usage` to expose known counts on
-failed streams. Guest usage events do not charge the CLI meter a second time.
+The CLI and viewer estimate model costs from reported usage, including cache
+reads and writes. Separate routing requests are excluded. Missing usage or
+unknown prices make the total incomplete (`null` in CLI JSON). A cost limit
+requires known prices and cannot account for unreported tokens. Built-in
+rates cover selected exact model IDs at standard
+[Anthropic](https://platform.claude.com/docs/en/about-claude/pricing)
+and [OpenAI](https://developers.openai.com/api/docs/pricing/) rates, assuming
+five-minute Anthropic cache writes. Configure custom rates for aliases,
+other cache durations, or special pricing. Explicit input pricing also sets
+both cache rates unless overridden. Zero is a valid price.
+
+The CLI refuses to overwrite a trace. Traces contain metadata such as model
+and tool identifiers. Trajectories can include prompts, reasoning, arguments
+and results. Keep both files private. JSON events and trajectories include
+streaming deltas with message and block IDs. With `-o FILE` or automatic
+trajectory saving, the CLI journals events alongside the destination as
+`FILE.<random>.partial.jsonl`. It removes the journal after atomically saving
+the final trajectory. After interruption, recover complete JSON lines and
+discard any torn last line. Without a journal, chat retains at most 4,096
+events or 8 MiB of serialized events for `/save` and marks truncation.
+
+Embedders own their tracing subscriber. Use `EventSink::model_usage_with_cache`
+and `estimate_cost` for detailed accounting. Model streams can implement
+`reported_usage`, `usage_reported` and `cache_write_tokens` to distinguish
+missing counts from zero and preserve usage on failure. Guest usage events
+do not charge the CLI meter a second time. Rust callers should handle
+optional costs in `UsageSnapshot` and `CostTracker::cost_usd()` and the
+fallible optional rates from `pricing_for_model(&model)`.
 
 ## Reference
 
@@ -347,6 +417,8 @@ api_key_env = "ANTHROPIC_API_KEY"
 # Optional USD prices per 1M tokens, used by --cost-limit and /usage:
 # input_cost_per_mtok = 3.0
 # output_cost_per_mtok = 15.0
+# cached_input_cost_per_mtok = 0.30
+# cache_write_cost_per_mtok = 3.75
 
 [agent]
 mode = "confirm"

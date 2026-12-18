@@ -25,6 +25,8 @@ pub struct ModelConfig {
     pub input_cost_per_mtok: Option<f64>,
     /// Optional cost override in USD per 1M output tokens.
     pub output_cost_per_mtok: Option<f64>,
+    pub cached_input_cost_per_mtok: Option<f64>,
+    pub cache_write_cost_per_mtok: Option<f64>,
 }
 
 /// Subagent limits from the `[subagents]` table: how deep children may nest and
@@ -235,6 +237,8 @@ struct ModelFile {
     api_key_command: Option<String>,
     input_cost_per_mtok: Option<f64>,
     output_cost_per_mtok: Option<f64>,
+    cached_input_cost_per_mtok: Option<f64>,
+    cache_write_cost_per_mtok: Option<f64>,
 }
 
 /// The `[subagents]` table of the config file; every field optional.
@@ -411,6 +415,8 @@ impl ModelConfig {
                 api_key_command: file.model.api_key_command,
                 input_cost_per_mtok: file.model.input_cost_per_mtok,
                 output_cost_per_mtok: file.model.output_cost_per_mtok,
+                cached_input_cost_per_mtok: file.model.cached_input_cost_per_mtok,
+                cache_write_cost_per_mtok: file.model.cache_write_cost_per_mtok,
             })
             .unwrap_or_default())
     }
@@ -854,30 +860,82 @@ impl ExtraMounts {
     }
 }
 
-/// Returns `(input_usd_per_mtok, output_usd_per_mtok)` for cost estimation.
-/// Explicit config overrides take precedence; otherwise falls back to standard
-/// list prices for well-known model families (or `(0.0, 0.0)` when unknown).
-pub fn pricing_for_model(
-    model_name: Option<&str>,
-    input_override: Option<f64>,
-    output_override: Option<f64>,
-) -> (f64, f64) {
-    let default = match model_name.map(str::to_ascii_lowercase).as_deref() {
-        Some(m) if m.contains("claude") && m.contains("opus") => (15.0, 75.0),
-        Some(m) if m.contains("claude") && m.contains("sonnet") => (3.0, 15.0),
-        Some(m) if m.contains("claude") && m.contains("haiku") => (0.8, 4.0),
-        Some(m) if m.contains("gpt-5") => (1.25, 10.0),
-        Some(m) if m.contains("gpt-4.1-mini") || m.contains("gpt-4o-mini") => (0.15, 0.6),
-        Some(m) if m.contains("gpt-4.1") || m.contains("gpt-4o") => (2.5, 10.0),
-        Some(m) if m.contains("o3-mini") || m.contains("o4-mini") => (1.1, 4.4),
-        Some(m) if m.contains("gemini") && m.contains("flash") => (0.15, 0.6),
-        Some(m) if m.contains("gemini") && m.contains("pro") => (1.25, 10.0),
-        _ => (0.0, 0.0),
+/// USD per million tokens. Match exact IDs so e.g. mini never inherits
+/// flagship prices. Provider proxies with their own prices should override.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rates {
+    pub input: f64,
+    pub output: f64,
+    pub cached: f64,
+    pub write: f64,
+}
+
+impl Rates {
+    pub fn cost(self, input: u64, output: u64, cached: u64, writes: u64) -> f64 {
+        let ordinary = input.saturating_sub(cached).saturating_sub(writes);
+        (ordinary as f64 * self.input
+            + cached as f64 * self.cached
+            + writes as f64 * self.write
+            + output as f64 * self.output)
+            / 1_000_000.
+    }
+}
+
+pub fn pricing_for_model(model: &ModelConfig) -> anyhow::Result<Option<Rates>> {
+    let id = model.name.as_deref().unwrap_or_default();
+    let id = match id.split_once('/') {
+        Some(("openai", name)) if !name.starts_with("claude-") => name,
+        Some(("anthropic", name)) if name.starts_with("claude-") => name,
+        _ => id,
     };
-    (
-        input_override.unwrap_or(default.0),
-        output_override.unwrap_or(default.1),
-    )
+    let defaults = match id {
+        "claude-sonnet-4-5" | "claude-sonnet-4-5-20250929" => Some((3., 15., 0.30, 3.75)),
+        "claude-haiku-4-5" | "claude-haiku-4-5-20251001" => Some((1., 5., 0.10, 1.25)),
+        "claude-opus-4-5" | "claude-opus-4-5-20251101" => Some((5., 25., 0.50, 6.25)),
+        "gpt-5" => Some((1.25, 10., 0.125, 1.25)),
+        "gpt-5-mini" => Some((0.25, 2., 0.025, 0.25)),
+        "gpt-4.1" => Some((2., 8., 0.5, 2.)),
+        "gpt-4.1-mini" => Some((0.4, 1.6, 0.1, 0.4)),
+        "gpt-4o" => Some((2.5, 10., 1.25, 2.5)),
+        "gpt-4o-mini" => Some((0.15, 0.6, 0.075, 0.15)),
+        "o3-mini" | "o4-mini" => Some((1.1, 4.4, 0.55, 1.1)),
+        _ => None,
+    };
+    for rate in [
+        model.input_cost_per_mtok,
+        model.output_cost_per_mtok,
+        model.cached_input_cost_per_mtok,
+        model.cache_write_cost_per_mtok,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        anyhow::ensure!(
+            rate.is_finite() && rate >= 0.0,
+            "rates must be finite and nonnegative"
+        );
+    }
+    let Some(input) = model.input_cost_per_mtok.or(defaults.map(|d| d.0)) else {
+        return Ok(None);
+    };
+    let Some(output) = model.output_cost_per_mtok.or(defaults.map(|d| d.1)) else {
+        return Ok(None);
+    };
+    // An explicit input price also replaces the default cache schedule.
+    Ok(Some(Rates {
+        input,
+        output,
+        cached: model
+            .cached_input_cost_per_mtok
+            .or(model.input_cost_per_mtok)
+            .or(defaults.map(|d| d.2))
+            .unwrap_or(input),
+        write: model
+            .cache_write_cost_per_mtok
+            .or(model.input_cost_per_mtok)
+            .or(defaults.map(|d| d.3))
+            .unwrap_or(input),
+    }))
 }
 
 fn read_file(path: Option<&Path>) -> anyhow::Result<Option<ConfigFile>> {
@@ -1183,6 +1241,22 @@ tools = ["search_*", "get_doc"]
     }
 
     #[test]
+    fn unknown_rates_are_distinct_from_free_and_alias_substrings() {
+        let mut cfg = ModelConfig {
+            name: Some("provider/gpt-5-mini-private".into()),
+            ..Default::default()
+        };
+        assert_eq!(pricing_for_model(&cfg).unwrap(), None);
+        cfg.name = Some("openai/gpt-5-mini".into());
+        assert_eq!(pricing_for_model(&cfg).unwrap().unwrap().input, 0.25);
+        cfg.input_cost_per_mtok = Some(0.);
+        cfg.output_cost_per_mtok = Some(0.);
+        assert_eq!(pricing_for_model(&cfg).unwrap().unwrap().cached, 0.);
+        cfg.cache_write_cost_per_mtok = Some(-1.);
+        assert!(pricing_for_model(&cfg).is_err());
+    }
+
+    #[test]
     fn test_agent_limits_http_and_mounts_config() {
         let dir = tempfile::tempdir().expect("tempdir");
         let var = "MOLECULE_TEST_HTTP_ROUTE_KEY";
@@ -1226,14 +1300,8 @@ mode = "ro"
 "#,
         );
         let model = ModelConfig::load(Some(&path)).unwrap();
-        assert_eq!(
-            pricing_for_model(
-                model.name.as_deref(),
-                model.input_cost_per_mtok,
-                model.output_cost_per_mtok
-            ),
-            (3.5, 15.0)
-        );
+        let rates = pricing_for_model(&model).unwrap().unwrap();
+        assert_eq!((rates.input, rates.output), (3.5, 15.0));
 
         let agent = AgentSettings::load(Some(&path)).unwrap();
         assert_eq!(agent.mode, Some(RunMode::Confirm));

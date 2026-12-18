@@ -64,6 +64,7 @@ impl ExtraMount {
 
     fn downgraded_to_read_only(&self) -> Self {
         Self {
+            remote_root: self.remote_root.clone(),
             guest_path: self.guest_path.clone(),
             host_path: self.host_path.clone(),
             mode: WorkspaceMode::ReadOnly,

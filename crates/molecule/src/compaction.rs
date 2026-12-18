@@ -231,7 +231,7 @@ pub fn stub_middle_with_offload(
     offload_dir: Option<&Path>,
 ) -> Vec<Message> {
     let start = recent_start(history, window);
-    stub_before_index(history, start, offload_dir)
+    stub_before_index_until(history, start, None, window, offload_dir)
 }
 
 /// Stubs/offloads bulky observations before `before_idx`.
@@ -240,7 +240,7 @@ pub(crate) fn stub_before_index(
     before_idx: usize,
     offload_dir: Option<&Path>,
 ) -> Vec<Message> {
-    stub_before_index_until(history, before_idx, None, offload_dir)
+    stub_before_index_until(history, before_idx, None, 0, offload_dir)
 }
 
 /// Hysteresis stubbing helper: stubs oldest bulky observations before
@@ -258,7 +258,13 @@ pub fn stub_to_target(
     if tokens_to_shed == 0 {
         return history.to_vec();
     }
-    stub_before_index_until(history, before_idx, Some(tokens_to_shed), offload_dir)
+    stub_before_index_until(
+        history,
+        before_idx,
+        Some(tokens_to_shed),
+        window,
+        offload_dir,
+    )
 }
 
 fn stub_one_observation(
@@ -300,12 +306,15 @@ fn stub_one_observation(
     }
 }
 
-fn stub_before_index_until(
+pub(crate) fn stub_before_index_until(
     history: &[Message],
     before_idx: usize,
     tokens_to_shed: Option<u64>,
+    window: u32,
     offload_dir: Option<&Path>,
 ) -> Vec<Message> {
+    let skills = recent_skills(history, before_idx, window);
+    let mut loads = std::collections::HashMap::new();
     let mut shed_bytes: usize = 0;
     let target_shed_bytes =
         tokens_to_shed.map(|t| usize::try_from(t.saturating_mul(4)).unwrap_or(usize::MAX));
@@ -319,6 +328,13 @@ fn stub_before_index_until(
                 return message.clone();
             }
             match message {
+                Message::Assistant { tool_calls, .. } => {
+                    loads.clear();
+                    for call in tool_calls.iter().filter(|c| c.name == "load_skill") {
+                        loads.insert(&call.id, &call.args_json);
+                    }
+                    message.clone()
+                }
                 Message::Observation {
                     call_id,
                     output,
@@ -329,7 +345,42 @@ fn stub_before_index_until(
                         || !blocks.is_empty()) =>
                 {
                     let old_bytes = message_bytes(message);
-                    let stubbed = stub_one_observation(call_id, output, *is_error, offload_dir);
+                    if skills
+                        .iter()
+                        .any(|s| s.pair.is_some_and(|(idx, _)| idx == i))
+                    {
+                        return message.clone();
+                    }
+                    let stubbed = if !*is_error
+                        && let Some(args) = loads.remove(call_id)
+                        && let Ok(args) = serde_json::from_str::<serde_json::Value>(args)
+                        && let Some(name) = args["name"].as_str().filter(|n| n.len() <= 128)
+                    {
+                        let revision = serde_json::from_str::<serde_json::Value>(output)
+                            .ok()
+                            .and_then(|v| {
+                                v["revision"]
+                                    .as_str()
+                                    .filter(|s| valid_revision(s))
+                                    .map(str::to_owned)
+                            });
+                        let reference = SkillRef {
+                            name: name.to_owned(),
+                            revision,
+                        };
+                        let note = format!("{SKILL_STUB}{}", serde_json::json!(reference));
+                        if note.len() >= output.len() {
+                            return message.clone();
+                        }
+                        Message::Observation {
+                            call_id: call_id.clone(),
+                            output: note,
+                            blocks: Vec::new(),
+                            is_error: false,
+                        }
+                    } else {
+                        stub_one_observation(call_id, output, *is_error, offload_dir)
+                    };
                     let new_bytes = message_bytes(&stubbed);
                     shed_bytes = shed_bytes.saturating_add(old_bytes.saturating_sub(new_bytes));
                     stubbed
@@ -400,61 +451,122 @@ pub fn evict_images_chunked(history: &[Message], budget: usize, chunk: usize) ->
         .collect()
 }
 
-/// Preserve references only. Reloading the content goes through the current
-/// catalog, permissions and revision checks. Never promote a tool body to a nudge.
+/// Keep only real tool results, never instructions copied from a summary.
+/// Evicted bodies retain a small reference for a fresh, policy-checked load.
 const SKILL_RELOAD: &str = "Previously loaded skills (use load_skill if still relevant): ";
+const SKILL_STUB: &str =
+    "[output elided to save context] Reload with load_skill before relying on this skill: ";
 
-fn skill_reload_note(history: &[Message]) -> String {
-    let mut recent = Vec::<String>::new();
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct SkillRef {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+}
+
+struct SkillHistory<'a> {
+    reference: SkillRef,
+    pair: Option<(usize, &'a crate::react::ToolCall)>,
+}
+
+fn valid_revision(s: &str) -> bool {
+    s.strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn recent_skills(history: &[Message], before: usize, window: u32) -> Vec<SkillHistory<'_>> {
+    let mut recent = Vec::<SkillHistory>::new();
     let mut calls = std::collections::HashMap::new();
-    for message in history {
+    for (idx, message) in history.iter().enumerate() {
         match message {
             Message::Nudge(text) if text.starts_with("Summary of earlier work: ") => {
                 if let Some(raw) = text
                     .lines()
                     .last()
                     .and_then(|s| s.strip_prefix(SKILL_RELOAD))
-                    && let Ok(names) = serde_json::from_str::<Vec<String>>(raw)
+                    && let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(raw)
                 {
-                    recent = names;
+                    for item in items.into_iter().rev().take(4).rev() {
+                        // Accept name-only hints from older sessions too.
+                        let Some(name) = item
+                            .as_str()
+                            .or_else(|| item["name"].as_str())
+                            .filter(|s| s.len() <= 128)
+                        else {
+                            continue;
+                        };
+                        let revision = item["revision"]
+                            .as_str()
+                            .filter(|s| valid_revision(s))
+                            .map(str::to_owned);
+                        recent.push(SkillHistory {
+                            reference: SkillRef {
+                                name: name.to_owned(),
+                                revision,
+                            },
+                            pair: None,
+                        });
+                    }
                 }
             }
             Message::Assistant { tool_calls, .. } => {
                 calls.clear();
                 for call in tool_calls.iter().filter(|c| c.name == "load_skill") {
-                    calls.insert(&call.id, &call.args_json);
+                    calls.insert(&call.id, call);
                 }
             }
             Message::Observation {
                 call_id,
+                output,
                 is_error: false,
                 ..
             } => {
-                if let Some(args) = calls.remove(call_id)
-                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(args)
-                    && let Some(name) = v["name"].as_str().filter(|n| n.len() <= 128)
-                {
-                    recent.retain(|s| s != name);
-                    recent.push(name.to_owned());
+                let Some(call) = calls.remove(call_id) else {
+                    continue;
+                };
+                let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.args_json) else {
+                    continue;
+                };
+                let Some(name) = args["name"].as_str().filter(|n| n.len() <= 128) else {
+                    continue;
+                };
+                recent.retain(|s| s.reference.name != name);
+                if idx >= before {
+                    continue;
                 }
+                let payload = serde_json::from_str::<serde_json::Value>(
+                    output.strip_prefix(SKILL_STUB).unwrap_or(output),
+                )
+                .unwrap_or_default();
+                let revision = payload["revision"]
+                    .as_str()
+                    .filter(|s| valid_revision(s))
+                    .map(str::to_owned);
+                recent.push(SkillHistory {
+                    reference: SkillRef {
+                        name: name.to_owned(),
+                        revision,
+                    },
+                    pair: payload["skillMd"].is_string().then_some((idx, call)),
+                });
             }
             _ => {}
         }
     }
-    let names: Vec<_> = recent
-        .into_iter()
-        .rev()
-        .filter(|s| s.len() <= 128)
-        .take(4)
-        .collect();
-    if names.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n{SKILL_RELOAD}{}",
-            serde_json::json!(names.into_iter().rev().collect::<Vec<_>>())
-        )
+    recent.drain(..recent.len().saturating_sub(4));
+    // At most 10% of estimated context bytes, with an absolute ceiling.
+    let mut remaining = ((window as usize / 10) * 4).min(32768);
+    for skill in recent.iter_mut().rev() {
+        if let Some((idx, call)) = skill.pair {
+            let size = message_bytes(&history[idx]) + call.args_json.len() + call.id.len() + 64;
+            if size > remaining {
+                skill.pair = None;
+            } else {
+                remaining -= size;
+            }
+        }
     }
+    recent
 }
 
 /// Replaces the middle of the history with one summary note. The task (and any
@@ -468,10 +580,28 @@ pub fn fold_middle(history: &[Message], summary: &str, window: u32) -> Vec<Messa
     let mut folded = Vec::with_capacity(history.len());
     folded.extend(history[..pinned].iter().cloned());
     if start > pinned {
-        folded.push(Message::Nudge(format!(
-            "Summary of earlier work: {summary}{}",
-            skill_reload_note(&history[pinned..start])
-        )));
+        let skills = recent_skills(history, start, window);
+        let references: Vec<_> = skills
+            .iter()
+            .filter(|s| s.pair.is_none())
+            .map(|s| &s.reference)
+            .collect();
+        let mut note = format!("Summary of earlier work: {summary}");
+        if !references.is_empty() {
+            note.push_str(&format!(
+                "\n{SKILL_RELOAD}{}",
+                serde_json::json!(references)
+            ));
+        }
+        folded.push(Message::Nudge(note));
+        for (idx, call) in skills.into_iter().filter_map(|s| s.pair) {
+            folded.push(Message::Assistant {
+                text: String::new(),
+                reasoning: None,
+                tool_calls: vec![call.clone()],
+            });
+            folded.push(history[idx].clone());
+        }
     }
     folded.extend(history[start..].iter().cloned());
     folded
@@ -914,6 +1044,79 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, vec!["c0", "c1", "tail-a", "tail-b"]);
+    }
+
+    #[test]
+    fn skill_pairs_survive_stubs_and_repeated_folds_without_replaying_other_calls() {
+        let revision = format!("sha256:{}", "a".repeat(64));
+        let mut calls = assistant_calls(&["load", "other"]);
+        if let Message::Assistant {
+            tool_calls,
+            reasoning,
+            ..
+        } = &mut calls
+        {
+            tool_calls[0].name = "load_skill".into();
+            tool_calls[0].args_json = r#"{"name":"team/testing"}"#.into();
+            *reasoning = Some("private reasoning".into());
+        }
+        let body = serde_json::json!({"revision":revision,"skillMd":"test the public contract"})
+            .to_string();
+        let mut history = vec![
+            Message::User("task".into()),
+            calls,
+            observation("load", &body),
+            observation("other", "unrelated output"),
+        ];
+        let tail = |history: &mut Vec<Message>| {
+            for i in 0..MIN_RECENT_TURNS {
+                let id = format!("tail-{i}");
+                history.push(assistant(&id));
+                history.push(observation(&id, &"x".repeat(2000)));
+            }
+        };
+        tail(&mut history);
+        let mut folded = stub_middle(&history, 2000);
+        assert_eq!(folded[2], history[2]);
+        for _ in 0..2 {
+            folded = fold_middle(&folded, "summary", 2000);
+            let Message::Assistant {
+                tool_calls,
+                reasoning,
+                ..
+            } = &folded[2]
+            else {
+                panic!("load call lost")
+            };
+            assert!(reasoning.is_none());
+            assert_eq!(tool_calls.len(), 1);
+            assert_eq!(tool_calls[0].id, "load");
+            assert_eq!(folded[3], history[2]);
+            assert_eq!(
+                folded
+                    .iter()
+                    .filter(|m| matches!(m,Message::Observation{call_id,..} if call_id=="load"))
+                    .count(),
+                1
+            );
+            tail(&mut folded);
+        }
+        history[2] = observation(
+            "load",
+            &serde_json::json!({"revision":revision,"skillMd":"private".repeat(1000)}).to_string(),
+        );
+        let stub = stub_middle(&history, 2000);
+        let Message::Observation { output, .. } = &stub[2] else {
+            panic!()
+        };
+        assert!(output.contains(&revision) && !output.contains("private"));
+        let folded = fold_middle(&stub, "summary", 2000);
+        let Message::Nudge(note) = &folded[1] else {
+            panic!()
+        };
+        assert!(
+            note.contains(&revision) && note.contains("team/testing") && !note.contains("private")
+        );
     }
 
     #[test]

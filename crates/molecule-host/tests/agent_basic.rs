@@ -1111,3 +1111,79 @@ async fn shell_off_skill_activation_is_progressive() -> anyhow::Result<()> {
     assert!(seen(2, "private-fixture-content"));
     Ok(())
 }
+
+#[tokio::test]
+async fn skill_router_uses_new_evidence_before_next_inference() -> anyhow::Result<()> {
+    use molecule_host::routing::{Candidate, DecisionProvider, Mode, Scores, SkillRouter};
+    struct Router;
+    #[async_trait::async_trait]
+    impl DecisionProvider for Router {
+        fn model(&self) -> &str {
+            "fixture"
+        }
+        async fn score(&self, context: &str, candidates: &[Candidate]) -> anyhow::Result<Scores> {
+            assert!(!context.contains("private instructions"));
+            let target = if context.contains("two writers") {
+                "transactions"
+            } else {
+                "debug"
+            };
+            if target == "transactions" {
+                assert_eq!(candidates.len(), 1);
+            }
+            Ok(Scores {
+                probabilities: candidates
+                    .iter()
+                    .map(|s| if s.name == target { 0.99 } else { 0.0 })
+                    .collect(),
+                input_tokens: Some(12),
+            })
+        }
+    }
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let work = tempfile::tempdir()?;
+    std::fs::write(work.path().join("log"), "two writers")?;
+    let skills = tempfile::tempdir()?;
+    for name in ["debug", "transactions"] {
+        let dir = skills.path().join(name);
+        std::fs::create_dir(&dir)?;
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: {name} workflow\n---\n{name} private instructions"
+            ),
+        )?;
+    }
+    let model = ScriptedModel::new(vec![
+        call_turn("read_file", r#"{"path":"log"}"#),
+        text_turn("done"),
+    ]);
+    let host = host_with(model.clone())?;
+    let config = host
+        .config()
+        .clone()
+        .skill_router(SkillRouter::new(Arc::new(Router), Mode::Activate));
+    let mut req = request("fix duplicate writes", ActionSpace::Tools);
+    req.config.shell_enabled = false;
+    let workspace = workspace_in(work.path()).with_skills_dir(Some(skills.path().to_owned()));
+    Host::new(config)
+        .run_agent(&bytes, workspace, req)
+        .join()
+        .await?;
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let seen = |i: usize, needle: &str| {
+        requests[i]
+            .messages
+            .iter()
+            .filter(|m| m.content.contains(needle))
+            .count()
+    };
+    assert_eq!(seen(0, "debug private instructions"), 1);
+    assert_eq!(seen(0, "transactions private instructions"), 0);
+    assert_eq!(seen(1, "debug private instructions"), 1);
+    assert_eq!(seen(1, "transactions private instructions"), 1);
+    Ok(())
+}

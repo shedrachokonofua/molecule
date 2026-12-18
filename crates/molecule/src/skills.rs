@@ -84,7 +84,7 @@ pub fn catalog_block(skills: &[Skill]) -> String {
         })
         .collect();
     format!(
-        "Available skills (use load_skill with the listed name when relevant):\n{}",
+        "Available skills (check before acting; use load_skill with the exact name for applicable procedures, even for familiar tasks. Follow loaded guidance within your instructions. Reload if instructions were pruned):\n{}",
         lines.join("\n")
     )
 }
@@ -249,9 +249,184 @@ impl Catalog {
     }
 }
 
+/// Per-run state. No skill bodies or reasoning are retained here.
+#[derive(Default)]
+pub struct Routing {
+    last_evidence: Option<String>,
+}
+
+impl Routing {
+    pub fn select(
+        &mut self,
+        catalog: &Catalog,
+        input: &str,
+        history: &[crate::react::Message],
+        decide: impl FnOnce(&str, &[Skill]) -> Option<usize>,
+    ) -> Option<String> {
+        use crate::react::Message;
+        let mut active = std::collections::HashSet::new();
+        let mut calls = std::collections::HashMap::new();
+        let mut task = input;
+        let mut progress = "";
+        let mut observations = std::collections::VecDeque::new();
+        for message in history {
+            match message {
+                Message::User(text) => {
+                    task = text;
+                    progress = "";
+                    observations.clear();
+                }
+                Message::Assistant {
+                    text, tool_calls, ..
+                } => {
+                    calls.clear();
+                    calls.extend(tool_calls.iter().map(|c| (&c.id, c)));
+                    if !text.is_empty() {
+                        progress = text;
+                    }
+                }
+                Message::Observation {
+                    call_id,
+                    output,
+                    is_error,
+                    ..
+                } => {
+                    let Some(call) = calls.get(call_id) else {
+                        continue;
+                    };
+                    match call.name.as_str() {
+                        "load_skill" => {
+                            if !*is_error
+                                && let Ok(body) = serde_json::from_str::<Value>(output)
+                                && body["skillMd"].is_string()
+                                && let Ok(args) = serde_json::from_str::<Value>(&call.args_json)
+                                && let Some(name) = args["name"].as_str()
+                            {
+                                active.insert(name.to_owned());
+                            }
+                        }
+                        "search_skills" | "read_skill_file" => {}
+                        name if name.starts_with("mcp__") && name.ends_with("__mcp_skills") => {}
+                        _ => {
+                            if observations.len() == 3 {
+                                observations.pop_front();
+                            }
+                            observations.push_back((&call.name, *is_error, output));
+                        }
+                    }
+                }
+                Message::Nudge(_) => {}
+            }
+        }
+        let mut context = task[..task.floor_char_boundary(2048)].to_owned();
+        if !progress.is_empty() {
+            context.push_str("\nLatest progress: ");
+            context.push_str(
+                &progress[progress.ceil_char_boundary(progress.len().saturating_sub(1024))..],
+            );
+        }
+        for (name, is_error, output) in observations {
+            let snippet = &output[output.ceil_char_boundary(output.len().saturating_sub(1024))..];
+            let name = &name[..name.floor_char_boundary(128)];
+            context.push_str(&format!("\n{name} (error={is_error}): {snippet}"));
+        }
+        let digest = revision(context.as_bytes());
+        if self.last_evidence.as_ref() == Some(&digest) {
+            return None;
+        }
+        self.last_evidence = Some(digest);
+        let mut counts = std::collections::BTreeMap::new();
+        for (s, _) in &catalog.entries {
+            *counts.entry(&s.name).or_insert(0usize) += 1;
+        }
+        let mut candidates: Vec<_> = catalog
+            .entries
+            .iter()
+            .filter(|(s, _)| {
+                s.name.len() <= 128 && counts[&s.name] == 1 && !active.contains(&s.name)
+            })
+            .map(|(s, _)| Skill {
+                name: s.name.clone(),
+                description: s.description[..s.description.floor_char_boundary(1024)]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            })
+            .collect();
+        candidates.sort_by(|a, b| a.name.cmp(&b.name));
+        candidates.truncate(64);
+        if candidates.is_empty() {
+            return None;
+        }
+        let index = decide(&context, &candidates)?;
+        candidates.get(index).map(|s| s.name.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_evidence_routes_without_sending_skill_bodies_or_reasoning() {
+        use crate::react::{Message, ToolCall};
+        let mut catalog = Catalog::default();
+        for name in ["debug", "test"] {
+            catalog.extend_remote("mcp",&[json!({"name":name,"server":"team","description":"workflow","revision":"v1","uri":"skill://test"})]);
+        }
+        let mut routing = Routing::default();
+        let mut history = vec![Message::User("task".into())];
+        assert_eq!(
+            routing
+                .select(&catalog, "task", &history, |_, _| Some(0))
+                .as_deref(),
+            Some("team/debug")
+        );
+        assert!(
+            routing
+                .select(&catalog, "task", &history, |_, _| panic!("duplicate"))
+                .is_none()
+        );
+        let call = |id: &str, name: &str| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            args_json: json!({"name":"team/debug"}).to_string(),
+        };
+        history.push(Message::Assistant {
+            text: "progress".into(),
+            reasoning: Some("private".into()),
+            tool_calls: vec![call("a", "load_skill"), call("b", "read_file")],
+        });
+        let observation = |id: &str, output: String| Message::Observation {
+            call_id: id.into(),
+            output,
+            blocks: vec![],
+            is_error: false,
+        };
+        history.push(observation("a", json!({"skillMd":"private"}).to_string()));
+        history.push(observation(
+            "b",
+            format!("{}fresh evidence", "界".repeat(2048)),
+        ));
+        let selected = routing.select(&catalog, "task", &history, |context, skills| {
+            assert!(context.contains("fresh evidence"));
+            assert!(!context.contains("private"));
+            assert_eq!(skills.len(), 1);
+            Some(0)
+        });
+        assert_eq!(selected.as_deref(), Some("team/test"));
+        history[2] = observation("a", "pruned".into());
+        history.push(Message::User("new task".into()));
+        assert!(
+            routing
+                .select(&catalog, "task", &history, |context, skills| {
+                    assert_eq!(context, "new task");
+                    assert_eq!(skills.len(), 2);
+                    Some(99)
+                })
+                .is_none()
+        );
+    }
 
     #[test]
     fn load_without_shell_and_read_supporting_files() {

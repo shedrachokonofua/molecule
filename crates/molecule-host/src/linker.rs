@@ -31,11 +31,28 @@ const MAX_POLICY_PERMITS: usize = 64;
 static HOST_TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TracedModelStream {
+    owner: std::sync::Weak<RunState>,
+    finalized: bool,
     first_error: Option<anyhow::Error>,
     started: Instant,
     first_delta: bool,
     stream: Box<dyn ModelCompletionStream>,
     span: tracing::Span,
+}
+
+impl Drop for TracedModelStream {
+    fn drop(&mut self) {
+        if !self.finalized {
+            self.span.record("molecule.outcome", "abandoned");
+            if let Some(state) = self.owner.upgrade() {
+                state.finish_usage(
+                    &self.span,
+                    self.stream.reported_usage(),
+                    self.stream.cache_write_tokens(),
+                );
+            }
+        }
+    }
 }
 
 /// Internal storage for host-managed resources in a run.
@@ -123,6 +140,7 @@ pub struct RunState {
     pub limits: Limits,
     pub event_path: String,
     pub model_provider: Option<Arc<dyn ModelProvider>>,
+    pub skill_router: Option<crate::routing::SkillRouter>,
     pub tool_provider: Option<Arc<dyn ToolProvider>>,
     pub policy_hook: Arc<dyn PolicyHook>,
     pub control_source: Arc<dyn ControlSource>,
@@ -195,6 +213,7 @@ impl RunState {
             limits,
             event_path: event_path.into(),
             model_provider: None,
+            skill_router: None,
             tool_provider: None,
             policy_hook: Arc::new(DefaultPolicyHook),
             control_source: Arc::new(EmptyControlSource),
@@ -263,6 +282,7 @@ impl RunState {
             limits: config.limits,
             event_path: event_path.into(),
             model_provider: config.model_provider.clone(),
+            skill_router: config.skill_router.clone(),
             tool_provider: config.tool_provider.clone(),
             policy_hook: config.policy_hook.clone(),
             control_source: config.control_source.clone(),
@@ -319,6 +339,7 @@ impl RunState {
     ) -> Self {
         let mut child = Self::new(workspace, self.registry.clone(), self.limits, event_path);
         child.model_provider = self.model_provider.clone();
+        child.skill_router = self.skill_router.clone();
         child.tool_provider = self.tool_provider.clone();
         child.policy_hook = self.policy_hook.clone();
         child.control_source = self.control_source.clone();
@@ -450,9 +471,28 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
                     gen_ai.tool.call.id = %call.id,
                     molecule.agent.path=%self.event_path,
                     molecule.outcome=tracing::field::Empty,
+                    molecule.skill.id=tracing::field::Empty,
+                    molecule.skill.activation=tracing::field::Empty,
                     molecule.skill.revision=tracing::field::Empty,
                     otel.status_code=tracing::field::Empty,
                 );
+                if call.name == "load_skill" {
+                    use sha2::{Digest, Sha256};
+                    if let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.args_json)
+                        && let Some(name) = args["name"].as_str()
+                    {
+                        let id = Sha256::digest(name.as_bytes());
+                        span.record("molecule.skill.id", format!("{id:x}"));
+                    }
+                    span.record(
+                        "molecule.skill.activation",
+                        if call.id.starts_with("auto_skill_") {
+                            "automatic"
+                        } else {
+                            "manual"
+                        },
+                    );
+                }
                 self.resources.lock().await.tool_spans.push((
                     call.id.clone(),
                     call.name.clone(),
@@ -990,7 +1030,22 @@ fn provider_model_error(error: anyhow::Error) -> bindings::molecule::model::chat
 }
 
 impl RunState {
-    fn account_usage(&self, span: &tracing::Span, usage: crate::hooks::Usage) {
+    fn finish_usage(
+        &self,
+        span: &tracing::Span,
+        usage: Option<crate::hooks::Usage>,
+        writes: Option<u64>,
+    ) {
+        let Some(usage) = usage else {
+            self.event_sink.model_usage_missing(&self.event_path);
+            return;
+        };
+        if let Some(cost) = self.event_sink.estimate_cost(usage, writes) {
+            span.record("molecule.estimated_cost_usd", cost);
+        }
+        if let Some(n) = writes {
+            span.record("gen_ai.usage.cache_creation.input_tokens", n);
+        }
         span.record("gen_ai.usage.input_tokens", usage.input_tokens);
         span.record("gen_ai.usage.output_tokens", usage.output_tokens);
         if let Some(n) = usage.cached_input_tokens {
@@ -999,7 +1054,8 @@ impl RunState {
         for total in std::iter::once(&self.usage).chain(&self.usage_ancestors) {
             crate::spawn::add_usage(&mut total.lock().expect("usage lock"), &usage);
         }
-        self.event_sink.model_usage(&self.event_path, usage);
+        self.event_sink
+            .model_usage_with_cache(&self.event_path, usage, writes);
     }
 }
 
@@ -1068,6 +1124,7 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         let usage = result
             .as_ref()
             .ok()
+            .filter(|_| guard.stream.usage_reported())
             .map(|c| c.usage)
             .or_else(|| guard.stream.reported_usage());
         span.record(
@@ -1077,9 +1134,8 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         if result.is_err() {
             span.record("otel.status_code", "ERROR");
         }
-        if let Some(usage) = usage {
-            self.account_usage(&span, usage);
-        }
+        guard.finalized = true;
+        self.finish_usage(&span, usage, guard.stream.cache_write_tokens());
         result.map_err(provider_model_error)
     }
 
@@ -1088,13 +1144,8 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         rep: Resource<bindings::molecule::model::chat::CompletionStream>,
     ) -> wasmtime::Result<()> {
         let stream = self.resources.lock().await.streams.remove(&rep.rep());
-        if let Some(stream) = stream {
-            let guard = stream.lock().await;
-            guard.span.record("molecule.outcome", "abandoned");
-            if let Some(usage) = guard.stream.reported_usage() {
-                self.account_usage(&guard.span, usage);
-            }
-        }
+        // Drop after releasing the resource lock, even on abandoned streams.
+        drop(stream);
         Ok(())
     }
 }
@@ -1142,6 +1193,8 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
             gen_ai.usage.input_tokens = tracing::field::Empty,
             gen_ai.usage.output_tokens = tracing::field::Empty,
             gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
+            gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
+            molecule.estimated_cost_usd = tracing::field::Empty,
         );
         if let Some(model) = provider.model_name() {
             span.record("gen_ai.request.model", model);
@@ -1151,6 +1204,8 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
             Ok(stream) => {
                 let mut guard = self.resources.lock().await;
                 if guard.streams.len() >= self.max_streams {
+                    span.record("molecule.outcome", "stream_limit");
+                    span.record("otel.status_code", "ERROR");
                     return Err(model_error(format!(
                         "maximum concurrent completion streams ({}) exceeded",
                         self.max_streams
@@ -1160,6 +1215,8 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
                 guard.streams.insert(
                     id,
                     Arc::new(tokio::sync::Mutex::new(TracedModelStream {
+                        owner: Arc::downgrade(self),
+                        finalized: false,
                         stream,
                         span,
                         started,
@@ -1645,6 +1702,7 @@ pub fn add_to_linker<T: Send + 'static>(
     bindings::molecule::agent::events::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::agent::spawn::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::agent::jobs::add_to_linker::<T, RunStateData>(linker, get)?;
+    bindings::molecule::agent::skill_routing::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::agent::blobs::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::model::chat::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::process::spawn::add_to_linker::<T, RunStateData>(linker, get)?;
@@ -1738,16 +1796,19 @@ mod tests {
             work.path(),
             Registry::new(Registry::default_engine().unwrap()).unwrap(),
         );
-        state.resources.lock().await.streams.insert(
-            1,
+        let attempt = || {
             Arc::new(tokio::sync::Mutex::new(TracedModelStream {
+                owner: Arc::downgrade(&state),
+                finalized: false,
                 stream: Box::new(Failed),
                 span: tracing::Span::none(),
                 started: Instant::now(),
                 first_error: None,
                 first_delta: false,
-            })),
-        );
+            }))
+        };
+        state.resources.lock().await.streams.insert(1, attempt());
+        state.resources.lock().await.streams.insert(2, attempt());
         assert!(
             HostCompletionStream::next(&mut state, Resource::new_borrow(1))
                 .await
@@ -1764,6 +1825,13 @@ mod tests {
         );
         assert_eq!(state.metered_usage().input_tokens, 13);
         assert_eq!(state.metered_usage().cached_input_tokens, Some(8));
+        HostCompletionStream::drop(&mut state, Resource::new_own(2))
+            .await
+            .unwrap();
+        HostCompletionStream::drop(&mut state, Resource::new_own(2))
+            .await
+            .unwrap();
+        assert_eq!(state.metered_usage().input_tokens, 26);
     }
 
     #[test]

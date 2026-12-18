@@ -14,7 +14,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{IsTerminal as _, Write as _};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use molecule_host::hooks::{
@@ -90,105 +90,146 @@ pub struct UsageSnapshot {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub turns: u32,
-    pub cost_usd: f64,
+    pub cost_usd: Option<f64>,
+    pub cache_write_tokens: u64,
+    pub missing_usage_requests: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_limit_usd: Option<f64>,
 }
 
 /// Tracks token usage and enforces an optional `--cost-limit` USD ceiling.
 pub struct CostTracker {
-    cached_input_tokens: Mutex<Option<u64>>,
-    input_tokens: AtomicU64,
-    output_tokens: AtomicU64,
-    turns: AtomicU32,
-    input_cost_per_mtok: f64,
-    output_cost_per_mtok: f64,
-    limit_usd: Option<f64>,
+    totals: Mutex<UsageSnapshot>,
+    rates: Option<crate::config::Rates>,
     exceeded_reason: Mutex<Option<String>>,
     exceeded_delivered: AtomicBool,
 }
 
 impl CostTracker {
-    pub fn new(
-        input_cost_per_mtok: f64,
-        output_cost_per_mtok: f64,
-        limit_usd: Option<f64>,
-    ) -> Self {
+    pub fn with_rates(rates: Option<crate::config::Rates>, limit: Option<f64>) -> Self {
         Self {
-            cached_input_tokens: Mutex::new(None),
-            input_tokens: AtomicU64::new(0),
-            output_tokens: AtomicU64::new(0),
-            turns: AtomicU32::new(0),
-            input_cost_per_mtok,
-            output_cost_per_mtok,
-            limit_usd,
+            rates,
+            totals: Mutex::new(UsageSnapshot {
+                cost_limit_usd: limit,
+                cost_usd: rates.map(|_| 0.),
+                ..Default::default()
+            }),
             exceeded_reason: Mutex::new(None),
             exceeded_delivered: AtomicBool::new(false),
         }
     }
 
-    pub(crate) fn record_usage(&self, usage: molecule_host::hooks::Usage) -> Option<String> {
-        if let Some(cached) = usage.cached_input_tokens {
-            let mut total = self
-                .cached_input_tokens
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *total = Some(total.unwrap_or_default().saturating_add(cached));
-        }
-        self.record(usage.input_tokens, usage.output_tokens)
+    pub fn new(input: f64, output: f64, limit: Option<f64>) -> Self {
+        Self::with_rates(
+            Some(crate::config::Rates {
+                input,
+                output,
+                cached: input,
+                write: input,
+            }),
+            limit,
+        )
     }
 
-    /// Records usage from one model step. Returns `Some(reason)` the first time
-    /// the configured cost limit is reached or exceeded.
-    pub fn record(&self, input: u64, output: u64) -> Option<String> {
-        let total_in = self.input_tokens.fetch_add(input, Ordering::SeqCst) + input;
-        let total_out = self.output_tokens.fetch_add(output, Ordering::SeqCst) + output;
-        self.turns.fetch_add(1, Ordering::SeqCst);
-        let cost = self.compute_cost(total_in, total_out);
-        if let Some(limit) = self.limit_usd
+    pub fn record(&self, input_tokens: u64, output_tokens: u64) -> Option<String> {
+        self.record_usage(
+            molecule_host::hooks::Usage {
+                input_tokens,
+                output_tokens,
+                cached_input_tokens: None,
+            },
+            0,
+        )
+    }
+
+    pub(crate) fn missing_usage(&self) {
+        let mut t = self
+            .totals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        t.missing_usage_requests = t.missing_usage_requests.saturating_add(1);
+        t.turns = t.turns.saturating_add(1);
+        t.cost_usd = None;
+    }
+
+    pub fn cost_usd(&self) -> Option<f64> {
+        self.snapshot().cost_usd
+    }
+
+    pub(crate) fn estimate_cost(
+        &self,
+        usage: molecule_host::hooks::Usage,
+        writes: u64,
+    ) -> Option<f64> {
+        let reads = usage
+            .cached_input_tokens
+            .unwrap_or_default()
+            .min(usage.input_tokens);
+        let writes = writes.min(usage.input_tokens - reads);
+        Some(
+            self.rates?
+                .cost(usage.input_tokens, usage.output_tokens, reads, writes),
+        )
+    }
+
+    pub(crate) fn record_usage(
+        &self,
+        usage: molecule_host::hooks::Usage,
+        writes: u64,
+    ) -> Option<String> {
+        // Serialize the whole update. Readers cannot see a partial child turn.
+        let mut t = self
+            .totals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        t.input_tokens = t.input_tokens.saturating_add(usage.input_tokens);
+        t.output_tokens = t.output_tokens.saturating_add(usage.output_tokens);
+        t.turns = t.turns.saturating_add(1);
+        let reads = usage
+            .cached_input_tokens
+            .unwrap_or_default()
+            .min(usage.input_tokens);
+        let writes = writes.min(usage.input_tokens - reads);
+        if usage.cached_input_tokens.is_some() {
+            t.cached_input_tokens = Some(
+                t.cached_input_tokens
+                    .unwrap_or_default()
+                    .saturating_add(reads),
+            );
+        }
+        t.cache_write_tokens = t.cache_write_tokens.saturating_add(writes);
+        let r = self.rates?;
+        let cached = t.cached_input_tokens.unwrap_or_default();
+        let cost = r.cost(
+            t.input_tokens,
+            t.output_tokens,
+            cached,
+            t.cache_write_tokens,
+        );
+        t.cost_usd = (t.missing_usage_requests == 0).then_some(cost);
+        if let Some(limit) = t.cost_limit_usd
             && cost >= limit
         {
-            let mut guard = self
+            let mut reason = self
                 .exceeded_reason
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_none() {
-                let reason = format!(
-                    "cost limit ${limit:.4} reached (estimated spend ${cost:.4}; {total_in} in / {total_out} out)"
+            if reason.is_none() {
+                let line = format!(
+                    "cost limit ${limit:.4} reached (estimated spend ${cost:.4}, {} in / {} out)",
+                    t.input_tokens, t.output_tokens
                 );
-                *guard = Some(reason.clone());
-                return Some(reason);
+                *reason = Some(line.clone());
+                return Some(line);
             }
         }
         None
     }
-
-    fn compute_cost(&self, input: u64, output: u64) -> f64 {
-        (input as f64 / 1_000_000.0) * self.input_cost_per_mtok
-            + (output as f64 / 1_000_000.0) * self.output_cost_per_mtok
-    }
-
-    pub fn cost_usd(&self) -> f64 {
-        self.compute_cost(
-            self.input_tokens.load(Ordering::SeqCst),
-            self.output_tokens.load(Ordering::SeqCst),
-        )
-    }
-
     pub fn snapshot(&self) -> UsageSnapshot {
-        let input_tokens = self.input_tokens.load(Ordering::SeqCst);
-        let output_tokens = self.output_tokens.load(Ordering::SeqCst);
-        UsageSnapshot {
-            cached_input_tokens: *self
-                .cached_input_tokens
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            input_tokens,
-            output_tokens,
-            turns: self.turns.load(Ordering::SeqCst),
-            cost_usd: self.compute_cost(input_tokens, output_tokens),
-            cost_limit_usd: self.limit_usd,
-        }
+        self.totals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Delivers the cost-limit cancel reason at most once into the agent control
@@ -828,6 +869,45 @@ mod tests {
     }
 
     #[test]
+    fn cache_reads_and_writes_are_subsets_of_input() {
+        let rates = crate::config::Rates {
+            input: 3.,
+            output: 15.,
+            cached: 0.3,
+            write: 3.75,
+        };
+        let tracker = CostTracker::with_rates(Some(rates), None);
+        tracker.record_usage(
+            molecule_host::hooks::Usage {
+                input_tokens: 1000,
+                output_tokens: 100,
+                cached_input_tokens: Some(600),
+            },
+            200,
+        );
+        let snap = tracker.snapshot();
+        assert_eq!(snap.cache_write_tokens, 200);
+        assert!((snap.cost_usd.unwrap() - 0.00303).abs() < 1e-10);
+        assert!(
+            CostTracker::with_rates(None, None)
+                .snapshot()
+                .cost_usd
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn missing_usage_keeps_the_estimate_incomplete_without_disabling_the_budget() {
+        let tracker = CostTracker::new(3., 15., Some(1.));
+        tracker.missing_usage();
+        assert!(tracker.record(1_000_000, 0).is_some());
+        let result = tracker.snapshot();
+        assert_eq!(result.missing_usage_requests, 1);
+        assert_eq!(result.turns, 2);
+        assert!(result.cost_usd.is_none());
+    }
+
+    #[test]
     fn cost_tracker_enforces_budget_limit_once() {
         let tracker = CostTracker::new(3.0, 15.0, Some(0.10));
         assert!(tracker.record(10_000, 1_000).is_none());
@@ -841,6 +921,6 @@ mod tests {
         assert_eq!(snap.input_tokens, 20_000);
         assert_eq!(snap.output_tokens, 4_000);
         assert_eq!(snap.turns, 2);
-        assert!((snap.cost_usd - 0.12).abs() < 1e-6);
+        assert!((snap.cost_usd.unwrap() - 0.12).abs() < 1e-6);
     }
 }

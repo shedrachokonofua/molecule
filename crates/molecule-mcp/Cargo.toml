@@ -30,6 +30,9 @@ sha2 = "0.10"
 sse-stream = "0.2"
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 tracing = "0.1"
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
+getrandom = "0.4"
 url = "2"
 
 [dev-dependencies]

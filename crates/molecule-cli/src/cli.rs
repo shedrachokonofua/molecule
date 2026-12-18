@@ -470,6 +470,22 @@ struct PreparedRuntime {
     trajectory_path: Option<PathBuf>,
 }
 
+fn configured_skill_router() -> anyhow::Result<Option<molecule_host::routing::SkillRouter>> {
+    use molecule_host::routing::{GeminiDecision, Mode, SkillRouter};
+    let mode = match std::env::var("MOLECULE_SKILL_ROUTING").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("off") => return Ok(None),
+        Ok("shadow") => Mode::Shadow,
+        Ok("activate") => Mode::Activate,
+        _ => anyhow::bail!("MOLECULE_SKILL_ROUTING must be off, shadow or activate"),
+    };
+    let endpoint = std::env::var("MOLECULE_DECISIONS_URL")
+        .map_err(|_| anyhow::anyhow!("skill routing requires MOLECULE_DECISIONS_URL"))?;
+    let key = std::env::var("MOLECULE_DECISIONS_KEY")
+        .map_err(|_| anyhow::anyhow!("skill routing requires MOLECULE_DECISIONS_KEY"))?;
+    let provider = GeminiDecision::new(&endpoint, &key)?;
+    Ok(Some(SkillRouter::new(Arc::new(provider), mode)))
+}
+
 fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
     let workspace_dir = match opts.workspace {
         Some(dir) => dir.to_path_buf(),
@@ -577,30 +593,31 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
     let interrupt = Arc::new(Interrupt::default());
     tokio::spawn(interrupt.clone().listen());
 
-    let (in_rate, out_rate) = pricing_for_model(
-        model.name.as_deref(),
-        model.input_cost_per_mtok,
-        model.output_cost_per_mtok,
-    );
-    if run_limits.cost_limit_usd.is_some() {
+    let rates = pricing_for_model(&model)?;
+    if let Some(limit) = run_limits.cost_limit_usd {
+        anyhow::ensure!(limit.is_finite() && limit >= 0., "invalid cost limit");
         anyhow::ensure!(
-            in_rate.is_finite()
-                && out_rate.is_finite()
-                && in_rate >= 0.0
-                && out_rate >= 0.0
-                && (in_rate > 0.0 || model.input_cost_per_mtok.is_some())
-                && (out_rate > 0.0 || model.output_cost_per_mtok.is_some()),
+            rates.is_some(),
             "cost limit requires known pricing. Configure input_cost_per_mtok and output_cost_per_mtok for this model"
         );
     }
-    let cost = Arc::new(CostTracker::new(
-        in_rate,
-        out_rate,
-        run_limits.cost_limit_usd,
-    ));
-    let retain_events =
-        opts.is_chat || opts.output.is_some() || agent_settings.trajectory_dir.is_some();
-    let sink = Arc::new(CliEventSink::new(opts.format, cost.clone()).retain_events(retain_events));
+    let cost = Arc::new(CostTracker::with_rates(rates, run_limits.cost_limit_usd));
+    let trajectory_path = match opts.output {
+        Some(p) => Some(p.to_path_buf()),
+        None => agent_settings.trajectory_dir.map(|dir| {
+            let id = session_plan
+                .session_id()
+                .map(str::to_owned)
+                .unwrap_or_else(Sessions::new_id);
+            dir.join(format!("{id}.traj.json"))
+        }),
+    };
+
+    let sink = Arc::new(
+        CliEventSink::new(opts.format, cost.clone())
+            .retain_events(opts.is_chat || trajectory_path.is_some())
+            .with_journal(trajectory_path.as_deref())?,
+    );
     let control: Arc<dyn ControlSource> = Arc::new(CliControls {
         stdin: stdin.clone(),
         interrupt: interrupt.clone(),
@@ -692,6 +709,10 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
         .git_remote(git_remote)
         .http_handler(http_handler.clone());
 
+    if let Some(router) = configured_skill_router()? {
+        config = config.skill_router(router);
+    }
+
     for (cmd, caps) in &command_caps {
         config = config.command_capability(cmd.clone(), *caps);
     }
@@ -756,17 +777,6 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
         cache_key: None,
         answer_repair_attempts: None,
         max_identical_failures: None,
-    };
-
-    let trajectory_path = match opts.output {
-        Some(p) => Some(p.to_path_buf()),
-        None => agent_settings.trajectory_dir.map(|dir| {
-            let id = session_plan
-                .session_id()
-                .map(str::to_owned)
-                .unwrap_or_else(Sessions::new_id);
-            dir.join(format!("{id}.traj.json"))
-        }),
     };
 
     Ok(PreparedRuntime {
@@ -902,7 +912,7 @@ async fn run_args(args: &Args) -> anyhow::Result<Option<Status>> {
         session_id: rt.session_plan.session_id().map(str::to_owned),
     };
     if let Some(traj_path) = &rt.trajectory_path {
-        rt.sink.save_trajectory(traj_path, meta.clone())?;
+        rt.sink.persist(traj_path, meta.clone(), true)?;
         if format == OutputFormat::Pretty {
             eprintln!("trajectory {}", traj_path.display());
         }
@@ -1070,8 +1080,13 @@ async fn run_chat(args: &ChatArgs) -> anyhow::Result<()> {
                     .map(|l| format!(" / ${l:.4} limit"))
                     .unwrap_or_default();
                 eprintln!(
-                    "[usage] {} turns | {} in, {} out | est. ${:.4}{limit_str}",
-                    snap.turns, snap.input_tokens, snap.output_tokens, snap.cost_usd
+                    "[usage] {} turns | {} in, {} out | est. {}{limit_str}",
+                    snap.turns,
+                    snap.input_tokens,
+                    snap.output_tokens,
+                    snap.cost_usd
+                        .map(|v| format!("${v:.4}"))
+                        .unwrap_or_else(|| "unknown".into())
                 );
                 continue;
             }
@@ -1112,7 +1127,7 @@ async fn run_chat(args: &ChatArgs) -> anyhow::Result<()> {
                     answer: last_answer.clone(),
                     session_id: rt.session_plan.session_id().map(str::to_owned),
                 };
-                rt.sink.save_trajectory(&dest, meta)?;
+                rt.sink.persist(&dest, meta, false)?;
                 eprintln!("[trajectory] saved to {}", dest.display());
                 continue;
             }
@@ -1186,7 +1201,7 @@ async fn run_chat(args: &ChatArgs) -> anyhow::Result<()> {
             answer: last_answer,
             session_id: rt.session_plan.session_id().map(str::to_owned),
         };
-        rt.sink.save_trajectory(traj_path, meta)?;
+        rt.sink.persist(traj_path, meta, true)?;
         if format != OutputFormat::Quiet {
             eprintln!("trajectory {}", traj_path.display());
         }
@@ -1212,12 +1227,14 @@ fn show_config(args: &ConfigShowArgs) -> anyhow::Result<()> {
     let mounts = ExtraMounts::load(args.config.as_deref())?;
     let mcp = McpServers::load(args.config.as_deref())?;
     let settings = RunSettings::load(args.config.as_deref())?;
-    let (in_rate, out_rate) = pricing_for_model(
-        model.name.as_deref(),
-        model.input_cost_per_mtok,
-        model.output_cost_per_mtok,
-    );
-
+    let rates = pricing_for_model(&model)?
+        .map(|r| {
+            format!(
+                "${}/M in, ${}/M out, ${}/M cache read, ${}/M cache write",
+                r.input, r.output, r.cached, r.write
+            )
+        })
+        .unwrap_or_else(|| "unknown".into());
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
@@ -1243,7 +1260,7 @@ fn show_config(args: &ConfigShowArgs) -> anyhow::Result<()> {
     )?;
     writeln!(
         out,
-        "model:        {} (name: {}, api: {}, key: {}, rates: ${in_rate}/M in, ${out_rate}/M out)",
+        "model:        {} (name: {}, api: {}, key: {}, rates: {rates})",
         model.url.as_deref().unwrap_or("<unset>"),
         model.name.as_deref().unwrap_or("<default>"),
         model.api.unwrap_or_default(),

@@ -1,7 +1,8 @@
 //! Structured JSON trajectory recording (`--output` / `-o`) and terminal/NDJSON
 //! event rendering for `molecule run` and `molecule chat`.
 
-use std::io::{IsTerminal as _, Write as _};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, BufWriter, IsTerminal as _, Seek, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,6 +70,69 @@ pub struct TrajectoryFile {
     pub events: Vec<TrajectoryEntry>,
 }
 
+/// Keep a unique, private JSONL file until the complete transcript is
+/// atomically installed. A failed run can never overwrite a previous journal.
+struct Journal {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct Recording {
+    tail: VecDeque<(usize, TrajectoryEntry)>,
+    bytes: usize,
+    dropped: u64,
+    journal: Option<Journal>,
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+impl Recording {
+    fn append(&mut self, entry: TrajectoryEntry) {
+        let mut line = serde_json::to_vec(&entry).expect("serializable event");
+        line.push(b'\n');
+        if let Some(j) = self.journal.as_mut() {
+            if !j.failed
+                && let Err(e) = j.file.write_all(&line)
+            {
+                j.failed = true;
+                eprintln!("trajectory journal write failed ({})", e.kind());
+            }
+            return;
+        }
+        self.bytes += line.len();
+        self.tail.push_back((line.len(), entry));
+        while self.bytes > 8 * 1024 * 1024 || self.tail.len() > 4096 {
+            let Some((len, _)) = self.tail.pop_front() else {
+                break;
+            };
+            self.bytes -= len;
+            self.dropped += 1;
+        }
+    }
+}
+
+struct JournalEvents<'a>(&'a std::fs::File);
+impl Serialize for JournalEvents<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeSeq};
+        let mut seq = serializer.serialize_seq(None)?;
+        let mut file = self.0;
+        file.rewind().map_err(S::Error::custom)?;
+        for line in BufReader::new(file).lines() {
+            let row: Value =
+                serde_json::from_str(&line.map_err(S::Error::custom)?).map_err(S::Error::custom)?;
+            seq.serialize_element(&row)?;
+        }
+        seq.end()
+    }
+}
+
 /// Event sink that simultaneously renders to stderr (`Pretty`, `Json`, or
 /// `Quiet`), feeds [`CostTracker`], and records a structured trajectory.
 pub struct CliEventSink {
@@ -80,7 +144,7 @@ pub struct CliEventSink {
     started_instant: Instant,
     started_at: String,
     cost: Arc<CostTracker>,
-    entries: Mutex<Vec<TrajectoryEntry>>,
+    entries: Mutex<Recording>,
     retain_events: bool,
 }
 
@@ -95,7 +159,7 @@ impl CliEventSink {
             started_instant: Instant::now(),
             started_at: crate::sessions::utc_stamp(SystemTime::now()),
             cost,
-            entries: Mutex::new(Vec::new()),
+            entries: Mutex::new(Recording::default()),
             retain_events: true,
         }
     }
@@ -103,6 +167,84 @@ impl CliEventSink {
     pub(crate) fn retain_events(mut self, enabled: bool) -> Self {
         self.retain_events = enabled;
         self
+    }
+
+    pub(crate) fn with_journal(mut self, path: Option<&Path>) -> anyhow::Result<Self> {
+        if let Some(path) = path {
+            let parent = parent_dir(path);
+            std::fs::create_dir_all(parent)?;
+            let prefix = format!(
+                "{}.",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+            let (file, path) = tempfile::Builder::new()
+                .prefix(&prefix)
+                .suffix(".partial.jsonl")
+                .tempfile_in(parent)?
+                .keep()?;
+            self.entries
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .journal = Some(Journal {
+                file,
+                path,
+                failed: false,
+            });
+        }
+        Ok(self)
+    }
+
+    /// Serialize the journal one event at a time. Interactive /save leaves
+    /// the journal open so later turns can append to it.
+    pub(crate) fn persist(
+        &self,
+        path: &Path,
+        meta: TrajectoryMeta,
+        finish: bool,
+    ) -> anyhow::Result<()> {
+        let mut recording = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(j) = recording.journal.as_mut() else {
+            drop(recording);
+            self.save_trajectory(path, meta)?;
+            return Ok(());
+        };
+        anyhow::ensure!(!j.failed, "trajectory incomplete, see {}", j.path.display());
+        j.file.sync_data()?;
+        let mut header = serde_json::to_value(self.snapshot(meta, Vec::new()))?;
+        header.as_object_mut().unwrap().remove("events");
+        #[derive(Serialize)]
+        struct Document<'a> {
+            #[serde(flatten)]
+            header: Value,
+            events: JournalEvents<'a>,
+        }
+        let parent = parent_dir(path);
+        std::fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        {
+            let mut writer = BufWriter::new(tmp.as_file_mut());
+            let result = serde_json::to_writer(
+                &mut writer,
+                &Document {
+                    header,
+                    events: JournalEvents(&j.file),
+                },
+            );
+            j.file.seek(std::io::SeekFrom::End(0))?;
+            result?;
+            writer.flush()?;
+        }
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        if finish {
+            let journal = recording.journal.take().unwrap();
+            drop(journal.file);
+            std::fs::remove_file(journal.path)?;
+        }
+        Ok(())
     }
 
     fn write_stderr(&self, text: &str) {
@@ -135,13 +277,18 @@ impl CliEventSink {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(entry);
+            .append(entry);
     }
 
-    fn record_model_usage(&self, path: &str, usage: molecule_host::hooks::Usage) {
+    fn record_model_usage(
+        &self,
+        path: &str,
+        usage: molecule_host::hooks::Usage,
+        writes: Option<u64>,
+    ) {
         let input_tokens = usage.input_tokens;
         let output_tokens = usage.output_tokens;
-        let exceeded = self.cost.record_usage(usage);
+        let exceeded = self.cost.record_usage(usage, writes.unwrap_or_default());
         let snap = self.cost.snapshot();
         self.record_entry(
             path,
@@ -150,15 +297,16 @@ impl CliEventSink {
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "cached_input_tokens":usage.cached_input_tokens,
+                "cache_write_tokens":writes,
+                "estimated_cost_usd":self.estimate_cost(usage,writes),
                 "total_cost_usd": snap.cost_usd,
             }),
         );
         if self.format == OutputFormat::Pretty {
             self.break_line();
-            let cost_part = if snap.cost_usd > 0.0 {
-                format!(" (${:.4} total)", snap.cost_usd)
-            } else {
-                String::new()
+            let cost_part = match snap.cost_usd {
+                Some(cost) => format!(" (${cost:.4} total)"),
+                None => " (cost unavailable)".to_owned(),
             };
             if self.use_color {
                 self.write_stderr(&format!(
@@ -177,11 +325,24 @@ impl CliEventSink {
 
     /// Builds the final [`TrajectoryFile`] snapshot.
     pub fn build_trajectory(&self, meta: TrajectoryMeta) -> TrajectoryFile {
-        let events = self
+        let recording = self
             .entries
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut events = Vec::new();
+        if recording.dropped > 0 {
+            events.push(TrajectoryEntry {
+                elapsed_ms: 0,
+                path: "root".into(),
+                kind: "truncated".into(),
+                data: json!({"events_dropped":recording.dropped}),
+            });
+        }
+        events.extend(recording.tail.iter().map(|(_, event)| event.clone()));
+        self.snapshot(meta, events)
+    }
+
+    fn snapshot(&self, meta: TrajectoryMeta, events: Vec<TrajectoryEntry>) -> TrajectoryFile {
         TrajectoryFile {
             schema_version: 1,
             molecule_version: env!("CARGO_PKG_VERSION"),
@@ -220,6 +381,21 @@ impl CliEventSink {
     }
 }
 
+fn block_json(block: &molecule_host::hooks::ContentBlock) -> Value {
+    use molecule_host::hooks::ContentBlock::*;
+    match block {
+        Text(text) => json!({"type":"text","text":text}),
+        Image(v) => json!({"type":"image","mime_type":v.mime_type,"data_base64":v.data_base64}),
+        ImageRef(v) => {
+            json!({"type":"image_ref","mime_type":v.mime_type,"bytes":v.bytes,"sha256":v.sha256})
+        }
+        Audio(v) => json!({"type":"audio","mime_type":v.mime_type,"data_base64":v.data_base64}),
+        ResourceLink(v) => {
+            json!({"type":"resource_link","uri":v.uri,"name":v.name,"description":v.description,"mime_type":v.mime_type})
+        }
+    }
+}
+
 fn status_label(status: &Status) -> &'static str {
     match status {
         Status::Completed => "completed",
@@ -233,13 +409,44 @@ fn status_label(status: &Status) -> &'static str {
 
 #[async_trait::async_trait]
 impl EventSink for CliEventSink {
-    fn model_usage(&self, path: &str, usage: molecule_host::hooks::Usage) {
-        self.record_model_usage(path, usage);
+    fn model_usage_missing(&self, path: &str) {
+        self.cost.missing_usage();
+        self.record_entry(path, "usage_missing", json!({}));
     }
 
+    fn estimate_cost(
+        &self,
+        usage: molecule_host::hooks::Usage,
+        writes: Option<u64>,
+    ) -> Option<f64> {
+        self.cost.estimate_cost(usage, writes.unwrap_or_default())
+    }
+
+    fn model_usage(&self, path: &str, usage: molecule_host::hooks::Usage) {
+        self.record_model_usage(path, usage, None);
+    }
+
+    fn model_usage_with_cache(
+        &self,
+        path: &str,
+        usage: molecule_host::hooks::Usage,
+        writes: Option<u64>,
+    ) {
+        self.record_model_usage(path, usage, writes);
+    }
     async fn emit(&self, path: &str, event: Event) {
         match event {
             Event::Delta(d) => {
+                if self.retain_events || self.format == OutputFormat::Json {
+                    self.record_entry(
+                        path,
+                        "delta",
+                        json!({
+                            "msg":d.msg, "block":d.block, "offset":d.offset,
+                            "kind":format!("{:?}",d.kind), "text":d.text
+                        }),
+                    );
+                }
                 if self.format == OutputFormat::Pretty {
                     match d.kind {
                         DeltaKind::Text => {
@@ -271,7 +478,11 @@ impl EventSink for CliEventSink {
                 }
             }
             Event::Text(t) => {
-                self.record_entry(path, "text", json!({ "text": t.text }));
+                self.record_entry(
+                    path,
+                    "text",
+                    json!({ "msg":t.msg,"block":t.block,"text": t.text }),
+                );
                 if self.format == OutputFormat::Pretty {
                     let already = self.streamed_text.swap(false, Ordering::Relaxed);
                     self.break_line();
@@ -281,7 +492,11 @@ impl EventSink for CliEventSink {
                 }
             }
             Event::Reasoning(t) => {
-                self.record_entry(path, "reasoning", json!({ "text": t.text }));
+                self.record_entry(
+                    path,
+                    "reasoning",
+                    json!({ "msg":t.msg,"block":t.block,"text": t.text }),
+                );
                 if self.format == OutputFormat::Pretty {
                     let already = self.streamed_reasoning.swap(false, Ordering::Relaxed);
                     self.break_line();
@@ -316,7 +531,7 @@ impl EventSink for CliEventSink {
                 self.record_entry(
                     path,
                     "tool_result",
-                    json!({ "id": r.id, "is_error": r.is_error, "output": r.output }),
+                    json!({ "id": r.id, "is_error": r.is_error, "output": r.output,"blocks":r.blocks.iter().map(block_json).collect::<Vec<_>>() }),
                 );
                 if self.format == OutputFormat::Pretty {
                     self.break_line();
@@ -356,6 +571,50 @@ impl EventSink for CliEventSink {
 mod tests {
     use super::*;
     use molecule_host::hooks::{ToolCall, ToolResult, Usage};
+
+    #[test]
+    fn journal_survives_a_dropped_run_and_finalizes_only_after_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.json");
+        let make = || {
+            CliEventSink::new(
+                OutputFormat::Quiet,
+                Arc::new(CostTracker::new(3., 15., None)),
+            )
+            .with_journal(Some(&path))
+            .unwrap()
+        };
+        let meta = TrajectoryMeta {
+            workspace: ".".into(),
+            model: None,
+            action_space: "tools".into(),
+            mode: "test".into(),
+            session_id: None,
+            task: "task".into(),
+            status: Status::Completed,
+            answer: "ok".into(),
+        };
+        let first = make();
+        first.record_entry("root", "plan", json!("first"));
+        drop(first);
+        let partial = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(std::fs::read_to_string(&partial).unwrap().contains("first"));
+        let second = make();
+        second.record_entry("root", "plan", json!("second"));
+        second.persist(&path, meta.clone(), false).unwrap();
+        second.record_entry("root", "text", json!("last"));
+        second.persist(&path, meta, true).unwrap();
+        let result: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(result["events"].as_array().unwrap().len(), 2);
+        assert_eq!(result["events"][0]["data"], "second");
+        assert!(partial.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 
     #[tokio::test]
     async fn trajectory_records_events_usage_and_writes_json_atomically() {

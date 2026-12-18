@@ -819,12 +819,14 @@ enum Mapped {
 /// The accumulated reply, built from the events seen so far.
 #[derive(Default)]
 struct Accumulated {
+    usage_reported: bool,
     text: String,
     reasoning: String,
     tool_calls: Vec<ToolCall>,
     input_tokens: u64,
     output_tokens: u64,
     cached_input_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
     truncated: bool,
     /// Whether the provider emitted an explicit terminal signal (`finish_reason`
     /// on OpenAI or `message_stop` on Anthropic). A clean TCP EOF without this
@@ -951,6 +953,7 @@ fn record_openai_usage(usage: &serde_json::Value, acc: &mut Accumulated) {
         .or_else(|| usage.get("input_tokens"))
         .and_then(as_u64)
     {
+        acc.usage_reported = true;
         acc.input_tokens = prompt;
     }
     if let Some(completion) = usage
@@ -958,15 +961,18 @@ fn record_openai_usage(usage: &serde_json::Value, acc: &mut Accumulated) {
         .or_else(|| usage.get("output_tokens"))
         .and_then(as_u64)
     {
+        acc.usage_reported = true;
         acc.output_tokens = completion;
     }
     if let Some(cached) = usage
         .pointer("/prompt_tokens_details/cached_tokens")
+        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
         .or_else(|| usage.get("prompt_cache_hit_tokens"))
         .or_else(|| usage.get("cached_tokens"))
         .or_else(|| usage.get("cache_read_input_tokens"))
         .and_then(as_u64)
     {
+        acc.usage_reported = true;
         acc.cached_input_tokens = Some(cached);
     }
 }
@@ -1134,6 +1140,10 @@ impl Wire for AnthropicWire {
         }
         match data.get("type").and_then(|v| v.as_str()) {
             Some("message_start") => {
+                acc.usage_reported |= data
+                    .pointer("/message/usage/input_tokens")
+                    .and_then(as_u64)
+                    .is_some();
                 acc.input_tokens = data
                     .pointer("/message/usage/input_tokens")
                     .and_then(as_u64)
@@ -1141,21 +1151,20 @@ impl Wire for AnthropicWire {
                 acc.cached_input_tokens = data
                     .pointer("/message/usage/cache_read_input_tokens")
                     .and_then(as_u64);
+                acc.cache_write_tokens = data
+                    .pointer("/message/usage/cache_creation_input_tokens")
+                    .and_then(as_u64);
                 acc.input_tokens = acc
                     .input_tokens
                     .saturating_add(acc.cached_input_tokens.unwrap_or(0))
-                    .saturating_add(
-                        data.pointer("/message/usage/cache_creation_input_tokens")
-                            .and_then(as_u64)
-                            .unwrap_or(0),
-                    );
+                    .saturating_add(acc.cache_write_tokens.unwrap_or_default());
                 Mapped::Nothing
             }
             Some("message_delta") => {
-                acc.output_tokens = data
-                    .pointer("/usage/output_tokens")
-                    .and_then(as_u64)
-                    .unwrap_or(0);
+                if let Some(tokens) = data.pointer("/usage/output_tokens").and_then(as_u64) {
+                    acc.usage_reported = true;
+                    acc.output_tokens = tokens;
+                }
                 if data.pointer("/delta/stop_reason").and_then(|v| v.as_str()) == Some("max_tokens")
                 {
                     acc.truncated = true;
@@ -1425,11 +1434,17 @@ impl<W: Wire> SseStream<W> {
 
 #[async_trait::async_trait]
 impl<W: Wire> ModelCompletionStream for SseStream<W> {
+    fn usage_reported(&self) -> bool {
+        self.acc.usage_reported
+            || self.acc.cached_input_tokens.is_some()
+            || self.acc.cache_write_tokens.is_some()
+    }
+    fn cache_write_tokens(&self) -> Option<u64> {
+        self.acc.cache_write_tokens
+    }
+
     fn reported_usage(&self) -> Option<Usage> {
-        (self.acc.input_tokens != 0
-            || self.acc.output_tokens != 0
-            || self.acc.cached_input_tokens.is_some())
-        .then_some(Usage {
+        self.usage_reported().then_some(Usage {
             input_tokens: self.acc.input_tokens,
             output_tokens: self.acc.output_tokens,
             cached_input_tokens: self.acc.cached_input_tokens,
@@ -1605,6 +1620,23 @@ mod tests {
             assert!(matches!(failure.kind, ErrorKind::Truncated));
             assert_eq!(failure.partial_text.as_deref(), Some("partial"));
         }
+    }
+
+    #[test]
+    fn explicit_zero_and_absent_usage_differ_and_writes_are_inclusive() {
+        let mut state = Accumulated::default();
+        assert!(!state.usage_reported);
+        record_openai_usage(
+            &serde_json::json!({"prompt_tokens":0,"completion_tokens":0}),
+            &mut state,
+        );
+        assert!(state.usage_reported);
+        let mut state = Accumulated::default();
+        let event = serde_json::json!({"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":30}}});
+        let _ = AnthropicWire.event("", &event, &mut state);
+        assert_eq!(state.input_tokens, 60);
+        assert_eq!(state.cached_input_tokens, Some(20));
+        assert_eq!(state.cache_write_tokens, Some(30));
     }
 
     #[tokio::test]

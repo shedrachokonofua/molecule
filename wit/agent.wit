@@ -290,3 +290,14 @@ interface blobs {
     /// state and resolved by the host at model-call time.
     store-image: func(mime-type: string, data: list<u8>) -> result<image-ref-block, string>;
 }
+
+/// Host-controlled, opt-in recommendation. The caller still has to load the
+/// chosen skill through the regular policy gate. No provider secrets cross WIT.
+interface skill-routing {
+    record candidate {
+        name: string,
+        description: string,
+    }
+    enabled: func() -> bool;
+    select: func(context: string, candidates: list<candidate>, step: u32) -> option<u32>;
+}

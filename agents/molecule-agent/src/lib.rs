@@ -215,6 +215,8 @@ mod component {
             let builtins = builtins.with_blob_store(std::sync::Arc::new(WitBlobs));
             let mut tools = WitTools {
                 builtins,
+                routing: (!skills.is_empty() && self::molecule::agent::skill_routing::enabled())
+                    .then(::molecule::skills::Routing::default),
                 skills,
                 embedder,
                 spawn_depth_remaining: req.config.limits.spawn_depth_remaining,
@@ -1008,6 +1010,7 @@ mod component {
     /// Built-in tools run in the SDK; every other name is an embedder tool and
     /// goes to `molecule:tools/call`.
     struct WitTools {
+        routing: Option<::molecule::skills::Routing>,
         skills: ::molecule::skills::Catalog,
         builtins: ::molecule::tools::Builtins,
         embedder: Vec<String>,
@@ -1017,6 +1020,27 @@ mod component {
     }
 
     impl ToolHost for WitTools {
+        fn suggest_skill(
+            &mut self,
+            input: &str,
+            history: &[react::Message],
+            step: u32,
+        ) -> Option<String> {
+            use self::molecule::agent::skill_routing as routing;
+            self.routing
+                .as_mut()?
+                .select(&self.skills, input, history, |context, skills| {
+                    let candidates: Vec<_> = skills
+                        .iter()
+                        .map(|s| routing::Candidate {
+                            name: s.name.clone(),
+                            description: s.description.clone(),
+                        })
+                        .collect();
+                    routing::select(context, &candidates, step).map(|i| i as usize)
+                })
+        }
+
         /// Every name the loop may run, which is wider than the advertised set in
         /// the bash space: a `read_file` or `grep` call there is accepted too.
         fn specs(&self) -> Vec<String> {
