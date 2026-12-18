@@ -903,3 +903,46 @@ async fn test_embedder_tools_are_sorted_deterministically_and_tool_errors_preser
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn role_provider_receives_only_compaction_calls() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(
+        (0..10)
+            .map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt"))
+            .chain([text_turn("done")])
+            .collect(),
+    );
+    let summaries = ScriptedModel::new(vec![text_turn("earlier: wrote out.txt")]);
+    let host = Host::new(
+        host_with(model.clone())?
+            .config()
+            .clone()
+            .compaction_provider(Arc::new(summaries.clone())),
+    );
+    let dir = tempfile::tempdir()?;
+    write_bulk(dir.path())?;
+    let outcome = host
+        .run_agent(
+            &bytes,
+            workspace_in(dir.path()),
+            request("read repeatedly", 12_000, None),
+        )
+        .join()
+        .await?;
+    assert_eq!(outcome.answer, "done");
+    assert_eq!(summaries.requests().len(), 1);
+    assert_eq!(model.requests().len(), 11);
+    assert!(
+        model
+            .requests()
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.content.contains("earlier: wrote out.txt"))
+    );
+    Ok(())
+}

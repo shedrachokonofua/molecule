@@ -374,6 +374,10 @@ pub struct HostConfig {
     pub registry: Registry,
     pub skills_dir: Option<PathBuf>,
     pub model_provider: Option<Arc<dyn ModelProvider>>,
+    /// Optional model for summarization across the whole agent tree.
+    pub compaction_provider: Option<Arc<dyn ModelProvider>>,
+    /// Optional model for child work, including detached agent jobs.
+    pub subagent_provider: Option<Arc<dyn ModelProvider>>,
     pub skill_router: Option<crate::routing::SkillRouter>,
     pub tool_provider: Option<Arc<dyn ToolProvider>>,
     pub policy_hook: Arc<dyn PolicyHook>,
@@ -424,6 +428,8 @@ impl HostConfig {
             registry,
             skills_dir: None,
             model_provider: None,
+            compaction_provider: None,
+            subagent_provider: None,
             skill_router: None,
             tool_provider: None,
             policy_hook: Arc::new(DefaultPolicyHook),
@@ -464,6 +470,16 @@ impl HostConfig {
 
     pub fn model_provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
         self.model_provider = Some(provider);
+        self
+    }
+
+    pub fn compaction_provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
+        self.compaction_provider = Some(provider);
+        self
+    }
+
+    pub fn subagent_provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
+        self.subagent_provider = Some(provider);
         self
     }
 

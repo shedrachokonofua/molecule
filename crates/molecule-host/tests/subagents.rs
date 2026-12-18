@@ -1274,3 +1274,37 @@ async fn child_inherits_action_space_cache_key_and_turn_cap() {
         assert_eq!(ordinary, expected_turns, "child max turns: {child_cap:?}");
     }
 }
+
+#[tokio::test]
+async fn role_provider_isolates_child_and_preserves_accounting() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let parent = ScriptedModel::new(vec![
+        task_turn(vec![task_call("t1", "child-work", None)]),
+        text_turn("parent done", usage(10, 2)),
+    ]);
+    let child = ScriptedModel::new(vec![text_turn("child done", usage(7, 3))]);
+    let host = host_with(
+        parent.clone(),
+        SpawnPolicy {
+            max_depth: 2,
+            max_concurrency: 4,
+        },
+    )?;
+    let host = Host::new(
+        host.config()
+            .clone()
+            .subagent_provider(Arc::new(child.clone())),
+    );
+    let dir = tempfile::tempdir()?;
+    let outcome = host
+        .run_agent(&bytes, workspace_in(dir.path()), request("parent-task", 2))
+        .join()
+        .await?;
+    assert_eq!(outcome.answer, "parent done");
+    assert_eq!(parent.requests().len(), 2);
+    assert_eq!(child.requests().len(), 1);
+    assert_eq!(outcome.usage.input_tokens, 17);
+    Ok(())
+}

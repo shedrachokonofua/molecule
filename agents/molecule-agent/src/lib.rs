@@ -426,7 +426,7 @@ mod component {
                 tool_call_id: None,
                 is_error: false,
             });
-            let result = chat::complete(&chat::ChatRequest {
+            let result = chat::compact(&chat::ChatRequest {
                 messages,
                 tools: self.tools.clone(),
                 max_tokens: Some(::molecule::compaction::SUMMARY_MAX_TOKENS),
@@ -476,7 +476,7 @@ mod component {
                 },
             ];
 
-            let stream = chat::complete(&chat::ChatRequest {
+            let stream = chat::compact(&chat::ChatRequest {
                 messages,
                 tools: Vec::new(),
                 max_tokens: Some(::molecule::compaction::SUMMARY_MAX_TOKENS),

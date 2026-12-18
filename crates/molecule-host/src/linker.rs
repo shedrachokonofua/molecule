@@ -139,7 +139,12 @@ pub struct RunState {
     pub registry: Registry,
     pub limits: Limits,
     pub event_path: String,
+    is_subagent: bool,
     pub model_provider: Option<Arc<dyn ModelProvider>>,
+    /// Optional model for summarization across the whole agent tree.
+    pub compaction_provider: Option<Arc<dyn ModelProvider>>,
+    /// Optional model for child work, including detached agent jobs.
+    pub subagent_provider: Option<Arc<dyn ModelProvider>>,
     pub skill_router: Option<crate::routing::SkillRouter>,
     pub tool_provider: Option<Arc<dyn ToolProvider>>,
     pub policy_hook: Arc<dyn PolicyHook>,
@@ -212,7 +217,10 @@ impl RunState {
             registry,
             limits,
             event_path: event_path.into(),
+            is_subagent: false,
             model_provider: None,
+            compaction_provider: None,
+            subagent_provider: None,
             skill_router: None,
             tool_provider: None,
             policy_hook: Arc::new(DefaultPolicyHook),
@@ -281,7 +289,10 @@ impl RunState {
             registry: config.registry.clone(),
             limits: config.limits,
             event_path: event_path.into(),
+            is_subagent: false,
             model_provider: config.model_provider.clone(),
+            subagent_provider: config.subagent_provider.clone(),
+            compaction_provider: config.compaction_provider.clone(),
             skill_router: config.skill_router.clone(),
             tool_provider: config.tool_provider.clone(),
             policy_hook: config.policy_hook.clone(),
@@ -338,7 +349,10 @@ impl RunState {
         event_path: impl Into<String>,
     ) -> Self {
         let mut child = Self::new(workspace, self.registry.clone(), self.limits, event_path);
+        child.is_subagent = true;
         child.model_provider = self.model_provider.clone();
+        child.subagent_provider = self.subagent_provider.clone();
+        child.compaction_provider = self.compaction_provider.clone();
         child.skill_router = self.skill_router.clone();
         child.tool_provider = self.tool_provider.clone();
         child.policy_hook = self.policy_hook.clone();
@@ -1153,12 +1167,42 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
 impl bindings::molecule::model::chat::Host for Arc<RunState> {
     async fn complete(
         &mut self,
-        mut req: bindings::molecule::model::chat::ChatRequest,
+        req: crate::hooks::ChatRequest,
     ) -> Result<
         Resource<bindings::molecule::model::chat::CompletionStream>,
         bindings::molecule::model::chat::ModelError,
     > {
-        let provider = match &self.model_provider {
+        self.dispatch_chat(req, false).await
+    }
+
+    async fn compact(
+        &mut self,
+        req: crate::hooks::ChatRequest,
+    ) -> Result<
+        Resource<bindings::molecule::model::chat::CompletionStream>,
+        bindings::molecule::model::chat::ModelError,
+    > {
+        self.dispatch_chat(req, true).await
+    }
+}
+
+impl RunState {
+    async fn dispatch_chat(
+        self: &Arc<Self>,
+        mut req: bindings::molecule::model::chat::ChatRequest,
+        compact: bool,
+    ) -> Result<
+        Resource<bindings::molecule::model::chat::CompletionStream>,
+        bindings::molecule::model::chat::ModelError,
+    > {
+        let (role, override_provider) = if compact {
+            ("compaction", self.compaction_provider.as_ref())
+        } else if self.is_subagent {
+            ("subagent", self.subagent_provider.as_ref())
+        } else {
+            ("primary", None)
+        };
+        let provider = match override_provider.or(self.model_provider.as_ref()) {
             Some(p) => p.clone(),
             None => return Err(model_error("model provider not configured")),
         };
@@ -1180,6 +1224,7 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
         let span = tracing::info_span!(
             "gen_ai.model",
             gen_ai.operation.name = "chat",
+            molecule.model.role = role,
             molecule.agent.path = %self.event_path,
             molecule.message_count=req.messages.len(),
             molecule.input_bytes=req.messages.iter().map(|m|m.content.len()).sum::<usize>(),

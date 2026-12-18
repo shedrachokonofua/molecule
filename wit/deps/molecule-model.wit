@@ -125,5 +125,7 @@ interface chat {
         finish: func() -> result<completion, model-error>;
     }
 
+    /// Explicit history summarization, separate from ordinary tool-free replies.
+    compact: func(req: chat-request) -> result<completion-stream, model-error>;
     complete: func(req: chat-request) -> result<completion-stream, model-error>;
 }

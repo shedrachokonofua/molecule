@@ -190,6 +190,12 @@ The full design is in [`docs/specs/2026-10-13-molecule-design.md`](docs/specs/20
 - **Commands (`commands/`):** `bash` (brush), `coreutils` (uutils), `rg` (ripgrep), `jq`, `git` (libgit2 with allowlisted smart HTTP), `python3` (CPython, standard library), `sqlite3`, and `js`/`bun`/`node`/`tool` (StarlingMonkey with TypeScript stripping). Each recipe has its own README.
 - **Context management:** at 60% of the context window, bulky tool outputs in the middle of the conversation are replaced with stubs, and the full output is written to `/work/.molecule/tool-outputs/` so the agent can `rg` it back. At 85%, older turns fold into a bounded summary while recent turns stay verbatim.
 - **Subagents (`task` tool):** isolated child runs with `max_depth` and `max_concurrency` limits and a `shared`, `read-only`, or empty `scratch` workspace. Child token usage rolls up to the parent, and canceling a parent cancels its children.
+- **Model roles** — `HostConfig::model_provider` sets the default. Use
+  `compaction_provider` for summaries and `subagent_provider` for child
+  agents, including background jobs. Each unset role uses the primary
+  provider. The host records `molecule.model.role` on each model span.
+  Rebuild the stock agent and host together for the new `chat.compact`
+  import. Existing guests using only `chat.complete` remain compatible.
 - **Background jobs:** long-running commands, services with a readiness regex (`ready-log`), and background subagents can outlive a turn while staying bound to the session.
 - **Structured answers and plans:** optional JSON Schema `answer_schema` with a validation retry, and an `update_plan` tool (`--plan`).
 - **HTTP egress rules (`[[http]]`):** direct allowlists by host, method, and path, plus virtual routes (`[[http.routes]]`) where the host injects the credential.
@@ -558,6 +564,12 @@ async fn example(model_provider: Arc<dyn molecule_host::hooks::ModelProvider>) -
 ```
 
 - **Your own server discovery and middleware:** implement `molecule_mcp::ServerSource` for credential rotation or per-request tool filtering, and `molecule_mcp::CallInterceptor` for host-side file brokering or custom middleware.
+- **Model roles** — `HostConfig::model_provider` sets the default. Use
+  `compaction_provider` for summaries and `subagent_provider` for child
+  agents, including background jobs. Each unset role uses the primary
+  provider. The host records `molecule.model.role` on each model span.
+  Rebuild the stock agent and host together for the new `chat.compact`
+  import. Existing guests using only `chat.complete` remain compatible.
 - **Background jobs:** attach `molecule_host::jobs::SessionJobs::new()` with `HostConfig::jobs(...)` so background commands, services, and subagents outlive a single turn.
 - **wasmCloud:** `molecule-wasmcloud::MoleculePlugin::new(HostConfig)` plugs into `wash-runtime`'s `HostBuilder::with_plugin` to run Molecule agents on wasmCloud hosts.
 
