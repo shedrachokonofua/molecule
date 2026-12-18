@@ -128,18 +128,18 @@ impl CliEventSink {
             .push(entry);
     }
 
-    /// Records token usage directly from a completed model step (invoked by
-    /// `MeteredModelProvider`), enforcing `--cost-limit` immediately between
-    /// turns even when the guest does not emit `Event::Usage`.
-    pub fn record_model_usage(&self, input_tokens: u64, output_tokens: u64) {
+    fn record_model_usage(&self, path: &str, usage: molecule_host::hooks::Usage) {
+        let input_tokens = usage.input_tokens;
+        let output_tokens = usage.output_tokens;
         let exceeded = self.cost.record(input_tokens, output_tokens);
         let snap = self.cost.snapshot();
         self.record_entry(
-            "root",
+            path,
             "usage",
             json!({
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
+                "cached_input_tokens":usage.cached_input_tokens,
                 "total_cost_usd": snap.cost_usd,
             }),
         );
@@ -223,6 +223,10 @@ fn status_label(status: &Status) -> &'static str {
 
 #[async_trait::async_trait]
 impl EventSink for CliEventSink {
+    fn model_usage(&self, path: &str, usage: molecule_host::hooks::Usage) {
+        self.record_model_usage(path, usage);
+    }
+
     async fn emit(&self, path: &str, event: Event) {
         match event {
             Event::Delta(d) => {
@@ -331,9 +335,8 @@ impl EventSink for CliEventSink {
                     self.write_stderr(&format!("plan:\n{plan}\n"));
                 }
             }
-            Event::Usage(u) => {
-                self.record_model_usage(u.input_tokens, u.output_tokens);
-            }
+            // Guest reports are informational. Host attempts own the meter.
+            Event::Usage(_) => {}
             Event::Checkpoint(_) => {}
         }
     }
@@ -377,6 +380,14 @@ mod tests {
         )
         .await;
 
+        sink.model_usage(
+            "root/child-0",
+            Usage {
+                input_tokens: 1000,
+                output_tokens: 500,
+                cached_input_tokens: Some(42),
+            },
+        );
         let dir = tempfile::tempdir().unwrap();
         let out_path = dir.path().join("nested/run.traj.json");
         let saved = sink
@@ -395,6 +406,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(saved.events.len(), 3);
+        assert_eq!(saved.events[2].path, "root/child-0");
+        assert_eq!(saved.events[2].data["cached_input_tokens"], 42);
         assert_eq!(saved.usage.input_tokens, 1_000);
         assert_eq!(saved.usage.output_tokens, 500);
         let parsed: Value =

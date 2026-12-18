@@ -341,6 +341,7 @@ pub async fn spawn_child_at(
         (parent.run_cancel.clone(), parent.cancel_called.clone())
     };
 
+    let child_span = tracing::info_span!("gen_ai.agent",gen_ai.operation.name="invoke_agent",molecule.agent.path=%child_state.event_path,background=is_job);
     let join = tokio::spawn(
         async move {
             if parent_canceled_for_gate.load(std::sync::atomic::Ordering::SeqCst) {
@@ -398,7 +399,7 @@ pub async fn spawn_child_at(
             outcome.usage = used;
             Ok(outcome)
         }
-        .in_current_span()
+        .instrument(child_span)
         .with_current_subscriber(),
     );
     Ok(ChildHandle {

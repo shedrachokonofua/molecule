@@ -1425,6 +1425,17 @@ impl<W: Wire> SseStream<W> {
 
 #[async_trait::async_trait]
 impl<W: Wire> ModelCompletionStream for SseStream<W> {
+    fn reported_usage(&self) -> Option<Usage> {
+        (self.acc.input_tokens != 0
+            || self.acc.output_tokens != 0
+            || self.acc.cached_input_tokens.is_some())
+        .then_some(Usage {
+            input_tokens: self.acc.input_tokens,
+            output_tokens: self.acc.output_tokens,
+            cached_input_tokens: self.acc.cached_input_tokens,
+        })
+    }
+
     async fn next_delta(&mut self) -> anyhow::Result<Option<ModelDelta>> {
         loop {
             if let Some(delta) = self.pending.pop_front() {

@@ -713,3 +713,26 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod skill_mount_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn remote_skill_mount_is_per_operation_and_held_by_clones() {
+        let work = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(work.path().to_owned(), WorkspaceMode::ReadWrite);
+        let left = ws.clone().with_remote_skills().unwrap();
+        let right = ws.with_remote_skills().unwrap();
+        let root = left.remote_skills_root().unwrap().to_owned();
+        assert_ne!(right.remote_skills_root(), Some(root.as_path()));
+        assert_eq!(left.extra_mounts()[0].mode(), WorkspaceMode::ReadOnly);
+        let held = TOOL_WORKSPACE
+            .scope(left, async { current_tool_workspace().unwrap() })
+            .await;
+        assert!(current_tool_workspace().is_none());
+        assert!(root.exists());
+        drop(held);
+        assert!(!root.exists());
+    }
+}

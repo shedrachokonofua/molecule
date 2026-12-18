@@ -1083,9 +1083,6 @@ pub fn run_resumed(
             tool_calls: turn.tool_calls.clone(),
         });
 
-        for call in &turn.tool_calls {
-            sink.tool_call(call);
-        }
         let observations = run_calls(
             &turn.tool_calls,
             config.plan_enabled,
@@ -1107,7 +1104,7 @@ pub fn run_resumed(
         for (call, observation) in turn.tool_calls.iter().zip(observations) {
             let Some(obs) = observation else {
                 pending.push(call.id.clone());
-                sink.tool_result_blocks(&call.id, NOT_RUN, &[], true);
+
                 history.push(Message::Observation {
                     call_id: call.id.clone(),
                     output: NOT_RUN.to_string(),
@@ -1116,7 +1113,7 @@ pub fn run_resumed(
                 });
                 continue;
             };
-            sink.tool_result_blocks(&call.id, &obs.text, &obs.blocks, obs.is_error);
+
             history.push(Message::Observation {
                 call_id: call.id.clone(),
                 output: obs.text,
@@ -1639,18 +1636,21 @@ fn run_calls(
     for batch in plan_batches(calls, |name| batch_class(gate.tools, name)) {
         if batch_class(gate.tools, &calls[batch[0]].name) != BatchClass::FanOut {
             for idx in batch {
-                if *gate.canceled || !can_run() {
-                    return results;
+                let call = &calls[idx];
+                gate.sink.tool_call(call);
+                if !*gate.canceled && can_run() {
+                    results[idx] = Some(run_one(call, &available, gate, can_run));
+                    poll_after_result(gate);
                 }
-                results[idx] = Some(run_one(&calls[idx], &available, gate, can_run));
-                poll_after_result(gate);
+                report_result(gate.sink, call, results[idx].as_ref());
             }
             continue;
         }
-        let mut admitted: Vec<usize> = Vec::new();
-        for idx in batch {
+        let mut admitted = Vec::new();
+        for &idx in &batch {
+            gate.sink.tool_call(&calls[idx]);
             if *gate.canceled || !can_run() {
-                break;
+                continue;
             }
             match admit(&calls[idx], &available, gate, can_run) {
                 Admission::Run => admitted.push(idx),
@@ -1658,26 +1658,32 @@ fn run_calls(
             }
             poll_after_result(gate);
         }
-        if *gate.canceled || !can_run() {
-            return results;
+        if !admitted.is_empty() && !*gate.canceled && can_run() {
+            let group: Vec<ToolCall> = admitted.iter().map(|&idx| calls[idx].clone()).collect();
+            let offload_dir = gate.tools.offload_dir().map(std::path::Path::to_path_buf);
+            let outputs = gate.tools.invoke_group(&group);
+            for (&idx, (output, is_error)) in admitted.iter().zip(outputs) {
+                emit_tool_output(gate.sink, &calls[idx], &output);
+                results[idx] = Some(ToolResultData {
+                    text: cap_tool_output(&calls[idx], output, is_error, offload_dir.as_deref()),
+                    blocks: Vec::new(),
+                    is_error,
+                });
+            }
+            poll_after_result(gate);
         }
-        let group: Vec<ToolCall> = admitted.iter().map(|&idx| calls[idx].clone()).collect();
-        if group.is_empty() {
-            continue;
+        for idx in batch {
+            report_result(gate.sink, &calls[idx], results[idx].as_ref());
         }
-        let offload_dir = gate.tools.offload_dir().map(std::path::Path::to_path_buf);
-        let outputs = gate.tools.invoke_group(&group);
-        for (&idx, (output, is_error)) in admitted.iter().zip(outputs) {
-            emit_tool_output(gate.sink, &calls[idx], &output);
-            results[idx] = Some(ToolResultData {
-                text: cap_tool_output(&calls[idx], output, is_error, offload_dir.as_deref()),
-                blocks: Vec::new(),
-                is_error,
-            });
-        }
-        poll_after_result(gate);
     }
     results
+}
+
+fn report_result(sink: &mut dyn EventSink, call: &ToolCall, result: Option<&ToolResultData>) {
+    match result {
+        Some(obs) => sink.tool_result_blocks(&call.id, &obs.text, &obs.blocks, obs.is_error),
+        None => sink.tool_result_blocks(&call.id, NOT_RUN, &[], true),
+    }
 }
 
 fn batch_class(tools: &dyn ToolHost, name: &str) -> BatchClass {

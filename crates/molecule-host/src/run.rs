@@ -110,6 +110,10 @@ struct ForwardingEventSink {
 
 #[async_trait::async_trait]
 impl EventSink for ForwardingEventSink {
+    fn model_usage(&self, path: &str, usage: crate::hooks::Usage) {
+        self.external.model_usage(path, usage);
+    }
+
     async fn emit(&self, path: &str, event: Event) {
         let size = event_payload_bytes(&event);
         let tagged = TaggedEvent {
@@ -588,12 +592,13 @@ impl Host {
                         outcome
                     });
 
+                tracing::info!(status=?res.as_ref().map(|out|out.status).ok(),failed=res.is_err(),"agent finished");
                 cleanup_state.shutdown_children().await;
                 finished_inner.store(true, Ordering::Release);
                 cancel_notify_inner.notify_waiters();
                 res
             }
-            .in_current_span()
+            .instrument(tracing::info_span!("gen_ai.agent",gen_ai.operation.name="invoke_agent",molecule.agent.path="root"))
             .with_current_subscriber(),
         );
 

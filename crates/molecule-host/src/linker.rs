@@ -31,6 +31,9 @@ const MAX_POLICY_PERMITS: usize = 64;
 static HOST_TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TracedModelStream {
+    first_error: Option<anyhow::Error>,
+    started: Instant,
+    first_delta: bool,
     stream: Box<dyn ModelCompletionStream>,
     span: tracing::Span,
 }
@@ -49,9 +52,9 @@ struct RunResources {
     tool_spans: Vec<(String, String, tracing::Span)>,
     /// Single-use `(name, args_json)` permits granted when `policy/check`
     /// returns `Allow` or when a pending `Ask` is approved via `control/poll`.
-    approved_tool_permits: VecDeque<(String, String)>,
+    approved_tool_permits: VecDeque<ToolCall>,
     /// Pending `Ask(approval_id)` -> `(name, args_json)` awaiting approval.
-    pending_approvals: HashMap<String, (String, String)>,
+    pending_approvals: HashMap<String, ToolCall>,
     /// Approval ids observed as `approved: true` in `control/poll` before
     /// `policy/check` returned `Ask(id)`.
     pre_approved_ids: VecDeque<String>,
@@ -69,24 +72,19 @@ impl RunResources {
         self.next_id
     }
 
-    fn push_permit(&mut self, name: String, args_json: String) {
+    fn push_permit(&mut self, call: ToolCall) {
         if self.approved_tool_permits.len() >= MAX_POLICY_PERMITS {
             self.approved_tool_permits.pop_front();
         }
-        self.approved_tool_permits.push_back((name, args_json));
+        self.approved_tool_permits.push_back(call);
     }
 
-    fn take_permit(&mut self, name: &str, args_json: &str) -> bool {
-        if let Some(pos) = self
+    fn take_permit(&mut self, name: &str, args_json: &str) -> Option<String> {
+        let pos = self
             .approved_tool_permits
             .iter()
-            .position(|(n, a)| n == name && a == args_json)
-        {
-            self.approved_tool_permits.remove(pos);
-            true
-        } else {
-            false
-        }
+            .position(|call| call.name == name && call.args_json == args_json)?;
+        self.approved_tool_permits.remove(pos).map(|call| call.id)
     }
 
     fn push_pre_approved(&mut self, id: String) {
@@ -108,13 +106,13 @@ impl RunResources {
         }
     }
 
-    fn record_pending_approval(&mut self, id: String, name: String, args_json: String) {
+    fn record_pending_approval(&mut self, id: String, call: ToolCall) {
         if self.pending_approvals.len() >= MAX_POLICY_PERMITS
             && let Some(oldest) = self.pending_approvals.keys().next().cloned()
         {
             self.pending_approvals.remove(&oldest);
         }
-        self.pending_approvals.insert(id, (name, args_json));
+        self.pending_approvals.insert(id, call);
     }
 }
 
@@ -418,9 +416,8 @@ impl bindings::molecule::agent::control::Host for Arc<RunState> {
             for msg in &messages {
                 if let Control::Approval(approval) = msg {
                     if approval.approved {
-                        if let Some((name, args_json)) = res.pending_approvals.remove(&approval.id)
-                        {
-                            res.push_permit(name, args_json);
+                        if let Some(call) = res.pending_approvals.remove(&approval.id) {
+                            res.push_permit(call);
                         } else {
                             res.push_pre_approved(approval.id.clone());
                         }
@@ -448,6 +445,10 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
                     gen_ai.operation.name = "execute_tool",
                     gen_ai.tool.name = %call.name,
                     gen_ai.tool.call.id = %call.id,
+                    molecule.agent.path=%self.event_path,
+                    molecule.outcome=tracing::field::Empty,
+                    molecule.skill.revision=tracing::field::Empty,
+                    otel.status_code=tracing::field::Empty,
                 );
                 self.resources.lock().await.tool_spans.push((
                     call.id.clone(),
@@ -462,7 +463,25 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
                     .iter()
                     .rposition(|(id, _, _)| id == &result.id)
                 {
-                    guard.tool_spans.remove(pos);
+                    let (_, name, span) = guard.tool_spans.remove(pos);
+                    span.record(
+                        "molecule.outcome",
+                        if result.is_error { "error" } else { "success" },
+                    );
+                    if result.is_error {
+                        span.record("otel.status_code", "ERROR");
+                    }
+                    if matches!(name.as_str(), "load_skill" | "read_skill_file")
+                        && !result.is_error
+                        && let Ok(body) = serde_json::from_str::<serde_json::Value>(&result.output)
+                        && let Some(rev) = body["revision"].as_str()
+                        && rev.strip_prefix("sha256:").is_some_and(|hex| {
+                            hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                    {
+                        span.record("molecule.skill.revision", rev);
+                        tracing::info!(parent:&span,revision=rev,remote=body["server"].is_string(),"skill delivered");
+                    }
                 }
             }
             _ => {}
@@ -908,6 +927,7 @@ async fn finish_agent_job(jobs: crate::jobs::SessionJobs, native_id: String) {
                     Status::Deadline => "deadline",
                 },
                 "answer": outcome.answer,
+                "usage":{"input_tokens":outcome.usage.input_tokens,"output_tokens":outcome.usage.output_tokens,"cached_input_tokens":outcome.usage.cached_input_tokens},
             });
             jobs.finish_agent(
                 &native_id,
@@ -966,6 +986,20 @@ fn provider_model_error(error: anyhow::Error) -> bindings::molecule::model::chat
     }
 }
 
+impl RunState {
+    fn account_usage(&self, span: &tracing::Span, usage: crate::hooks::Usage) {
+        span.record("gen_ai.usage.input_tokens", usage.input_tokens);
+        span.record("gen_ai.usage.output_tokens", usage.output_tokens);
+        if let Some(n) = usage.cached_input_tokens {
+            span.record("gen_ai.usage.cache_read.input_tokens", n);
+        }
+        for total in std::iter::once(&self.usage).chain(&self.usage_ancestors) {
+            crate::spawn::add_usage(&mut total.lock().expect("usage lock"), &usage);
+        }
+        self.event_sink.model_usage(&self.event_path, usage);
+    }
+}
+
 impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
     async fn next(
         &mut self,
@@ -978,13 +1012,30 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         if let Some(stream) = stream {
             let mut stream_guard = stream.lock().await;
             let span = stream_guard.span.clone();
-            stream_guard
+            if stream_guard.first_error.is_some() {
+                return None;
+            }
+            match stream_guard
                 .stream
                 .next_delta()
-                .instrument(span)
+                .instrument(span.clone())
                 .await
-                .ok()
-                .flatten()
+            {
+                Ok(delta) => {
+                    if delta.is_some() && !stream_guard.first_delta {
+                        span.record(
+                            "molecule.first_delta_ms",
+                            stream_guard.started.elapsed().as_millis() as u64,
+                        );
+                        stream_guard.first_delta = true;
+                    }
+                    delta
+                }
+                Err(e) => {
+                    stream_guard.first_error = Some(e);
+                    None
+                }
+            }
         } else {
             None
         }
@@ -997,46 +1048,50 @@ impl bindings::molecule::model::chat::HostCompletionStream for Arc<RunState> {
         bindings::molecule::model::chat::Completion,
         bindings::molecule::model::chat::ModelError,
     > {
-        let stream = {
-            let guard = self.resources.lock().await;
-            guard.streams.get(&self_.rep()).cloned()
+        // Consume the handle before awaiting the provider. A second finish cannot bill again.
+        let stream = self
+            .resources
+            .lock()
+            .await
+            .streams
+            .remove(&self_.rep())
+            .ok_or_else(|| model_error("completion stream already finished or unknown"))?;
+        let mut guard = stream.lock().await;
+        let span = guard.span.clone();
+        let result = match guard.first_error.take() {
+            Some(e) => Err(e),
+            None => guard.stream.finish().instrument(span.clone()).await,
         };
-        if let Some(stream) = stream {
-            let mut stream_guard = stream.lock().await;
-            let span = stream_guard.span.clone();
-            let completion = stream_guard
-                .stream
-                .finish()
-                .instrument(span.clone())
-                .await
-                .map_err(provider_model_error)?;
-            span.record("gen_ai.usage.input_tokens", completion.usage.input_tokens);
-            span.record("gen_ai.usage.output_tokens", completion.usage.output_tokens);
-            if let Some(cached) = completion.usage.cached_input_tokens {
-                span.record("gen_ai.usage.cache_read.input_tokens", cached);
-            }
-            crate::spawn::add_usage(
-                &mut self.usage.lock().expect("usage lock"),
-                &completion.usage,
-            );
-            for ancestor in &self.usage_ancestors {
-                crate::spawn::add_usage(
-                    &mut ancestor.lock().expect("usage lock"),
-                    &completion.usage,
-                );
-            }
-            Ok(completion)
-        } else {
-            Err(model_error("completion stream not found"))
+        let usage = result
+            .as_ref()
+            .ok()
+            .map(|c| c.usage)
+            .or_else(|| guard.stream.reported_usage());
+        span.record(
+            "molecule.outcome",
+            if result.is_ok() { "success" } else { "error" },
+        );
+        if result.is_err() {
+            span.record("otel.status_code", "ERROR");
         }
+        if let Some(usage) = usage {
+            self.account_usage(&span, usage);
+        }
+        result.map_err(provider_model_error)
     }
 
     async fn drop(
         &mut self,
         rep: Resource<bindings::molecule::model::chat::CompletionStream>,
     ) -> wasmtime::Result<()> {
-        let mut guard = self.resources.lock().await;
-        guard.streams.remove(&rep.rep());
+        let stream = self.resources.lock().await.streams.remove(&rep.rep());
+        if let Some(stream) = stream {
+            let guard = stream.lock().await;
+            guard.span.record("molecule.outcome", "abandoned");
+            if let Some(usage) = guard.stream.reported_usage() {
+                self.account_usage(&guard.span, usage);
+            }
+        }
         Ok(())
     }
 }
@@ -1071,6 +1126,12 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
         let span = tracing::info_span!(
             "gen_ai.model",
             gen_ai.operation.name = "chat",
+            molecule.agent.path = %self.event_path,
+            molecule.message_count=req.messages.len(),
+            molecule.tool_count=req.tools.len(),
+            molecule.first_delta_ms=tracing::field::Empty,
+            molecule.outcome=tracing::field::Empty,
+            otel.status_code=tracing::field::Empty,
             gen_ai.request.model = tracing::field::Empty,
             gen_ai.usage.input_tokens = tracing::field::Empty,
             gen_ai.usage.output_tokens = tracing::field::Empty,
@@ -1079,6 +1140,7 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
         if let Some(model) = provider.model_name() {
             span.record("gen_ai.request.model", model);
         }
+        let started = Instant::now();
         match provider.complete(req).instrument(span.clone()).await {
             Ok(stream) => {
                 let mut guard = self.resources.lock().await;
@@ -1091,11 +1153,21 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
                 let id = guard.alloc_id();
                 guard.streams.insert(
                     id,
-                    Arc::new(tokio::sync::Mutex::new(TracedModelStream { stream, span })),
+                    Arc::new(tokio::sync::Mutex::new(TracedModelStream {
+                        stream,
+                        span,
+                        started,
+                        first_delta: false,
+                        first_error: None,
+                    })),
                 );
                 Ok(Resource::new_own(id))
             }
-            Err(e) => Err(provider_model_error(e)),
+            Err(e) => {
+                span.record("molecule.outcome", "error");
+                span.record("otel.status_code", "ERROR");
+                Err(provider_model_error(e))
+            }
         }
     }
 }
@@ -1357,8 +1429,8 @@ impl bindings::molecule::tools::call::Host for Arc<RunState> {
         // (and approved via `control/poll` if `Ask`). If no permit exists
         // (e.g. a custom component calling `tools/call::invoke` directly or
         // mutating args after `policy/check`), enforce `policy_hook` right here.
-        let has_permit = self.resources.lock().await.take_permit(&name, &args_json);
-        if !has_permit {
+        let permit_id = self.resources.lock().await.take_permit(&name, &args_json);
+        if permit_id.is_none() {
             let call_id = format!(
                 "host-tool-{}",
                 HOST_TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed)
@@ -1449,21 +1521,18 @@ impl bindings::molecule::tools::call::Host for Arc<RunState> {
                 .tool_spans
                 .iter()
                 .rev()
-                .find(|(_, tool_name, _)| tool_name == &name)
+                .find(|(id, _, _)| Some(id) == permit_id.as_ref())
                 .map(|(_, _, span)| span.clone())
         };
+        let execution = tracing::info_span!(parent:active_span.as_ref().and_then(tracing::Span::id).or_else(||tracing::Span::current().id()),"molecule.tool.dispatch",gen_ai.tool.name=%name);
         let invoke_fut = crate::workspace::TOOL_WORKSPACE.scope(
             self.workspace.clone(),
             provider.invoke_rich_for_job(name, args_json, job),
         );
-        let mut output = match active_span {
-            Some(span) => {
-                use tracing::Instrument as _;
-                invoke_fut.instrument(span).await
-            }
-            None => invoke_fut.await,
-        }
-        .map_err(|e| format!("{e:#}"))?;
+        let mut output = invoke_fut
+            .instrument(execution)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
         externalize_tool_output_images(&self.workspace, &self.in_memory_blobs, &mut output.blocks)
             .await;
         Ok(output)
@@ -1520,20 +1589,32 @@ impl bindings::molecule::policy::check::Host for Arc<RunState> {
         call: bindings::molecule::policy::check::ToolCall,
     ) -> bindings::molecule::policy::check::Verdict {
         let job = self.job_identity();
-        match self.policy_hook.check_for_job(&call, job).await {
+        let policy = tracing::info_span!("molecule.policy",gen_ai.tool.call.id=%call.id,decision=tracing::field::Empty);
+        let result = self
+            .policy_hook
+            .check_for_job(&call, job)
+            .instrument(policy.clone())
+            .await;
+        policy.record(
+            "decision",
+            match &result {
+                Ok(PolicyVerdict::Allow) => "allow",
+                Ok(PolicyVerdict::Ask(_)) => "ask",
+                Ok(PolicyVerdict::Deny(_)) => "deny",
+                Err(_) => "error",
+            },
+        );
+        match result {
             Ok(PolicyVerdict::Allow) => {
-                self.resources
-                    .lock()
-                    .await
-                    .push_permit(call.name, call.args_json);
+                self.resources.lock().await.push_permit(call);
                 bindings::molecule::policy::check::Verdict::Allow
             }
             Ok(PolicyVerdict::Ask(id)) => {
                 let mut res = self.resources.lock().await;
                 if res.take_pre_approved(&id) {
-                    res.push_permit(call.name, call.args_json);
+                    res.push_permit(call);
                 } else {
-                    res.record_pending_approval(id.clone(), call.name, call.args_json);
+                    res.record_pending_approval(id.clone(), call);
                 }
                 bindings::molecule::policy::check::Verdict::Ask(id)
             }
@@ -1625,6 +1706,59 @@ mod tests {
     };
     use crate::workspace::WorkspaceMode;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn stream_failure_is_preserved_and_charged_once() {
+        use crate::bindings::molecule::model::chat::HostCompletionStream;
+        struct Failed;
+        #[async_trait::async_trait]
+        impl ModelCompletionStream for Failed {
+            fn reported_usage(&self) -> Option<crate::hooks::Usage> {
+                Some(crate::hooks::Usage {
+                    input_tokens: 13,
+                    output_tokens: 5,
+                    cached_input_tokens: Some(8),
+                })
+            }
+            async fn next_delta(&mut self) -> anyhow::Result<Option<crate::hooks::ModelDelta>> {
+                anyhow::bail!("stream failed")
+            }
+            async fn finish(&mut self) -> anyhow::Result<crate::hooks::Completion> {
+                unreachable!()
+            }
+        }
+        let work = tempfile::tempdir().unwrap();
+        let mut state = progress_run_state(
+            work.path(),
+            Registry::new(Registry::default_engine().unwrap()).unwrap(),
+        );
+        state.resources.lock().await.streams.insert(
+            1,
+            Arc::new(tokio::sync::Mutex::new(TracedModelStream {
+                stream: Box::new(Failed),
+                span: tracing::Span::none(),
+                started: Instant::now(),
+                first_error: None,
+                first_delta: false,
+            })),
+        );
+        assert!(
+            HostCompletionStream::next(&mut state, Resource::new_borrow(1))
+                .await
+                .is_none()
+        );
+        let error = HostCompletionStream::finish(&mut state, Resource::new_borrow(1))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("stream failed"));
+        assert!(
+            HostCompletionStream::finish(&mut state, Resource::new_borrow(1))
+                .await
+                .is_err()
+        );
+        assert_eq!(state.metered_usage().input_tokens, 13);
+        assert_eq!(state.metered_usage().cached_input_tokens, Some(8));
+    }
 
     #[test]
     fn provider_errors_preserve_kind_and_partial_text() {

@@ -33,6 +33,11 @@ pub struct ModelFailure {
 /// Stream of model deltas plus the final completion.
 #[async_trait]
 pub trait ModelCompletionStream: Send + Sync {
+    /// Last provider-reported counts, including usage received before an error.
+    fn reported_usage(&self) -> Option<Usage> {
+        None
+    }
+
     async fn next_delta(&mut self) -> anyhow::Result<Option<ModelDelta>>;
     async fn finish(&mut self) -> anyhow::Result<Completion>;
 }
@@ -254,6 +259,9 @@ impl ControlSource for EmptyControlSource {
 /// Event sink trait (events tagged with a run path such as `root` or `root/child-2`).
 #[async_trait]
 pub trait EventSink: Send + Sync {
+    /// Authoritative host usage, once per metered attempt, independent of guest events.
+    fn model_usage(&self, _path: &str, _usage: Usage) {}
+
     async fn emit(&self, path: &str, event: Event);
 }
 

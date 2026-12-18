@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use molecule_host::hooks::{
-    ActionSpace, AgentConfig, AgentLimits, ChatRequest, CommandCapabilities, Completion,
-    ControlSource, EventSink, GitRemote, HostConfig, ModelCompletionStream, ModelDelta,
-    ModelProvider, PolicyHook, RunRequest, SessionStore, SpawnPolicy, Status,
+    ActionSpace, AgentConfig, AgentLimits, CommandCapabilities, ControlSource, EventSink,
+    GitRemote, HostConfig, ModelProvider, PolicyHook, RunRequest, SessionStore, SpawnPolicy,
+    Status,
 };
 use molecule_host::http::{DefaultHttpHandler, HttpHandler};
 use molecule_host::jobs::SessionJobs;
@@ -582,6 +582,17 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
         model.input_cost_per_mtok,
         model.output_cost_per_mtok,
     );
+    if run_limits.cost_limit_usd.is_some() {
+        anyhow::ensure!(
+            in_rate.is_finite()
+                && out_rate.is_finite()
+                && in_rate >= 0.0
+                && out_rate >= 0.0
+                && (in_rate > 0.0 || model.input_cost_per_mtok.is_some())
+                && (out_rate > 0.0 || model.output_cost_per_mtok.is_some()),
+            "cost limit requires known pricing. Configure input_cost_per_mtok and output_cost_per_mtok for this model"
+        );
+    }
     let cost = Arc::new(CostTracker::new(
         in_rate,
         out_rate,
@@ -665,14 +676,10 @@ fn prepare_runtime(opts: &CommonOpts<'_>) -> anyhow::Result<PreparedRuntime> {
         human.clone(),
     )?);
 
-    let metered_provider: Arc<dyn ModelProvider> = Arc::new(MeteredModelProvider {
-        inner: provider,
-        sink: sink.clone(),
-    });
     let mut config = HostConfig::new(registry.clone())
         .limits(limits)
         .shell_enabled(shell_enabled)
-        .model_provider(metered_provider)
+        .model_provider(provider)
         .event_sink(sink.clone() as Arc<dyn EventSink>)
         .control_source(control.clone())
         .policy_hook(policy.clone())
@@ -1528,48 +1535,5 @@ impl SessionStore for FileSessionStore {
 
     async fn save(&self, _conversation_id: &str, session: &[u8]) -> anyhow::Result<()> {
         self.save_latest(session)
-    }
-}
-
-/// Wraps a [`ModelProvider`] to record every completion's token usage directly
-/// into [`CliEventSink`] / [`CostTracker`] so `/usage`, `--cost-limit`, and
-/// trajectory usage work live on every model turn.
-struct MeteredModelProvider {
-    inner: Arc<dyn ModelProvider>,
-    sink: Arc<CliEventSink>,
-}
-
-struct MeteredStream {
-    inner: Box<dyn ModelCompletionStream>,
-    sink: Arc<CliEventSink>,
-}
-
-#[async_trait::async_trait]
-impl ModelProvider for MeteredModelProvider {
-    async fn complete(
-        &self,
-        request: ChatRequest,
-    ) -> anyhow::Result<Box<dyn ModelCompletionStream>> {
-        let inner = self.inner.complete(request).await?;
-        Ok(Box::new(MeteredStream {
-            inner,
-            sink: self.sink.clone(),
-        }))
-    }
-}
-
-#[async_trait::async_trait]
-impl ModelCompletionStream for MeteredStream {
-    async fn next_delta(&mut self) -> anyhow::Result<Option<ModelDelta>> {
-        self.inner.next_delta().await
-    }
-
-    async fn finish(&mut self) -> anyhow::Result<Completion> {
-        let completion = self.inner.finish().await?;
-        self.sink.record_model_usage(
-            completion.usage.input_tokens,
-            completion.usage.output_tokens,
-        );
-        Ok(completion)
     }
 }

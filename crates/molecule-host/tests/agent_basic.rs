@@ -1072,3 +1072,42 @@ async fn test_agent_externalizes_and_downscales_large_images_across_turns() -> a
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn shell_off_skill_activation_is_progressive() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let work = tempfile::tempdir()?;
+    let skills = tempfile::tempdir()?;
+    let dir = skills.path().join("debug");
+    std::fs::create_dir_all(dir.join("references"))?;
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: debug\ndescription: >-\n  Diagnose failures\n  using evidence.\n---\nFirst reproduce the defect.",
+    )?;
+    std::fs::write(dir.join("references/example.md"), "private-fixture-content")?;
+    let model = ScriptedModel::new(vec![
+        call_turn("load_skill", r#"{"name":"debug"}"#),
+        call_turn(
+            "read_skill_file",
+            r#"{"name":"debug","path":"references/example.md"}"#,
+        ),
+        text_turn("done"),
+    ]);
+    let mut req = request("debug", ActionSpace::Tools);
+    req.config.shell_enabled = false;
+    let ws = workspace_in(work.path()).with_skills_dir(Some(skills.path().to_owned()));
+    host_with(model.clone())?
+        .run_agent(&bytes, ws, req)
+        .join()
+        .await?;
+    let reqs = model.requests();
+    let seen = |i: usize, needle: &str| reqs[i].messages.iter().any(|m| m.content.contains(needle));
+    assert!(seen(0, "Diagnose failures using evidence."));
+    assert!(!seen(0, "First reproduce"));
+    assert!(seen(1, "First reproduce"));
+    assert!(!seen(1, "private-fixture-content"));
+    assert!(seen(2, "private-fixture-content"));
+    Ok(())
+}

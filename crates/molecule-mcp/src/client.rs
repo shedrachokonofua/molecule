@@ -2965,6 +2965,35 @@ mod tests {
 
     use axum::response::IntoResponse;
 
+    #[test]
+    fn manifest_tracks_supporting_files_and_stable_order() {
+        use rmcp::model::{Skill, SkillFrontmatter, SkillResource};
+        let uri = "skill://team/debug/SKILL.md";
+        let main = SkillResource::from_bytes(uri, b"main");
+        let file =
+            |bytes: &[u8]| SkillResource::from_bytes("skill://team/debug/refs/one.md", bytes);
+        let make = |files| Skill::new(uri, SkillFrontmatter::new("debug", "Details"), files);
+        let first = make(SkillResources::Files(vec![main.clone(), file(b"one")]));
+        let (paths, revision) = skill_manifest(&first).unwrap();
+        assert!(paths.contains_key("refs/one.md"));
+        assert_eq!(
+            revision,
+            skill_manifest(&make(SkillResources::Files(vec![
+                file(b"one"),
+                main.clone()
+            ])))
+            .unwrap()
+            .1
+        );
+        assert_ne!(
+            revision,
+            skill_manifest(&make(SkillResources::Files(vec![main, file(b"two")])))
+                .unwrap()
+                .1
+        );
+        assert!(skill_manifest(&make(SkillResources::Dynamic)).is_err());
+    }
+
     #[tokio::test]
     async fn direct_list_tasks_mrtr_resume_and_fifo_serialization() {
         let active_writes = Arc::new(AtomicUsize::new(0));

@@ -189,6 +189,15 @@ async fn model_and_tool_spans_record_metadata_without_content() -> anyhow::Resul
         tool.1.0.get("gen_ai.tool.call.id").map(String::as_str),
         Some("call-1")
     );
+    assert_eq!(
+        tool.1.0.get("molecule.outcome").map(String::as_str),
+        Some("error")
+    );
+    assert_eq!(
+        model.1.0.get("molecule.outcome").map(String::as_str),
+        Some("success")
+    );
+    assert!(spans.1.iter().any(|(name, _)| name == "gen_ai.agent"));
     for (_, fields) in &spans.1 {
         for value in fields.0.values() {
             assert!(
