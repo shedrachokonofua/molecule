@@ -439,6 +439,9 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
     async fn emit(&mut self, e: bindings::molecule::agent::events::Event) {
         use bindings::molecule::agent::types::Event;
         match &e {
+            Event::Checkpoint(bytes) => {
+                tracing::info_span!("molecule.checkpoint",molecule.checkpoint_bytes=bytes.len(),molecule.agent.path=%self.event_path).in_scope(||{});
+            }
             Event::ToolCall(call) => {
                 let span = tracing::info_span!(
                     "gen_ai.tool",
@@ -1128,6 +1131,9 @@ impl bindings::molecule::model::chat::Host for Arc<RunState> {
             gen_ai.operation.name = "chat",
             molecule.agent.path = %self.event_path,
             molecule.message_count=req.messages.len(),
+            molecule.input_bytes=req.messages.iter().map(|m|m.content.len()).sum::<usize>(),
+            molecule.schema_bytes=req.tools.iter().map(|t|t.parameters_json.len()+t.description.len()+t.name.len()).sum::<usize>(),
+            molecule.skill_count=req.messages.iter().filter(|m|matches!(m.role,crate::hooks::Role::System) && m.content.starts_with("Available skills (")).map(|m|m.content.lines().filter(|s|s.starts_with("- ")).count()).sum::<usize>(),
             molecule.tool_count=req.tools.len(),
             molecule.first_delta_ms=tracing::field::Empty,
             molecule.outcome=tracing::field::Empty,

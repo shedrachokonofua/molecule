@@ -13,7 +13,7 @@ Files and artifacts: exact paths, important changes, and where to find relevant 
 Decisions: choices made and their rationale.\n\
 Errors and unresolved issues: exact error messages, failed attempts, and remaining blockers.\n\
 Next steps: concrete actions to continue.\n\
-Preserve specific identifiers and facts; do not invent details. Plain text only; do not call tools.";
+Preserve relevant loaded skill names and revisions for reloading with load_skill. Preserve specific identifiers and facts; do not invent details. Plain text only; do not call tools.";
 
 /// Splits the base system prompt and optional `/skills` catalog into distinct
 /// `Role::System` message blocks so Anthropic/proxy prompt caching can place
@@ -1062,7 +1062,7 @@ mod component {
             if matches!(
                 call.name.as_str(),
                 "load_skill" | "read_skill_file" | "search_skills"
-            ) && !self.skills.prompt().is_empty()
+            ) && !self.skills.is_empty()
             {
                 let result = self
                     .skills

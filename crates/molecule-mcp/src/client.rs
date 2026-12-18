@@ -1572,8 +1572,28 @@ impl McpToolProvider {
         }
     }
 
+    async fn skill_client(&self, server: &str) -> anyhow::Result<Lease> {
+        let (_target, _key, _slot, client) = self.lease_server(server).await?;
+        let peer_info = client.peer_info();
+        let negotiated = peer_info.as_deref().map(|info| &info.protocol_version);
+        anyhow::ensure!(
+            negotiated.is_some_and(|version| *version >= ProtocolVersion::V_2026_07_28),
+            "MCP server {} negotiated protocol version {} which does not support SEP-2640 skills (requires >= {})",
+            server,
+            negotiated.map(ProtocolVersion::as_str).unwrap_or("unknown"),
+            ProtocolVersion::V_2026_07_28,
+        );
+        anyhow::ensure!(
+            peer_info
+                .as_deref()
+                .is_some_and(|info| info.capabilities.supports_skills()),
+            "skill server unavailable"
+        );
+        Ok(client)
+    }
+
     async fn skill_catalog(&self, server: &str) -> anyhow::Result<Vec<Value>> {
-        let (_, _, _slot, client) = self.lease_server(server).await?;
+        let client = self.skill_client(server).await?;
         let merged = client.list_all_skills_with_cache_hint().await?;
         Ok(merged
             .items
@@ -1636,22 +1656,12 @@ impl McpToolProvider {
                 json!({"items":items,"unavailable":unavailable}).to_string(),
             ));
         }
-        anyhow::ensure!(servers.contains(&args.server), "skill server unavailable");
         if args.action == "list" {
             return Ok(text_output(serde_json::to_string(
                 &self.skill_catalog(&args.server).await?,
             )?));
         }
-        let (_target, _key, _slot, client) = self.lease_server(&args.server).await?;
-        let peer_info = client.peer_info();
-        let negotiated = peer_info.as_deref().map(|info| &info.protocol_version);
-        anyhow::ensure!(
-            negotiated.is_some_and(|version| *version >= ProtocolVersion::V_2026_07_28),
-            "MCP server {} negotiated protocol version {} which does not support SEP-2640 skills (requires >= {})",
-            args.server,
-            negotiated.map(ProtocolVersion::as_str).unwrap_or("unknown"),
-            ProtocolVersion::V_2026_07_28,
-        );
+        let client = self.skill_client(&args.server).await?;
         let uri = args
             .uri
             .ok_or_else(|| anyhow::anyhow!("skill URI required"))?;
@@ -3588,6 +3598,11 @@ mod tests {
 
     #[tokio::test]
     async fn modern_2026_07_28_server_negotiates_discover_and_exposes_mcp_skills() {
+        const MAIN: &str = "---\nname: deploy-guide\ndescription: >-\n  Deployment workflow\n---\nUse the deploy guide.";
+        const URI: &str = "skill://deploy-guide/SKILL.md";
+        const REF: &str = "skill://deploy-guide/refs/check.md";
+        let reads = Arc::new(AtomicUsize::new(0));
+        let requests = reads.clone();
         let discover_calls = Arc::new(AtomicUsize::new(0));
         let init_calls = Arc::new(AtomicUsize::new(0));
         let skills_list_calls = Arc::new(AtomicUsize::new(0));
@@ -3603,6 +3618,7 @@ mod tests {
         let app = axum::Router::new().route(
             "/mcp",
             axum::routing::post(move |headers: axum::http::HeaderMap, body: bytes::Bytes| {
+                let requests=requests.clone();
                 let dc = dc.clone();
                 let ic = ic.clone();
                 let sc = sc.clone();
@@ -3611,7 +3627,16 @@ mod tests {
                 async move {
                     let msg: Value = serde_json::from_slice(&body).unwrap();
                     let id = msg["id"].clone();
+                    let entry=json!({"uri":URI,"frontmatter":{"name":"deploy-guide","description":"Deployment workflow"},
+                        "resources":[rmcp::model::SkillResource::from_bytes(URI,MAIN.as_bytes()),rmcp::model::SkillResource::from_bytes(REF,b"check details")]});
                     match msg["method"].as_str() {
+                        Some("skills/get")=>axum::Json(json!({"jsonrpc":"2.0","id":id,"result":{"resultType":"complete","ttlMs":60000,"cacheScope":"public","skill":entry}})).into_response(),
+                        Some("resources/read")=>{
+                            requests.fetch_add(1,SeqCst);
+                            let uri=msg["params"]["uri"].as_str().unwrap();
+                            let text=match uri{URI=>MAIN,REF=>"check details",_=>panic!("unexpected uri")};
+                            axum::Json(json!({"jsonrpc":"2.0","id":id,"result":{"resultType":"complete","ttlMs":60000,"cacheScope":"public","contents":[{"uri":uri,"text":text}]}})).into_response()
+                        }
                         Some("server/discover") => {
                             dc.fetch_add(1, SeqCst);
                             *sdh.lock().unwrap() = headers
@@ -3687,14 +3712,7 @@ mod tests {
                                     "resultType": "complete",
                                     "ttlMs": 60000,
                                     "cacheScope": "public",
-                                    "skills": [{
-                                        "uri": "skill://deploy-guide/SKILL.md",
-                                        "frontmatter": {
-                                            "name": "deploy-guide",
-                                            "description": "Deployment workflow"
-                                        },
-                                        "resources": "dynamic"
-                                    }]
+                                    "skills": [entry]
                                 }
                             }))
                             .into_response()
@@ -3758,6 +3776,26 @@ mod tests {
             seen_skills_meta_version.lock().unwrap().as_deref(),
             Some("2026-07-28")
         );
+
+        let revision =
+            serde_json::from_str::<Value>(&skills_out.text).unwrap()[0]["revision"].clone();
+        assert!(revision.is_string());
+        assert_eq!(reads.load(SeqCst), 0);
+        let call = |action: &str, version: &Value| {
+            provider.invoke_rich(provider.meta_names.skills.clone(),json!({"action":action,"server":"modern","uri":URI,"revision":version,"path":"refs/check.md"}).to_string())
+        };
+        assert!(call("get", &json!("old")).await.is_err());
+        assert_eq!(reads.load(SeqCst), 0);
+        let output = call("get", &revision).await.unwrap();
+        assert!(
+            output.text.contains("Use the deploy guide.") && output.text.contains("refs/check.md")
+        );
+        assert_eq!(reads.load(SeqCst), 1);
+        let output = call("read", &revision).await.unwrap();
+        assert!(output.text.contains("check details"));
+        assert_eq!(reads.load(SeqCst), 2);
+        call("get", &revision).await.unwrap();
+        assert_eq!(reads.load(SeqCst), 2);
 
         // McpToolCache preserves protocol_version so a fresh provider on a warm cache
         // still exposes mcp_skills without reconnecting.

@@ -592,13 +592,22 @@ impl Host {
                         outcome
                     });
 
-                tracing::info!(status=?res.as_ref().map(|out|out.status).ok(),failed=res.is_err(),"agent finished");
+                let status = res
+                    .as_ref()
+                    .map(|out| format!("{:?}", out.status))
+                    .unwrap_or_else(|_| "error".to_owned());
+                tracing::Span::current().record("molecule.outcome", status.as_str());
                 cleanup_state.shutdown_children().await;
                 finished_inner.store(true, Ordering::Release);
                 cancel_notify_inner.notify_waiters();
                 res
             }
-            .instrument(tracing::info_span!("gen_ai.agent",gen_ai.operation.name="invoke_agent",molecule.agent.path="root"))
+            .instrument(tracing::info_span!(
+                "gen_ai.agent",
+                gen_ai.operation.name = "invoke_agent",
+                molecule.agent.path = "root",
+                molecule.outcome = tracing::field::Empty
+            ))
             .with_current_subscriber(),
         );
 

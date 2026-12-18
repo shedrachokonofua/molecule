@@ -248,8 +248,54 @@ Each `mcp.<server>.<tool>(args)` call goes back to the host, through the policy 
 | **Long-running Tasks** | SEP-2663 (`io.modelcontextprotocol/tasks`) | `tasks/get` polling with progress streaming and cancellation |
 | **MRTR and elicitation** | SEP-2322 | Answers `roots/list` inside the loop; pauses on form or URL elicitation, prompts in `molecule chat`, and resumes via `resume_pending_mrtr` |
 | **Events** | SEP-3415 (`io.modelcontextprotocol/events`) | `mcp__molecule__mcp_events` (`list`, `poll`, `subscribe`, `drain`) backed by a bounded `McpEventHub` |
-| **Skills** | SEP-2640 (`io.modelcontextprotocol/skills`) | `mcp__molecule__mcp_skills` (`list`, `get`, `materialize`) with a SHA-256 verified `McpSkillCache`, written under `/skills/mcp/<server>/<skill>/` without shadowing local skills |
+| **Skills** | SEP-2640 (`io.modelcontextprotocol/skills`) | `mcp__molecule__mcp_skills` (`catalog`, `list`, `get`, `read`, `materialize`) with SHA-256 and size verification, lazy file reads and a private read-only guest mount for materialization |
 | **Resources and prompts** | Core MCP | Capability-gated `mcp__molecule__mcp_resources` and `mcp__molecule__mcp_prompts` |
+
+### Loading skills
+
+Mount local skills with `--skills DIR`. Each immediate subdirectory needs a
+`SKILL.md` with YAML `name` and `description` fields. Folded and literal
+descriptions are supported. The stock agent also discovers static skills
+from connected MCP servers advertising the skills extension. It lists up to
+64 entries in the prompt. The following tools work with the shell disabled.
+
+| Tool | Example arguments | Result |
+|---|---|---|
+| `search_skills` | `{"query":"debug","offset":0}` | Up to 32 matching descriptions |
+| `load_skill` | `{"name":"debugging-discipline"}` | Local instructions, revision and directory entries |
+| `load_skill` | `{"name":"meridian/deploy-guide"}` | Server identity, manifest revision, verified instructions and list of files |
+| `read_skill_file` | `{"name":"meridian/deploy-guide","path":"refs/check.md"}` | The requested text file |
+
+Remote manifests are checked again at load time. If the revision changed,
+start a new run to refresh discovery. Dynamic manifests without digests
+cannot be loaded. Only configure sources you trust to supply instructions.
+The explicit MCP `materialize` action returns the actual guest path under
+`/remote-skills/<revision>/mcp/<server>/<skill>/` for hosted calls.
+This directory lasts for the run and its dependent jobs. Re-materialize on
+a later run. The local skills directory remains untouched.
+
+### Inspecting a run
+
+Set `MOLECULE_TRACE_FILE` to a new filename outside the workspace before
+starting the standalone CLI. For example, run the following from a project.
+
+```sh
+MOLECULE_TRACE_FILE="$HOME/molecule-run.ndjson" molecule run "Explain the test suite"
+```
+
+Open [the run inspector](tools/trace-viewer.html) locally in a browser and
+choose that file. It reads closed spans with relative microsecond timestamps,
+parent IDs, model usage, tool and policy timings, and skill revisions where
+available. Some spans overlap. A logical tool interval includes policy and
+waiting. Provider dispatch is a separate span. The viewer sums model usage
+only. A missing provider count can leave totals incomplete.
+
+The CLI refuses to overwrite a recording. Trace metadata includes model and
+tool identifiers. The separate `-o` trajectory can contain prompts, reasoning,
+arguments and results. Keep both files private. Embedders own their tracing
+subscriber and can implement `EventSink::model_usage` for per-agent usage.
+Implement `ModelCompletionStream::reported_usage` to expose known counts on
+failed streams. Guest usage events do not charge the CLI meter a second time.
 
 ## Reference
 

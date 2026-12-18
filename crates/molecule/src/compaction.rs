@@ -36,7 +36,7 @@ Use these concise sections:\n\
 - Progress/Decisions: completed work, key findings, choices made and their rationale.\n\
 - Files/Commands: exact file paths read or edited, important commands run, and any offloaded output paths.\n\
 - Current State & Next Steps: unresolved errors/blockers, in-progress state, and concrete next actions.\n\
-Preserve specific identifiers, file paths, and error messages; do not invent details. Do not duplicate instructions from AGENTS.md files (they will be re-loaded automatically when those directories are accessed again).";
+Preserve relevant loaded skill names and revisions for reloading with load_skill. Preserve specific identifiers, file paths, and error messages; do not invent details. Do not duplicate instructions from AGENTS.md files (they will be re-loaded automatically when those directories are accessed again).";
 
 /// Minimum number of alphanumeric characters required for a compaction summary
 /// to be considered meaningful (rejects empty/trivial replies like `"ok"` or `"N/A"`).

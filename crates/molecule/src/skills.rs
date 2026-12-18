@@ -136,6 +136,10 @@ impl Catalog {
         }));
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn prompt(&self) -> String {
         let mut visible: Vec<_> = self.entries.iter().map(|(s, _)| s.clone()).collect();
         visible.sort_by(|a, b| a.name.cmp(&b.name));
@@ -184,27 +188,60 @@ impl Catalog {
             None
         };
         match source {
-            Source::Remote{tool,server,uri,revision}=>remote(tool,json!({"server":server,"uri":uri,"revision":revision,"action":if path.is_some(){"read"}else{"get"},"path":path}).to_string()),
-            Source::Local(dir)=>{
-                let mut file=dir.clone();
+            Source::Remote {
+                tool,
+                server,
+                uri,
+                revision,
+            } => {
+                let operation = if path.is_some() { "read" } else { "get" };
+                let args = json!({"server":server,"uri":uri,"revision":revision,"action":operation,"path":path});
+                remote(tool, args.to_string())
+            }
+            Source::Local(dir) => {
+                let mut file = dir.clone();
                 for part in path.unwrap_or("SKILL.md").split('/') {
-                    if matches!(part,""|"."|"..") || part.contains(['\\',':']) {return Err("invalid skill path".into());}
+                    if matches!(part, "" | "." | "..") || part.contains(['\\', ':']) {
+                        return Err("invalid skill path".into());
+                    }
                     file.push(part);
-                    if file.symlink_metadata().map_err(|e|e.to_string())?.is_symlink(){return Err("skill symlink unsupported".into());}
+                    if file
+                        .symlink_metadata()
+                        .map_err(|e| e.to_string())?
+                        .is_symlink()
+                    {
+                        return Err("skill symlink unsupported".into());
+                    }
                 }
                 use std::io::Read;
-                let mut content=String::new();
-                let input=std::fs::File::open(&file).map_err(|e|e.to_string())?;
-                if !input.metadata().map_err(|e|e.to_string())?.is_file(){return Err("expected regular file".into());}
-                input.take(1024*1024+1).read_to_string(&mut content).map_err(|e|e.to_string())?;
-                if content.len()>1024*1024 {return Err("skill file too large for inline loading".into());}
-                let mut out=json!({"origin":"local","skill":name,"base":dir,"revision":revision(content.as_bytes())});
-                if path.is_some(){out["content"]=json!(content);}else{
-                    if parse_front_matter(&content).as_ref()!=Some(skill){return Err("skill metadata changed".into());}
-                    let mut files:Vec<_>=std::fs::read_dir(dir).map_err(|e|e.to_string())?.flatten().take(64).map(|e|e.file_name().to_string_lossy().into_owned()).collect();
+                let mut content = String::new();
+                let input = std::fs::File::open(&file).map_err(|e| e.to_string())?;
+                if !input.metadata().map_err(|e| e.to_string())?.is_file() {
+                    return Err("expected regular file".into());
+                }
+                input
+                    .take(1024 * 1024 + 1)
+                    .read_to_string(&mut content)
+                    .map_err(|e| e.to_string())?;
+                if content.len() > 1024 * 1024 {
+                    return Err("skill file too large for inline loading".into());
+                }
+                let mut out = json!({"origin":"local","skill":name,"base":dir,"revision":revision(content.as_bytes())});
+                if path.is_some() {
+                    out["content"] = json!(content);
+                } else {
+                    if parse_front_matter(&content).as_ref() != Some(skill) {
+                        return Err("skill metadata changed".into());
+                    }
+                    let mut files: Vec<_> = std::fs::read_dir(dir)
+                        .map_err(|e| e.to_string())?
+                        .flatten()
+                        .take(64)
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect();
                     files.sort();
-                    out["files"]=json!(files);
-                    out["skillMd"]=json!(content);
+                    out["files"] = json!(files);
+                    out["skillMd"] = json!(content);
                 }
                 Ok(out.to_string())
             }

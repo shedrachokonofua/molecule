@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Molecule · Run inspector</title>
+<style>
+*{box-sizing:border-box}body{color:#182c36;background:#f3f6f6;font:15px/1.5 system-ui;margin:0}
+main{max-width:1160px;margin:auto;padding:4vw}header,section{display:flex;gap:16px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+h1{letter-spacing:-.04em;margin:4px 0;font-size:32px}small{letter-spacing:.14em;font-weight:700;color:#216558}
+button,label{font:inherit;cursor:pointer}label{background:#165f54;color:white;padding:10px 18px;border-radius:8px}
+label:focus-within{outline:3px solid #bb7400}input{position:absolute;width:1px;opacity:0}
+article,details{background:white;border-radius:10px;padding:18px}article{flex:1;min-width:130px}
+strong{display:block;font-size:24px;font-variant-numeric:tabular-nums}
+#chart{margin:20px 0}button{display:grid;grid-template-columns:30% 1fr 85px;width:100%;text-align:left;background:white;gap:12px;align-items:center;border:0;border-bottom:1px solid #e3ebed;padding:10px;color:inherit;font-size:14px}
+button[aria-pressed=true]{background:#d9ebe6;font-weight:600}button:hover{background:#e7f0ee}
+span{overflow-wrap:anywhere}i{background:repeating-linear-gradient(90deg,#e8eeef 0 1px,transparent 1px 20%);display:block;padding:6px 0}b{height:12px;min-width:2px;display:block;border-radius:3px}
+time{text-align:right;font-variant-numeric:tabular-nums}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+summary{cursor:pointer;font-weight:600}#status{overflow-wrap:anywhere;color:#536673}
+@media(max-width:550px){button{grid-template-columns:1fr 80px}i{grid-area:2/1/3/3}}
+</style>
+<main>
+<header><div><small>MOLECULE / TELEMETRY</small><h1>Run inspector</h1></div>
+<label>Open trace<input type="file" id="file"></label></header>
+<p id="status" role="status">Choose a MOLECULE_TRACE_FILE recording. Processing stays in this browser.</p>
+<section id="stats"></section>
+<div id="chart"></div>
+<details open hidden id="detail"><summary>Span details</summary><pre id="fields"></pre></details>
+</main>
+<script>
+const byId=id=>document.getElementById(id)
+function node(tag,text){const n=document.createElement(tag);n.textContent=text;return n}
+function display(rows){
+  if(!rows.length||rows.some(r=>r.version!==1||typeof r.name!=='string'||!r.fields||
+    !Number.isFinite(r.start_us)||!Number.isFinite(r.duration_us)||r.start_us<0||r.duration_us<0))throw Error('Invalid trace record')
+  rows.sort((a,b)=>a.start_us-b.start_us||b.duration_us-a.duration_us)
+  const start=rows[0].start_us,total=rows.reduce((t,r)=>Math.max(t,r.start_us+r.duration_us-start),1)
+  const models=rows.filter(r=>r.name==='gen_ai.model')
+  const sum=k=>models.reduce((s,r)=>s+(Number(r.fields['gen_ai.usage.'+k])||0),0)
+  const missing=models.filter(r=>!('gen_ai.usage.input_tokens' in r.fields)).length
+  const stats=byId('stats')
+  stats.replaceChildren()
+  for(const [label,value] of [['Elapsed',(total/1e6).toFixed(2)+' s'],['Model requests',models.length],['Input tokens',sum('input_tokens')],['Cached input',sum('cache_read.input_tokens')],['Output tokens',sum('output_tokens')]]){
+    const item=node('article',label);item.append(node('strong',value.toLocaleString()));stats.append(item)
+  }
+  byId('status').textContent=rows.length+' spans · '+missing+' model requests without usage · Select a span for details'
+  const chart=byId('chart');chart.replaceChildren()
+  let selected
+  for(const row of rows){
+    const f=row.fields,failed=f['otel.status_code']==='ERROR'||['error','Failed','Canceled','Stuck','Deadline','MaxTurns'].includes(f['molecule.outcome'])
+    const button=node('button',''),track=node('i',''),bar=node('b','')
+    const label=[row.name,f['gen_ai.tool.name']||f['gen_ai.request.model']||f.action||f.decision||f['molecule.agent.path'],failed?'⚠':''].filter(Boolean).join(' · ')
+    bar.style.marginLeft=(row.start_us-start)*100/total+'%'
+    bar.style.width=row.duration_us*100/total+'%'
+    bar.style.background=failed?'#bc4039':row.name==='gen_ai.model'?'#425cb0':row.name==='gen_ai.agent'?'#164334':'#23877b'
+    track.append(bar);button.append(node('span',label),track,node('time',(row.duration_us/1000).toLocaleString(undefined,{maximumFractionDigits:1})+' ms'))
+    button.setAttribute('aria-pressed','false')
+    button.onclick=()=>{
+      selected?.setAttribute('aria-pressed','false');selected=button;button.setAttribute('aria-pressed','true')
+      byId('fields').textContent=JSON.stringify(row,null,2);byId('detail').hidden=false
+    }
+    chart.append(button)
+  }
+  chart.firstChild.click()
+}
+byId('file').onchange=async e=>{
+  const file=e.target.files[0];if(!file)return
+  try{display((await file.text()).trim().split(/\r?\n/).map(line=>JSON.parse(line)))}
+  catch{byId('status').textContent='Could not read this file. Choose a complete Molecule NDJSON span recording.';byId('chart').replaceChildren();byId('stats').replaceChildren();byId('detail').hidden=true}
+}
+</script>
+</html>
