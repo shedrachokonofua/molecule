@@ -45,6 +45,7 @@ molecule's contract is a small set of WIT packages, versioned in `wit/`:
 | `molecule:tools/call` | agent imports (optional) | extra tools the embedder offers (e.g. MCP), listed and invoked by name |
 | `molecule:policy/check` | agent imports | allow, deny or ask for each tool call before it runs (§2.5) |
 | `wasi:filesystem` | agent imports | the workspace, preopened as `/work`; skills, read-only, as `/skills` (§2.6) |
+| `molecule:workspace/remote` | agent imports | an embedder's remote workspace (e.g. a VM worktree) that the shell and file tools act on instead of `/work`; `describe()` is `none` for a local run (`2026-12-19-remote-workspace.md`) |
 | `wasi:clocks`, `wasi:random` | agent imports | as usual |
 
 No `wasi:sockets` and no `wasi:http`: an agent reaches the outside only
@@ -225,8 +226,8 @@ A wasmtime embedder that implements the imports in §2:
 - **Commands**: a registry of command components (name → component), loaded
   and precompiled at start.
 - **Embedder hooks**: `model`, `tools`, `policy`, `control`, `git/remote`,
-  session-state storage and event delivery are traits the embedding program
-  implements. The CLI implements them with an OpenAI- or Anthropic-compatible
+  an optional remote workspace, session-state storage and event delivery are
+  traits the embedding program implements. The CLI implements them with an OpenAI- or Anthropic-compatible
   endpoint from its config, keeps session state in a local file per
   conversation, reads steering and cancel from the terminal, and prints
   events; other embedders supply their own.

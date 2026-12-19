@@ -196,6 +196,7 @@ impl HostPlugin for MoleculePlugin {
                 "molecule:policy/check@0.1.0",
                 "molecule:agent/types,events,control,spawn,jobs,blobs,skill-routing@0.1.0",
                 "molecule:tools/call@0.1.0",
+                "molecule:workspace/remote@0.1.0",
             ]
             .into_iter()
             .map(WitInterface::from)

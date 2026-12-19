@@ -6,6 +6,7 @@ pub mod limits;
 pub mod linker;
 pub mod process;
 pub mod registry;
+pub mod remote;
 pub mod routing;
 pub mod run;
 pub mod spawn;

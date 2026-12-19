@@ -1,0 +1,76 @@
+package molecule:workspace@0.1.0;
+
+/// A workspace that lives outside this host (for example a VM holding a git
+/// worktree). When a run has one, the SDK's shell and file tools act on it
+/// instead of the `/work` preopen. Paths are relative to the workspace root:
+/// `src/lib.rs`, with the empty string for the root itself. The host refuses
+/// absolute paths and `..` before the embedder sees them.
+///
+/// Every call carries the id of the tool call it serves, so the host can
+/// trace it under that call and the embedder can audit it.
+interface remote {
+    record info {
+        /// Free text about the environment (toolchains, OS), for tool
+        /// descriptions.
+        description: string,
+        /// Native commands known to be available.
+        commands: list<string>,
+        /// Whether this run may change the workspace.
+        writable: bool,
+    }
+
+    variant fs-error {
+        not-found,
+        /// A conditional write found different content.
+        conflict,
+        /// The file's size in bytes exceeds the requested maximum.
+        too-large(u64),
+        failed(string),
+    }
+
+    record exec-request {
+        /// A bash script.
+        command: string,
+        /// Root-relative working directory; empty is the root.
+        cwd: string,
+        env: list<tuple<string, string>>,
+        stdin: list<u8>,
+        /// Requested bound. The host clamps it to its own maximum and to
+        /// the run's deadline.
+        timeout-ms: option<u64>,
+    }
+
+    record exec-output {
+        /// `none` when the process was killed (timeout or signal).
+        exit-code: option<s32>,
+        stdout: list<u8>,
+        stderr: list<u8>,
+        /// Output beyond the host's per-stream bound was dropped.
+        truncated: bool,
+        timed-out: bool,
+    }
+
+    record grep-match {
+        /// Root-relative file path.
+        path: string,
+        /// 1-based line number.
+        line: u64,
+        text: string,
+    }
+
+    /// The run's remote workspace, or `none` when it uses the local `/work`.
+    describe: func() -> option<info>;
+    /// Run one bash script.
+    exec: func(call-id: string, req: exec-request) -> result<exec-output, string>;
+    /// Read a whole file, refusing one larger than `max-bytes`.
+    read-file: func(call-id: string, path: string, max-bytes: u64) -> result<list<u8>, fs-error>;
+    /// Create or overwrite a file, creating parent directories. With
+    /// `expect`, write only if the file currently holds exactly those bytes.
+    write-file: func(call-id: string, path: string, content: list<u8>, expect: option<list<u8>>) -> result<_, fs-error>;
+    /// Root-relative regular files matching `pattern` (glob syntax, `*`
+    /// crossing `/`). May return a superset; the caller filters and sorts.
+    glob: func(call-id: string, pattern: string) -> result<list<string>, string>;
+    /// Lines matching a Rust `regex` pattern under `path` (a file or a
+    /// directory), at most `max-matches`, ordered by path then line.
+    grep: func(call-id: string, pattern: string, path: string, max-matches: u32) -> result<list<grep-match>, string>;
+}

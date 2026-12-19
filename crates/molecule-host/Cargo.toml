@@ -20,7 +20,7 @@ http-body-util = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 url = "2"
 wit-parser = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "io-util", "fs"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time", "io-util", "fs", "process"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

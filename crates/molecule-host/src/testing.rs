@@ -233,6 +233,256 @@ impl crate::hooks::ModelProvider for ScriptedModel {
     }
 }
 
+/// A [`crate::hooks::RemoteWorkspace`] over a local directory, running
+/// scripts with the host's `bash`. It is the test double for embedders' remote
+/// workspaces and a reference for implementing one: it confines paths after
+/// resolving symlinks, honors timeouts and output bounds, implements
+/// conditional writes, and returns a superset for `glob`.
+///
+/// Every call is recorded as `op path` (or `exec <command>`) in [`Self::calls`].
+pub struct LocalRemoteWorkspace {
+    root: PathBuf,
+    info: crate::hooks::RemoteWorkspaceInfo,
+    calls: std::sync::Mutex<Vec<String>>,
+    contexts: std::sync::Mutex<Vec<crate::hooks::RemoteCallContext>>,
+}
+
+impl LocalRemoteWorkspace {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        let root: PathBuf = root.into();
+        let root = root.canonicalize().unwrap_or(root);
+        Self {
+            root,
+            info: crate::hooks::RemoteWorkspaceInfo {
+                description: "local test directory".to_string(),
+                commands: vec!["bash".to_string()],
+            },
+            calls: std::sync::Mutex::new(Vec::new()),
+            contexts: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn with_info(mut self, info: crate::hooks::RemoteWorkspaceInfo) -> Self {
+        self.info = info;
+        self
+    }
+
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// Every operation so far, in order.
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("calls lock").clone()
+    }
+
+    /// The context of every operation so far, in order.
+    pub fn contexts(&self) -> Vec<crate::hooks::RemoteCallContext> {
+        self.contexts.lock().expect("contexts lock").clone()
+    }
+
+    fn record(&self, ctx: &crate::hooks::RemoteCallContext, call: String) {
+        self.calls.lock().expect("calls lock").push(call);
+        self.contexts
+            .lock()
+            .expect("contexts lock")
+            .push(ctx.clone());
+    }
+
+    /// `rel` under the root, refusing any symlink on the way.
+    fn resolve(&self, rel: &str) -> Result<PathBuf, crate::hooks::RemoteFsError> {
+        let mut full = self.root.clone();
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            if part == ".." || part == "." {
+                return Err(crate::hooks::RemoteFsError::Failed(format!(
+                    "path `{rel}` is not confined"
+                )));
+            }
+            full.push(part);
+            if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(crate::hooks::RemoteFsError::Failed(format!(
+                    "path `{rel}` goes through a symbolic link"
+                )));
+            }
+        }
+        Ok(full)
+    }
+
+    fn files_under(&self, dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(std::fs::DirEntry::path);
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                self.files_under(&entry.path(), out);
+            } else if kind.is_file() {
+                out.push(entry.path());
+            }
+        }
+    }
+
+    fn relative(&self, path: &std::path::Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::hooks::RemoteWorkspace for LocalRemoteWorkspace {
+    async fn describe(&self) -> anyhow::Result<crate::hooks::RemoteWorkspaceInfo> {
+        Ok(self.info.clone())
+    }
+
+    async fn exec(
+        &self,
+        ctx: &crate::hooks::RemoteCallContext,
+        req: crate::hooks::RemoteExecRequest,
+    ) -> anyhow::Result<crate::hooks::RemoteExecOutput> {
+        use tokio::io::AsyncWriteExt as _;
+        self.record(ctx, format!("exec {}", req.command));
+        if req.read_only {
+            anyhow::bail!("this test workspace cannot enforce read-only execs");
+        }
+        let cwd = self.resolve(&req.cwd).map_err(anyhow::Error::msg)?;
+        let mut child = tokio::process::Command::new("bash")
+            .arg("-c")
+            .arg(&req.command)
+            .current_dir(cwd)
+            .envs(req.env)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&req.stdin).await?;
+        }
+        match tokio::time::timeout(req.timeout, child.wait_with_output()).await {
+            Ok(output) => {
+                let output = output?;
+                let mut out = crate::hooks::RemoteExecOutput {
+                    exit_code: output.status.code(),
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                    truncated: false,
+                    timed_out: false,
+                };
+                for stream in [&mut out.stdout, &mut out.stderr] {
+                    if stream.len() > req.max_output_bytes {
+                        stream.truncate(req.max_output_bytes);
+                        out.truncated = true;
+                    }
+                }
+                Ok(out)
+            }
+            // Dropping the future kills the child (`kill_on_drop`).
+            Err(_) => Ok(crate::hooks::RemoteExecOutput {
+                exit_code: None,
+                timed_out: true,
+                ..Default::default()
+            }),
+        }
+    }
+
+    async fn read_file(
+        &self,
+        ctx: &crate::hooks::RemoteCallContext,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, crate::hooks::RemoteFsError> {
+        self.record(ctx, format!("read_file {path}"));
+        let full = self.resolve(path)?;
+        let meta = std::fs::metadata(&full).map_err(|_| crate::hooks::RemoteFsError::NotFound)?;
+        if !meta.is_file() {
+            return Err(crate::hooks::RemoteFsError::NotFound);
+        }
+        if meta.len() > max_bytes {
+            return Err(crate::hooks::RemoteFsError::TooLarge(meta.len()));
+        }
+        std::fs::read(&full).map_err(|e| crate::hooks::RemoteFsError::Failed(e.to_string()))
+    }
+
+    async fn write_file(
+        &self,
+        ctx: &crate::hooks::RemoteCallContext,
+        path: &str,
+        content: Vec<u8>,
+        expect: Option<Vec<u8>>,
+    ) -> Result<(), crate::hooks::RemoteFsError> {
+        self.record(ctx, format!("write_file {path}"));
+        let full = self.resolve(path)?;
+        if let Some(expect) = expect
+            && std::fs::read(&full).ok() != Some(expect)
+        {
+            return Err(crate::hooks::RemoteFsError::Conflict);
+        }
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| crate::hooks::RemoteFsError::Failed(e.to_string()))?;
+        }
+        std::fs::write(&full, content)
+            .map_err(|e| crate::hooks::RemoteFsError::Failed(e.to_string()))
+    }
+
+    async fn glob(
+        &self,
+        ctx: &crate::hooks::RemoteCallContext,
+        pattern: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        self.record(ctx, format!("glob {pattern}"));
+        // A superset: every regular file. The caller applies the pattern.
+        let mut files = Vec::new();
+        self.files_under(&self.root, &mut files);
+        Ok(files.iter().map(|f| self.relative(f)).collect())
+    }
+
+    async fn grep(
+        &self,
+        ctx: &crate::hooks::RemoteCallContext,
+        pattern: &str,
+        path: &str,
+        max_matches: usize,
+    ) -> anyhow::Result<Vec<crate::hooks::RemoteGrepMatch>> {
+        self.record(ctx, format!("grep {pattern} {path}"));
+        let re = regex::Regex::new(pattern)?;
+        let target = self.resolve(path).map_err(anyhow::Error::msg)?;
+        let mut files = Vec::new();
+        if target.is_file() {
+            files.push(target);
+        } else if target.is_dir() {
+            self.files_under(&target, &mut files);
+        } else {
+            anyhow::bail!("path not found: {path}");
+        }
+        let mut matches = Vec::new();
+        for file in files {
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            for (index, line) in text.lines().enumerate() {
+                if matches.len() >= max_matches {
+                    return Ok(matches);
+                }
+                if re.is_match(line) {
+                    matches.push(crate::hooks::RemoteGrepMatch {
+                        path: self.relative(&file),
+                        line: index as u64 + 1,
+                        text: line.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(matches)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

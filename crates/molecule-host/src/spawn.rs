@@ -264,11 +264,20 @@ pub async fn spawn_child_at(
     event_path: Option<String>,
     job: Option<String>,
 ) -> anyhow::Result<ChildHandle> {
-    let (workspace, scratch) = child_workspace(
-        &parent.workspace,
-        req.workspace.unwrap_or(WitWorkspaceMode::Shared),
-        req.subpath.as_deref(),
-    )?;
+    let mode = req.workspace.unwrap_or(WitWorkspaceMode::Shared);
+    // A child of a remote-workspace run keeps the remote workspace (narrowed
+    // by `subpath`) unless it asked for scratch. Its local directory then only
+    // holds molecule's own files, so the subpath does not apply to it.
+    let remote = match &parent.remote {
+        Some(scope) => scope.child(mode, req.subpath.as_deref())?,
+        None => None,
+    };
+    let local_subpath = if remote.is_some() {
+        None
+    } else {
+        req.subpath.as_deref()
+    };
+    let (workspace, scratch) = child_workspace(&parent.workspace, mode, local_subpath)?;
 
     let component = match &req.agent {
         Some(name) => parent
@@ -316,6 +325,7 @@ pub async fn spawn_child_at(
         event_path.unwrap_or_else(|| format!("{}/child-{child_index}", parent.event_path));
     let child_deadline = parent_deadline;
     let mut child_state = parent.child_state(workspace.clone(), depth_remaining, child_path);
+    child_state.remote = remote;
     child_state.agent_config = Some(request.config.clone());
     child_state.deadline_at = child_deadline;
     let is_job = job.is_some();

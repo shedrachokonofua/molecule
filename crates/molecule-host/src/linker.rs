@@ -150,6 +150,9 @@ pub struct RunState {
     pub subagent_provider: Option<Arc<dyn ModelProvider>>,
     pub skill_router: Option<crate::routing::SkillRouter>,
     pub tool_provider: Option<Arc<dyn ToolProvider>>,
+    /// The remote workspace this run's shell and file tools act on, scoped
+    /// for this run. `None` keeps the local workspace.
+    pub remote: Option<crate::remote::RemoteScope>,
     pub policy_hook: Arc<dyn PolicyHook>,
     pub control_source: Arc<dyn ControlSource>,
     pub event_sink: Arc<dyn EventSink>,
@@ -226,6 +229,7 @@ impl RunState {
             subagent_provider: None,
             skill_router: None,
             tool_provider: None,
+            remote: None,
             policy_hook: Arc::new(DefaultPolicyHook),
             control_source: Arc::new(EmptyControlSource),
             event_sink: Arc::new(NoopEventSink),
@@ -298,6 +302,9 @@ impl RunState {
             compaction_provider: config.compaction_provider.clone(),
             skill_router: config.skill_router.clone(),
             tool_provider: config.tool_provider.clone(),
+            remote: config.remote_workspace.clone().map(|workspace| {
+                crate::remote::RemoteScope::new(workspace, config.remote_exec_timeout)
+            }),
             policy_hook: config.policy_hook.clone(),
             control_source: config.control_source.clone(),
             event_sink: config.event_sink.clone(),
@@ -358,6 +365,7 @@ impl RunState {
         child.compaction_provider = self.compaction_provider.clone();
         child.skill_router = self.skill_router.clone();
         child.tool_provider = self.tool_provider.clone();
+        child.remote = self.remote.clone();
         child.policy_hook = self.policy_hook.clone();
         child.control_source = self.control_source.clone();
         child.event_sink = self.event_sink.clone();
@@ -816,7 +824,9 @@ fn missing_snapshot(native_id: &str) -> bindings::molecule::agent::types::JobSna
 
 impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
     async fn enabled(&mut self) -> bool {
-        self.shell_enabled && self.jobs.is_some()
+        // Background jobs run wasm commands on the local workspace, which a
+        // remote-workspace run does not use.
+        self.shell_enabled && self.jobs.is_some() && self.remote.is_none()
     }
 
     async fn start_command(
@@ -828,6 +838,9 @@ impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
     ) -> Result<Resource<bindings::molecule::agent::jobs::Job>, String> {
         if !self.shell_enabled {
             return Err("shell execution is disabled for this run".to_string());
+        }
+        if self.remote.is_some() {
+            return Err("background jobs are not supported with a remote workspace".to_string());
         }
         let jobs = self
             .jobs
@@ -1792,6 +1805,207 @@ impl bindings::molecule::policy::check::Host for Arc<RunState> {
 }
 
 // ---------------------------------------------------------------------------
+// molecule:workspace/remote
+// ---------------------------------------------------------------------------
+impl RunState {
+    /// The remote scope, or the error a call made without one returns.
+    fn remote_scope(&self) -> Result<&crate::remote::RemoteScope, String> {
+        self.remote
+            .as_ref()
+            .ok_or_else(|| "this run has no remote workspace".to_string())
+    }
+
+    /// Context and span for one remote call. The span is a child of the tool
+    /// call's `gen_ai.tool` span and carries the same `gen_ai.*` attributes,
+    /// so a remote call traces exactly like a local one.
+    async fn remote_call(
+        &self,
+        call_id: &str,
+        op: &'static str,
+    ) -> (crate::hooks::RemoteCallContext, tracing::Span) {
+        let (name, parent) = {
+            let guard = self.resources.lock().await;
+            guard
+                .tool_spans
+                .iter()
+                .rev()
+                .find(|(id, _, _)| id == call_id)
+                .map(|(_, name, span)| (name.clone(), span.id()))
+                .unwrap_or_default()
+        };
+        let span = tracing::info_span!(
+            parent: parent.or_else(|| tracing::Span::current().id()),
+            "molecule.workspace.remote",
+            gen_ai.operation.name = "execute_tool",
+            gen_ai.tool.name = %name,
+            gen_ai.tool.call.id = %call_id,
+            molecule.agent.path = %self.event_path,
+            molecule.remote.op = op,
+            molecule.outcome = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
+        );
+        let ctx = crate::hooks::RemoteCallContext {
+            tool_call_id: call_id.to_string(),
+            agent_path: self.event_path.clone(),
+            job: self.job_identity(),
+        };
+        (ctx, span)
+    }
+}
+
+fn record_remote_outcome(span: &tracing::Span, ok: bool) {
+    span.record("molecule.outcome", if ok { "success" } else { "error" });
+    if !ok {
+        span.record("otel.status_code", "ERROR");
+    }
+}
+
+fn wit_fs_error(
+    error: crate::hooks::RemoteFsError,
+) -> bindings::molecule::workspace::remote::FsError {
+    use bindings::molecule::workspace::remote::FsError;
+    match error {
+        crate::hooks::RemoteFsError::NotFound => FsError::NotFound,
+        crate::hooks::RemoteFsError::Conflict => FsError::Conflict,
+        crate::hooks::RemoteFsError::TooLarge(size) => FsError::TooLarge(size),
+        crate::hooks::RemoteFsError::Failed(message) => FsError::Failed(message),
+    }
+}
+
+impl bindings::molecule::workspace::remote::Host for Arc<RunState> {
+    async fn describe(&mut self) -> Option<bindings::molecule::workspace::remote::Info> {
+        let scope = self.remote.as_ref()?;
+        let info = match scope.describe().await {
+            Ok(info) => info,
+            Err(error) => {
+                // The workspace is still remote: falling back to the local
+                // `/work` would silently act on the wrong tree.
+                tracing::warn!(error = %format!("{error:#}"), "remote workspace describe failed");
+                crate::hooks::RemoteWorkspaceInfo::default()
+            }
+        };
+        Some(bindings::molecule::workspace::remote::Info {
+            description: info.description,
+            commands: info.commands,
+            writable: scope.writable(),
+        })
+    }
+
+    async fn exec(
+        &mut self,
+        call_id: String,
+        req: bindings::molecule::workspace::remote::ExecRequest,
+    ) -> Result<bindings::molecule::workspace::remote::ExecOutput, String> {
+        if !self.shell_enabled {
+            return Err("shell execution is disabled for this run".to_string());
+        }
+        let scope = self.remote_scope()?;
+        let (ctx, span) = self.remote_call(&call_id, "exec").await;
+        // `agent_env` stays authoritative over guest-supplied variables, as
+        // for local commands.
+        let mut env = req.env;
+        for (k, v) in self.agent_env.iter() {
+            env.retain(|(ek, _)| ek != k);
+            env.push((k.clone(), v.clone()));
+        }
+        let result = scope
+            .exec(
+                &ctx,
+                req.command,
+                &req.cwd,
+                env,
+                req.stdin,
+                req.timeout_ms,
+                self.deadline_at,
+            )
+            .instrument(span.clone())
+            .await;
+        record_remote_outcome(
+            &span,
+            matches!(&result, Ok(out) if out.exit_code == Some(0) && !out.timed_out),
+        );
+        result.map(|out| bindings::molecule::workspace::remote::ExecOutput {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+            truncated: out.truncated,
+            timed_out: out.timed_out,
+        })
+    }
+
+    async fn read_file(
+        &mut self,
+        call_id: String,
+        path: String,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, bindings::molecule::workspace::remote::FsError> {
+        let scope = self
+            .remote_scope()
+            .map_err(bindings::molecule::workspace::remote::FsError::Failed)?;
+        let (ctx, span) = self.remote_call(&call_id, "read_file").await;
+        let result = scope
+            .read_file(&ctx, &path, max_bytes)
+            .instrument(span.clone())
+            .await;
+        record_remote_outcome(&span, result.is_ok());
+        result.map_err(wit_fs_error)
+    }
+
+    async fn write_file(
+        &mut self,
+        call_id: String,
+        path: String,
+        content: Vec<u8>,
+        expect: Option<Vec<u8>>,
+    ) -> Result<(), bindings::molecule::workspace::remote::FsError> {
+        let scope = self
+            .remote_scope()
+            .map_err(bindings::molecule::workspace::remote::FsError::Failed)?;
+        let (ctx, span) = self.remote_call(&call_id, "write_file").await;
+        let result = scope
+            .write_file(&ctx, &path, content, expect)
+            .instrument(span.clone())
+            .await;
+        record_remote_outcome(&span, result.is_ok());
+        result.map_err(wit_fs_error)
+    }
+
+    async fn glob(&mut self, call_id: String, pattern: String) -> Result<Vec<String>, String> {
+        let scope = self.remote_scope()?;
+        let (ctx, span) = self.remote_call(&call_id, "glob").await;
+        let result = scope.glob(&ctx, &pattern).instrument(span.clone()).await;
+        record_remote_outcome(&span, result.is_ok());
+        result
+    }
+
+    async fn grep(
+        &mut self,
+        call_id: String,
+        pattern: String,
+        path: String,
+        max_matches: u32,
+    ) -> Result<Vec<bindings::molecule::workspace::remote::GrepMatch>, String> {
+        let scope = self.remote_scope()?;
+        let (ctx, span) = self.remote_call(&call_id, "grep").await;
+        let result = scope
+            .grep(&ctx, &pattern, &path, max_matches as usize)
+            .instrument(span.clone())
+            .await;
+        record_remote_outcome(&span, result.is_ok());
+        result.map(|matches| {
+            matches
+                .into_iter()
+                .map(|m| bindings::molecule::workspace::remote::GrepMatch {
+                    path: m.path,
+                    line: m.line,
+                    text: m.text,
+                })
+                .collect()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Linker registration functions
 // ---------------------------------------------------------------------------
 
@@ -1810,6 +2024,7 @@ pub fn add_to_linker<T: Send + 'static>(
     bindings::molecule::process::spawn::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::tools::call::add_to_linker::<T, RunStateData>(linker, get)?;
     bindings::molecule::policy::check::add_to_linker::<T, RunStateData>(linker, get)?;
+    bindings::molecule::workspace::remote::add_to_linker::<T, RunStateData>(linker, get)?;
     Ok(())
 }
 

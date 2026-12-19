@@ -98,6 +98,150 @@ pub trait ToolProvider: Send + Sync {
     }
 }
 
+/// Where one remote workspace call comes from, for audit and tracing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCallContext {
+    /// The tool call this operation serves (`bash`, `read_file`, …).
+    pub tool_call_id: String,
+    /// The run's event path, such as `root` or `root/child-2`.
+    pub agent_path: String,
+    /// The session job running this call, when there is one.
+    pub job: Option<JobIdentity>,
+}
+
+/// What a remote workspace says about itself. Shown to the model in the
+/// remote-mode tool descriptions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteWorkspaceInfo {
+    /// Free text about the environment, e.g. "NixOS 25.11, rust 1.99 via
+    /// flake.nix, node 22".
+    pub description: String,
+    /// Native commands known to be available, e.g. `cargo`, `rg`, `jq`.
+    pub commands: Vec<String>,
+}
+
+/// One bash script to run in the remote workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteExecRequest {
+    /// A bash script, run as `bash -c <command>` (or equivalent).
+    pub command: String,
+    /// Root-relative working directory, already confined; empty is the root.
+    pub cwd: String,
+    pub env: Vec<(String, String)>,
+    pub stdin: Vec<u8>,
+    /// Kill the script (and its process group) after this long and report
+    /// `timed_out`. The host also abandons the call shortly after.
+    pub timeout: std::time::Duration,
+    /// Keep at most this many bytes of each of stdout and stderr, and set
+    /// `truncated` when more was produced.
+    pub max_output_bytes: usize,
+    /// The run may not change the workspace (a read-only subagent). Enforce
+    /// it (e.g. a read-only mount) or refuse the call.
+    pub read_only: bool,
+}
+
+/// What a remote script produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteExecOutput {
+    /// `None` when the script was killed (timeout or signal).
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
+/// A remote file operation that failed in a way the tools distinguish.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RemoteFsError {
+    #[error("not found")]
+    NotFound,
+    /// A conditional write found content other than the expected bytes.
+    #[error("the file changed since it was read")]
+    Conflict,
+    /// The file is this many bytes, more than the caller accepts.
+    #[error("file is {0} bytes, over the limit")]
+    TooLarge(u64),
+    #[error("{0}")]
+    Failed(String),
+}
+
+/// One line `grep` matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteGrepMatch {
+    /// Root-relative path of the file.
+    pub path: String,
+    /// 1-based line number.
+    pub line: u64,
+    pub text: String,
+}
+
+/// A workspace that lives outside this host, such as a VM holding a git
+/// worktree. When [`HostConfig::remote_workspace`] is set, the stock agent's
+/// `bash`, `read_file`, `write_file`, `edit_file`, `glob` and `grep` act on
+/// it instead of the local `/work` preopen (see
+/// `docs/specs/2026-12-19-remote-workspace.md`).
+///
+/// Every `path` and `cwd` is relative to the workspace root, uses `/`, and has
+/// no `..`, `.` or empty components (the empty string is the root): the host
+/// has already refused anything else. Implementations must still confine
+/// paths after resolving symlinks, since only they can see the tree.
+#[async_trait]
+pub trait RemoteWorkspace: Send + Sync {
+    /// Environment facts for tool descriptions. Called once per run.
+    async fn describe(&self) -> anyhow::Result<RemoteWorkspaceInfo>;
+
+    /// Run one bash script. Honor `timeout`, `max_output_bytes` and
+    /// `read_only`. A nonzero exit is a result, not an error; `Err` means the
+    /// script could not be run at all.
+    async fn exec(
+        &self,
+        ctx: &RemoteCallContext,
+        req: RemoteExecRequest,
+    ) -> anyhow::Result<RemoteExecOutput>;
+
+    /// Read a whole regular file. A file over `max_bytes` is
+    /// [`RemoteFsError::TooLarge`] with its size; a missing one (or a
+    /// directory) is [`RemoteFsError::NotFound`].
+    async fn read_file(
+        &self,
+        ctx: &RemoteCallContext,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, RemoteFsError>;
+
+    /// Create or overwrite a file, creating missing parent directories. With
+    /// `expect`, write only if the file exists and holds exactly those bytes,
+    /// atomically with respect to other writers where possible; otherwise
+    /// return [`RemoteFsError::Conflict`].
+    async fn write_file(
+        &self,
+        ctx: &RemoteCallContext,
+        path: &str,
+        content: Vec<u8>,
+        expect: Option<Vec<u8>>,
+    ) -> Result<(), RemoteFsError>;
+
+    /// Root-relative paths of regular files (symlinks not followed) that may
+    /// match `pattern`. Returning a superset is fine (for example every file
+    /// under the pattern's literal prefix): the caller applies the exact
+    /// match, dedupes and sorts.
+    async fn glob(&self, ctx: &RemoteCallContext, pattern: &str) -> anyhow::Result<Vec<String>>;
+
+    /// Lines of text files under `path` (a file or a directory; empty is the
+    /// root) matching Rust `regex` syntax, case-sensitive, at most
+    /// `max_matches`, ordered by path then line. Skipping binary files and
+    /// honoring ignore files (as `rg` does) is allowed. A missing `path` is an
+    /// error.
+    async fn grep(
+        &self,
+        ctx: &RemoteCallContext,
+        pattern: &str,
+        path: &str,
+        max_matches: usize,
+    ) -> anyhow::Result<Vec<RemoteGrepMatch>>;
+}
+
 /// Per-command host capability gating. Every capability defaults to `false` so
 /// command components stay maximally isolated unless explicitly opted in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -380,6 +524,11 @@ pub struct HostConfig {
     pub subagent_provider: Option<Arc<dyn ModelProvider>>,
     pub skill_router: Option<crate::routing::SkillRouter>,
     pub tool_provider: Option<Arc<dyn ToolProvider>>,
+    /// Remote workspace the shell and file tools act on instead of `/work`.
+    /// `None` (the default) keeps the local workspace.
+    pub remote_workspace: Option<Arc<dyn RemoteWorkspace>>,
+    /// Upper bound of one remote `bash` call. The run's deadline also bounds it.
+    pub remote_exec_timeout: std::time::Duration,
     pub policy_hook: Arc<dyn PolicyHook>,
     pub control_source: Arc<dyn ControlSource>,
     pub event_sink: Arc<dyn EventSink>,
@@ -432,6 +581,8 @@ impl HostConfig {
             subagent_provider: None,
             skill_router: None,
             tool_provider: None,
+            remote_workspace: None,
+            remote_exec_timeout: crate::remote::DEFAULT_REMOTE_EXEC_TIMEOUT,
             policy_hook: Arc::new(DefaultPolicyHook),
             control_source: Arc::new(EmptyControlSource),
             event_sink: Arc::new(NoopEventSink),
@@ -490,6 +641,19 @@ impl HostConfig {
 
     pub fn tool_provider(mut self, provider: Arc<dyn ToolProvider>) -> Self {
         self.tool_provider = Some(provider);
+        self
+    }
+
+    /// Runs this session's shell and file tools against `workspace` (see
+    /// [`RemoteWorkspace`]). Background jobs are disabled for such a run.
+    pub fn remote_workspace(mut self, workspace: Arc<dyn RemoteWorkspace>) -> Self {
+        self.remote_workspace = Some(workspace);
+        self
+    }
+
+    /// Upper bound of one remote `bash` call (default 10 minutes).
+    pub fn remote_exec_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.remote_exec_timeout = timeout;
         self
     }
 

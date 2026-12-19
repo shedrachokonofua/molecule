@@ -11,6 +11,7 @@ world agent {
     import molecule:process/spawn@0.1.0;
     import molecule:tools/call@0.1.0;
     import molecule:policy/check@0.1.0;
+    import molecule:workspace/remote@0.1.0;
 
     import wasi:cli/environment@0.2.12;
     import wasi:cli/exit@0.2.12;
