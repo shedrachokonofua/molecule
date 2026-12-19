@@ -1,0 +1,14 @@
+version
+init
+add
+status
+diff
+log
+commit
+branch
+checkout
+show
+clone
+fetch
+pull
+push

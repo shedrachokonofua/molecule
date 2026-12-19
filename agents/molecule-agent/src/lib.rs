@@ -690,10 +690,23 @@ mod component {
                         builtin_parameters(name, has_jobs),
                     ),
                 };
+                // The shell's real command set, so the model does not spend a
+                // call discovering that `sed` or `git rev-parse` is missing.
+                let description = if name == ::molecule::tools::BASH {
+                    format!(
+                        "{description} {}",
+                        ::molecule::shell_guide::bash_environment(
+                            &self::molecule::process::spawn::commands(),
+                            !bash_only,
+                        )
+                    )
+                } else {
+                    description.to_string()
+                };
                 model_types::ToolSpec {
                     name: name.to_string(),
                     title: None,
-                    description: description.to_string(),
+                    description,
                     parameters_json: parameters_json.to_string(),
                     output_schema_json: None,
                     annotations_json: None,

@@ -18,6 +18,10 @@ mod transport;
 
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
+/// The subcommands `run` dispatches, one per line. The SDK includes the same
+/// file to describe git to the model; its test keeps the two in step.
+const SUBCOMMANDS: &str = include_str!("../subcommands.txt");
+
 /// A command native git refuses with exit 1 rather than a fatal (exit 128). The message is
 /// printed to stderr without a `fatal:` prefix; `Silent` exits 1 with nothing on stderr,
 /// for refusals whose explanation is already on stdout.
@@ -244,7 +248,11 @@ fn run(args: &[String], out: &mut Vec<u8>) -> Result<()> {
         "fetch" => remote::fetch(rest, out),
         "pull" => remote::pull(rest, out),
         "push" => remote::push(rest, out),
-        other => Err(format!("unsupported subcommand '{other}'").into()),
+        other => Err(format!(
+            "unsupported subcommand '{other}' (supported: {})",
+            SUBCOMMANDS.split_whitespace().collect::<Vec<_>>().join(", ")
+        )
+        .into()),
     }
 }
 

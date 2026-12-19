@@ -1187,3 +1187,57 @@ async fn skill_router_uses_new_evidence_before_next_inference() -> anyhow::Resul
     assert_eq!(seen(1, "transactions private instructions"), 1);
     Ok(())
 }
+
+/// The bash tool says what the sandbox has, and a missing command's error names
+/// what to use instead.
+#[tokio::test]
+async fn test_bash_describes_the_sandbox_and_teaches_missing_commands() -> anyhow::Result<()> {
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    let model = ScriptedModel::new(vec![
+        call_turn("bash", r#"{"command":"sed -n 1p f; find . -name f"}"#),
+        text_turn("saw it"),
+    ]);
+    let host = host_with(model.clone())?;
+    let dir = tempfile::tempdir()?;
+    host.run_agent(
+        &bytes,
+        workspace_in(dir.path()),
+        request("run it", ActionSpace::Tools),
+    )
+    .join()
+    .await?;
+
+    let requests = model.requests();
+    let bash = requests[0]
+        .tools
+        .iter()
+        .find(|t| t.name == "bash")
+        .expect("bash spec");
+    assert!(
+        bash.description.contains("sandboxed WASI shell"),
+        "{}",
+        bash.description
+    );
+    assert!(
+        bash.description.contains(" cat ") && !bash.description.contains(" sed "),
+        "the command list comes from the registry: {}",
+        bash.description
+    );
+    let observation = &requests[1]
+        .messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("id-bash"))
+        .expect("an observation for the bash call")
+        .content;
+    assert!(
+        observation.contains("sed: command not found\nhint:"),
+        "got: {observation}"
+    );
+    assert!(
+        observation.contains("find: command not found\nhint:"),
+        "got: {observation}"
+    );
+    Ok(())
+}

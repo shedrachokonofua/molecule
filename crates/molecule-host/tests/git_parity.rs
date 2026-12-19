@@ -607,3 +607,29 @@ async fn git_component_global_options_match_native_git() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// An unsupported subcommand is refused with the list a model can use instead.
+#[tokio::test]
+async fn git_component_lists_supported_subcommands_when_refusing_one() -> anyhow::Result<()> {
+    if require_component("git").is_none() {
+        eprintln!("skipping: git component is not built");
+        return Ok(());
+    }
+    let registry = Registry::load(&components_dir().expect("components dir"))?;
+    let (_root, ws) = temp_workspace();
+    let out = run_component(
+        &registry,
+        &ws,
+        "/work",
+        &["rev-parse", "HEAD"],
+        (AUTHOR_DATE, COMMITTER_DATE),
+    )
+    .await;
+    assert_eq!(out.code, 128);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("fatal: unsupported subcommand 'rev-parse' (supported: version, init, add, status, diff, log, commit, branch, checkout, show, clone, fetch, pull, push)"),
+        "got: {stderr}"
+    );
+    Ok(())
+}

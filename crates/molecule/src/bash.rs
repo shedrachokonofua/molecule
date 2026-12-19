@@ -21,7 +21,8 @@ use brush_core::{ExecutionParameters, ExecutionResult, Shell, SourceInfo};
 type ShellExt = ShellExtensionsImpl<CommandErrorFormatter>;
 
 /// Renders unknown commands as `<name>: command not found` (the shell's
-/// convention) instead of brush's default `error: command not found: <name>`.
+/// convention) instead of brush's default `error: command not found: <name>`,
+/// followed by a hint naming the sandbox's nearest alternative.
 #[derive(Clone, Default)]
 pub struct CommandErrorFormatter;
 
@@ -31,9 +32,20 @@ impl ErrorFormatter for CommandErrorFormatter {
         error: &Error,
         shell: &Shell<impl brush_core::extensions::ShellExtensions>,
     ) -> String {
-        let _ = shell;
         match error.kind() {
-            ErrorKind::CommandNotFound(name) => format!("{name}: command not found\n"),
+            ErrorKind::CommandNotFound(name) => {
+                // A host command whose spawn failed is reported as
+                // `<command>: <error>`: it exists, so no hint applies.
+                let command = name.split(':').next().unwrap_or(name);
+                if shell.builtins().get(command).is_some() {
+                    return format!("{name}: command not found\n");
+                }
+                let available = |n: &str| shell.builtins().get(n).is_some();
+                format!(
+                    "{name}: command not found\n{}",
+                    crate::shell_guide::command_not_found_hint(name, &available)
+                )
+            }
             _ => format!("error: {error:#}\n"),
         }
     }
@@ -1081,6 +1093,33 @@ mod tests {
                 out.stderr
                     .contains("definitely_not_a_command_xyz: command not found")
             );
+        });
+    }
+
+    /// Natively `sed` and `find` are on PATH, so the formatter is asked
+    /// directly, as brush asks it when a wasm shell cannot find a command.
+    #[test]
+    fn test_command_not_found_names_the_sandbox_alternative() {
+        rt().block_on(async {
+            let host: Arc<dyn CommandHost> = Arc::new(FakeHost {
+                commands: vec!["python3".into(), "rg".into()],
+                ..Default::default()
+            });
+            let session = BashSession::new(host, Path::new("/tmp")).await.unwrap();
+            let render = |name: &str| {
+                CommandErrorFormatter.format_error(
+                    &Error::from(ErrorKind::CommandNotFound(name.to_string())),
+                    &session.shell,
+                )
+            };
+            let sed = render("sed");
+            assert!(sed.starts_with("sed: command not found\n"), "{sed}");
+            assert!(sed.contains("use python3."), "{sed}");
+            assert!(sed.contains("lists the available commands"), "{sed}");
+            let find = render("find");
+            assert!(find.contains("use `rg --files` (-g GLOB)."), "{find}");
+            let failed_spawn = render("rg: host refused");
+            assert_eq!(failed_spawn, "rg: host refused: command not found\n");
         });
     }
 
