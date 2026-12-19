@@ -36,8 +36,73 @@ fn sort_by_name<T>(items: &mut [T], name_of: impl Fn(&T) -> &str) {
     items.sort_by(|a, b| name_of(a).cmp(name_of(b)));
 }
 
+/// Tool descriptions and parameters when the run's workspace is remote.
+/// Kept apart from the local descriptions so each can change on its own.
+#[cfg(any(test, target_arch = "wasm32"))]
+mod remote_specs {
+    /// `bash` parameters in remote mode: no background jobs, an optional timeout.
+    pub const BASH_PARAMETERS: &str = r#"{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"timeout":{"type":"integer","minimum":1,"description":"Milliseconds before the command is killed; the host caps it"}},"required":["command"]}"#;
+
+    /// The remote-mode description of built-in `name`, or `None` to keep the
+    /// local one.
+    pub fn description(name: &str, environment: &str, commands: &[String]) -> Option<String> {
+        let suffix =
+            " The workspace is remote: paths are relative to its root (`/work/...` also works).";
+        match name {
+            "bash" => {
+                let mut text = String::from(
+                    "Run a bash script in the workspace, which is a native Linux environment (not a sandboxed wasm shell): installed toolchains and binaries are available. Each call is a fresh bash process starting at the workspace root, so `cd` and exported variables do not carry over between calls; chain dependent steps with `&&`. Output is returned when the command exits. Background jobs (run_in_background) are not available; set `timeout` (milliseconds) to bound a long command.",
+                );
+                let environment = environment.trim();
+                if !environment.is_empty() {
+                    text.push_str("\n\nEnvironment: ");
+                    text.push_str(environment);
+                }
+                if !commands.is_empty() {
+                    text.push_str("\n\nAvailable commands include: ");
+                    text.push_str(&commands.join(", "));
+                }
+                Some(text)
+            }
+            "read_file" => Some(format!(
+                "Read a file in the workspace or a mounted directory. Text files return their contents; images (PNG, JPEG, GIF, WebP) are returned so you can view them directly.{suffix}"
+            )),
+            "write_file" => Some(format!(
+                "Create or overwrite a file in the workspace.{suffix}"
+            )),
+            "edit_file" => Some(format!(
+                "Replace exact text in a file. The old text must match once.{suffix}"
+            )),
+            "glob" => Some(format!("List files matching a glob pattern.{suffix}")),
+            "grep" => Some(format!(
+                "Search file contents with a regular expression.{suffix}"
+            )),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_bash_description_names_native_environment_and_commands() {
+        let text = super::remote_specs::description(
+            "bash",
+            "rust 1.99 via flake",
+            &["cargo".to_string(), "rg".to_string()],
+        )
+        .unwrap();
+        assert!(text.contains("native Linux environment"));
+        assert!(text.contains("Environment: rust 1.99 via flake"));
+        assert!(text.contains("cargo, rg"));
+        assert!(text.contains("not available"));
+        assert!(super::remote_specs::description("update_plan", "", &[]).is_none());
+        let params: serde_json::Value =
+            serde_json::from_str(super::remote_specs::BASH_PARAMETERS).unwrap();
+        assert!(params["properties"].get("run_in_background").is_none());
+        assert!(params["properties"].get("timeout").is_some());
+    }
+
     #[test]
     fn summary_prompt_preserves_continuation_details() {
         for detail in [
@@ -117,7 +182,11 @@ mod component {
             };
 
             let shell_enabled = req.config.shell_enabled;
-            let has_jobs = shell_enabled && self::molecule::agent::jobs::enabled();
+            // A remote workspace runs every shell and file tool remotely and
+            // has no session background jobs.
+            let remote = self::molecule::workspace::remote::describe();
+            let has_jobs =
+                shell_enabled && remote.is_none() && self::molecule::agent::jobs::enabled();
             // One `molecule:tools/call.list` per run: it is a host round trip
             // (for MCP, one per server), so both the model's tool specs and the
             // embedder name set below derive from this single result.
@@ -171,7 +240,7 @@ mod component {
             let system_blocks = super::split_system_prompt(&req.config.system_prompt, &catalog);
             super::sort_by_name(&mut embedder_specs, |t| &t.name);
             let embedder: Vec<String> = embedder_specs.iter().map(|t| t.name.clone()).collect();
-            let tools = tool_specs(
+            let mut tools = tool_specs(
                 req.config.action_space,
                 shell_enabled,
                 req.config.plan,
@@ -179,6 +248,9 @@ mod component {
                 has_jobs,
                 embedder_specs,
             );
+            if let Some(info) = &remote {
+                apply_remote_specs(&mut tools, info);
+            }
             let fixed_overhead_tokens = fixed_overhead_tokens(&system_blocks, &tools);
             let config = RunConfig {
                 bounds: Bounds {
@@ -201,10 +273,20 @@ mod component {
                 last_input_tokens: None,
                 turn_meter: None,
             };
+            let files = match remote {
+                Some(info) => workspace().with_remote(std::sync::Arc::new(WitRemote {
+                    info: ::molecule::remote::RemoteInfo {
+                        description: info.description,
+                        commands: info.commands,
+                        writable: info.writable,
+                    },
+                })),
+                None => workspace(),
+            };
             let builtins = if matches!(req.config.action_space, ActionSpace::Bash) {
-                ::molecule::tools::Builtins::bash_only(workspace(), std::sync::Arc::new(WitHost))
+                ::molecule::tools::Builtins::bash_only(files, std::sync::Arc::new(WitHost))
             } else {
-                ::molecule::tools::Builtins::new(workspace(), std::sync::Arc::new(WitHost))
+                ::molecule::tools::Builtins::new(files, std::sync::Arc::new(WitHost))
             }
             .with_shell_enabled(shell_enabled);
             let builtins = if has_jobs {
@@ -716,6 +798,118 @@ mod component {
         super::sort_by_name(&mut embedder_specs, |t| &t.name);
         specs.extend(embedder_specs);
         specs
+    }
+
+    /// Swaps in the remote-mode descriptions (and `bash` parameters) for the
+    /// built-in tools the run advertises.
+    fn apply_remote_specs(
+        tools: &mut [model_types::ToolSpec],
+        info: &self::molecule::workspace::remote::Info,
+    ) {
+        for spec in tools.iter_mut() {
+            if let Some(text) =
+                super::remote_specs::description(&spec.name, &info.description, &info.commands)
+            {
+                spec.description = text;
+                if spec.name == ::molecule::tools::BASH {
+                    spec.parameters_json = super::remote_specs::BASH_PARAMETERS.to_string();
+                }
+            }
+        }
+    }
+
+    /// `molecule:workspace/remote` as the SDK's [`::molecule::remote::RemoteHost`].
+    struct WitRemote {
+        info: ::molecule::remote::RemoteInfo,
+    }
+
+    fn sdk_fs_error(
+        error: self::molecule::workspace::remote::FsError,
+    ) -> ::molecule::remote::RemoteFsError {
+        use self::molecule::workspace::remote::FsError;
+        use ::molecule::remote::RemoteFsError;
+        match error {
+            FsError::NotFound => RemoteFsError::NotFound,
+            FsError::Conflict => RemoteFsError::Conflict,
+            FsError::TooLarge(size) => RemoteFsError::TooLarge(size),
+            FsError::Failed(message) => RemoteFsError::Failed(message),
+        }
+    }
+
+    impl ::molecule::remote::RemoteHost for WitRemote {
+        fn info(&self) -> &::molecule::remote::RemoteInfo {
+            &self.info
+        }
+
+        fn exec(
+            &self,
+            call_id: &str,
+            req: ::molecule::remote::RemoteExec,
+        ) -> Result<::molecule::remote::RemoteExecOutput, String> {
+            use self::molecule::workspace::remote as wit;
+            let out = wit::exec(
+                call_id,
+                &wit::ExecRequest {
+                    command: req.command,
+                    cwd: req.cwd,
+                    env: req.env,
+                    stdin: req.stdin,
+                    timeout_ms: req.timeout_ms,
+                },
+            )?;
+            Ok(::molecule::remote::RemoteExecOutput {
+                exit_code: out.exit_code,
+                stdout: out.stdout,
+                stderr: out.stderr,
+                truncated: out.truncated,
+                timed_out: out.timed_out,
+            })
+        }
+
+        fn read(
+            &self,
+            call_id: &str,
+            path: &str,
+            max_bytes: u64,
+        ) -> Result<Vec<u8>, ::molecule::remote::RemoteFsError> {
+            self::molecule::workspace::remote::read_file(call_id, path, max_bytes)
+                .map_err(sdk_fs_error)
+        }
+
+        fn write(
+            &self,
+            call_id: &str,
+            path: &str,
+            content: &[u8],
+            expect: Option<&[u8]>,
+        ) -> Result<(), ::molecule::remote::RemoteFsError> {
+            self::molecule::workspace::remote::write_file(call_id, path, content, expect)
+                .map_err(sdk_fs_error)
+        }
+
+        fn glob(&self, call_id: &str, pattern: &str) -> Result<Vec<String>, String> {
+            self::molecule::workspace::remote::glob(call_id, pattern)
+        }
+
+        fn grep(
+            &self,
+            call_id: &str,
+            pattern: &str,
+            path: &str,
+            max_matches: usize,
+        ) -> Result<Vec<::molecule::remote::RemoteGrepMatch>, String> {
+            let limit = u32::try_from(max_matches).unwrap_or(u32::MAX);
+            Ok(
+                self::molecule::workspace::remote::grep(call_id, pattern, path, limit)?
+                    .into_iter()
+                    .map(|m| ::molecule::remote::RemoteGrepMatch {
+                        path: m.path,
+                        line: m.line,
+                        text: m.text,
+                    })
+                    .collect(),
+            )
+        }
     }
 
     fn builtin_description(name: &str, has_jobs: bool) -> &'static str {

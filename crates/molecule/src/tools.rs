@@ -327,6 +327,13 @@ pub struct Workspace {
     extra_roots: Vec<ExtraRoot>,
     ledger: ReadLedger,
     seen_agents_md: std::collections::HashSet<PathBuf>,
+    /// The remote workspace the primary root maps to, when the run has one.
+    remote: Option<crate::remote::RemoteHandle>,
+    /// Tool call the next remote operations serve.
+    call_id: String,
+    /// Scoped `AGENTS.md` candidates known to be absent remotely, so each
+    /// read does not ask again. Not persisted: a later turn asks once more.
+    remote_absent: std::collections::HashSet<PathBuf>,
 }
 
 /// Maximum raw byte size `read_file` will load for an image file (20 MiB).
@@ -401,6 +408,129 @@ impl Workspace {
             extra_roots: Vec::new(),
             ledger: ReadLedger::new(),
             seen_agents_md: std::collections::HashSet::new(),
+            remote: None,
+            call_id: String::new(),
+            remote_absent: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Maps the primary root (and its alias) onto `remote`: every file tool
+    /// operation there goes to the host's remote workspace, except under
+    /// [`crate::remote::LOCAL_OUTPUTS_DIR`]. Extra roots such as `/skills`
+    /// stay local. Writability follows the remote's.
+    pub fn with_remote(mut self, remote: std::sync::Arc<dyn crate::remote::RemoteHost>) -> Self {
+        self.root_writable = remote.info().writable;
+        self.remote = Some(crate::remote::RemoteHandle(remote));
+        self
+    }
+
+    /// The remote workspace, when the primary root is remote.
+    pub fn remote(&self) -> Option<&crate::remote::RemoteHandle> {
+        self.remote.as_ref()
+    }
+
+    /// Names the tool call subsequent remote operations serve.
+    pub fn set_call_id(&mut self, call_id: &str) {
+        call_id.clone_into(&mut self.call_id);
+    }
+
+    /// The root-relative path of `full` when it lives in the remote workspace.
+    fn remote_rel(&self, full: &Path) -> Option<String> {
+        self.remote.as_ref()?;
+        let rel = full.strip_prefix(&self.root).ok()?;
+        if rel.starts_with(crate::remote::LOCAL_OUTPUTS_DIR) {
+            return None;
+        }
+        Some(rel.to_string_lossy().into_owned())
+    }
+
+    fn remote_error(op: &str, full: &Path, error: crate::remote::RemoteFsError) -> String {
+        use crate::remote::RemoteFsError;
+        match error {
+            RemoteFsError::NotFound => {
+                format!("{op} {}: No such file or directory", full.display())
+            }
+            RemoteFsError::Conflict => format!(
+                "refusing to write {}: it changed on disk since it was read. Read it again.",
+                full.display()
+            ),
+            RemoteFsError::TooLarge(size) => format!(
+                "{op} {}: file is {size} bytes, over the {}-byte limit for reading a remote file; page it with bash (sed -n, head, tail)",
+                full.display(),
+                crate::remote::MAX_REMOTE_READ_BYTES
+            ),
+            RemoteFsError::Failed(message) => format!("{op} {}: {message}", full.display()),
+        }
+    }
+
+    /// The file's text, from the remote workspace or the local filesystem.
+    fn load_text(&self, full: &Path, op: &str) -> Result<String, String> {
+        match self.load_text_if_exists(full, op)? {
+            Some(text) => Ok(text),
+            None => Err(Self::remote_error(
+                op,
+                full,
+                crate::remote::RemoteFsError::NotFound,
+            )),
+        }
+    }
+
+    /// Like [`Self::load_text`], with `None` for a missing remote file. A
+    /// missing local file is an error, as `std::fs::read_to_string` reports it.
+    fn load_text_if_exists(&self, full: &Path, op: &str) -> Result<Option<String>, String> {
+        let Some(rel) = self.remote_rel(full) else {
+            return std::fs::read_to_string(full)
+                .map(Some)
+                .map_err(|e| format!("{op} {}: {e}", full.display()));
+        };
+        let remote = self.remote.as_ref().expect("remote_rel implies remote");
+        match remote.read(&self.call_id, &rel, crate::remote::MAX_REMOTE_READ_BYTES) {
+            Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| {
+                format!(
+                    "{op} {}: stream did not contain valid UTF-8",
+                    full.display()
+                )
+            }),
+            Err(crate::remote::RemoteFsError::NotFound) => Ok(None),
+            Err(e) => Err(Self::remote_error(op, full, e)),
+        }
+    }
+
+    /// Writes a remote file; with `expect`, only over exactly that content.
+    fn store_remote(
+        &self,
+        full: &Path,
+        rel: &str,
+        content: &str,
+        expect: Option<&str>,
+        op: &str,
+    ) -> Result<(), String> {
+        let remote = self.remote.as_ref().expect("remote_rel implies remote");
+        remote
+            .write(
+                &self.call_id,
+                rel,
+                content.as_bytes(),
+                expect.map(str::as_bytes),
+            )
+            .map_err(|e| Self::remote_error(op, full, e))
+    }
+
+    /// A scoped `AGENTS.md` candidate's text, capped like a local read.
+    fn read_agents_md(&mut self, candidate: &Path) -> Option<(String, bool)> {
+        let Some(rel) = self.remote_rel(candidate) else {
+            return read_capped_utf8(candidate, MAX_SCOPED_AGENTS_MD_BYTES);
+        };
+        if self.remote_absent.contains(candidate) {
+            return None;
+        }
+        let remote = self.remote.as_ref()?;
+        match remote.read(&self.call_id, &rel, MAX_SCOPED_AGENTS_MD_BYTES as u64) {
+            Ok(bytes) => String::from_utf8(bytes).ok().map(|text| (text, false)),
+            Err(_) => {
+                self.remote_absent.insert(candidate.to_path_buf());
+                None
+            }
         }
     }
 
@@ -589,6 +719,10 @@ impl Workspace {
     /// Refuses `full` when any component between `base` and `full` is a
     /// symbolic link, including a dangling one.
     fn refuse_symlinks_below(&self, base: &Path, full: &Path, path: &str) -> Result<(), String> {
+        // Only the remote side can see its tree; it confines paths itself.
+        if self.remote_rel(full).is_some() {
+            return Ok(());
+        }
         let Ok(rel) = full.strip_prefix(base) else {
             return Ok(());
         };
@@ -612,6 +746,11 @@ impl Workspace {
     /// `AGENTS.md` file directly does not duplicate its contents, and caps each
     /// read at [`MAX_SCOPED_AGENTS_MD_BYTES`].
     fn discover_scoped_agents_md(&mut self, full: &Path) -> Option<String> {
+        // A local file under a remote root (offloaded output) has no
+        // instructions of its own; its parents are remote.
+        if self.remote.is_some() && self.remote_rel(full).is_none() {
+            return None;
+        }
         let parent = full.parent()?;
         let Ok(rel_dir) = parent.strip_prefix(&self.root) else {
             return None;
@@ -631,9 +770,7 @@ impl Workspace {
             if self.seen_agents_md.contains(&candidate) {
                 continue;
             }
-            if let Some((text, truncated)) =
-                read_capped_utf8(&candidate, MAX_SCOPED_AGENTS_MD_BYTES)
-            {
+            if let Some((text, truncated)) = self.read_agents_md(&candidate) {
                 self.seen_agents_md.insert(candidate.clone());
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
@@ -662,8 +799,7 @@ impl Workspace {
     /// Returns the file's text and records its content as read in this run.
     pub fn read_file(&mut self, path: &str) -> Result<String, String> {
         let full = self.resolve(path)?;
-        let content = std::fs::read_to_string(&full)
-            .map_err(|e| format!("read_file {}: {e}", full.display()))?;
+        let content = self.load_text(&full, "read_file")?;
         self.ledger.record_read(&full, &content);
         if let Some(scoped) = self.discover_scoped_agents_md(&full) {
             Ok(format!(
@@ -684,8 +820,7 @@ impl Workspace {
     ) -> Result<String, String> {
         use std::fmt::Write as _;
         let full = self.resolve(path)?;
-        let content = std::fs::read_to_string(&full)
-            .map_err(|e| format!("read_file {}: {e}", full.display()))?;
+        let content = self.load_text(&full, "read_file")?;
         self.ledger.record_read(&full, &content);
         let total = content.lines().count();
         let start = offset;
@@ -801,6 +936,9 @@ impl Workspace {
         blob_store: Option<&dyn BlobStore>,
     ) -> Result<crate::react::ToolResultData, String> {
         let full = self.resolve(path)?;
+        if let Some(rel) = self.remote_rel(&full) {
+            return self.read_remote_rich(path, &full, &rel, blob_store);
+        }
         if let Some(ext) = image_extension(&full) {
             if let Ok(meta) = std::fs::metadata(&full)
                 && meta.len() > MAX_IMAGE_FILE_BYTES as u64
@@ -858,24 +996,98 @@ impl Workspace {
         }
     }
 
+    /// [`Self::read_file_rich_with_blobs`] for a file in the remote workspace:
+    /// the same image detection, limits and messages over fetched bytes.
+    fn read_remote_rich(
+        &mut self,
+        path: &str,
+        full: &Path,
+        rel: &str,
+        blob_store: Option<&dyn BlobStore>,
+    ) -> Result<crate::react::ToolResultData, String> {
+        let remote = self.remote.clone().expect("remote_rel implies remote");
+        let image_ext = image_extension(full);
+        let max = if image_ext.is_some() {
+            MAX_IMAGE_FILE_BYTES as u64
+        } else {
+            crate::remote::MAX_REMOTE_READ_BYTES
+        };
+        let bytes = match remote.read(&self.call_id, rel, max) {
+            Ok(bytes) => bytes,
+            Err(crate::remote::RemoteFsError::TooLarge(size)) if image_ext.is_some() => {
+                return Err(format!(
+                    "read_file {}: image is {size} bytes, exceeding the {MAX_IMAGE_FILE_BYTES}-byte limit",
+                    full.display()
+                ));
+            }
+            Err(e) => return Err(Self::remote_error("read_file", full, e)),
+        };
+        if let Some(ext) = image_ext {
+            let Some(mime_type) = sniff_image_mime(&bytes) else {
+                return Err(format!(
+                    "read_file {}: file has .{ext} extension ({} bytes) but its bytes are not a valid PNG, JPEG, GIF, or WebP image",
+                    full.display(),
+                    bytes.len()
+                ));
+            };
+            return self.image_result(path, full, mime_type, &bytes, blob_store);
+        }
+        match String::from_utf8(bytes) {
+            Ok(content) => {
+                self.ledger.record_read(full, &content);
+                let text = match self.discover_scoped_agents_md(full) {
+                    Some(scoped) => format!("{content}\n\n{scoped}"),
+                    None => content,
+                };
+                Ok(crate::react::ToolResultData {
+                    text,
+                    blocks: Vec::new(),
+                    is_error: false,
+                })
+            }
+            Err(e) => {
+                let bytes = e.into_bytes();
+                if bytes.len() <= MAX_IMAGE_FILE_BYTES
+                    && let Some(mime_type) = sniff_image_mime(&bytes)
+                {
+                    return self.image_result(path, full, mime_type, &bytes, blob_store);
+                }
+                Err(format!(
+                    "read_file {}: stream did not contain valid UTF-8",
+                    full.display()
+                ))
+            }
+        }
+    }
+
     /// Creates or overwrites a file, creating missing parent directories.
     /// Overwriting requires the file to have been read in this run and to be
     /// unchanged since.
     pub fn write_file(&mut self, path: &str, content: &str) -> Result<String, String> {
         let full = self.resolve_writable(path)?;
-        if let Some(parent) = full.parent()
+        if let Some(rel) = self.remote_rel(&full) {
+            // The remote write is conditional on what the ledger approved, so
+            // a change between this read and the write is refused too.
+            let current = self.load_text_if_exists(&full, "write_file")?;
+            if let Some(current) = &current {
+                self.ledger.check_writable(&full, current)?;
+            }
+            self.store_remote(&full, &rel, content, current.as_deref(), "write_file")?;
+        } else if let Some(parent) = full.parent()
             && !parent.is_dir()
         {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("write_file {}: {e}", full.display()))?;
         }
-        if full.exists() {
-            let current = std::fs::read_to_string(&full)
+        if self.remote_rel(&full).is_none() {
+            if full.exists() {
+                let current = std::fs::read_to_string(&full)
+                    .map_err(|e| format!("write_file {}: {e}", full.display()))?;
+                self.ledger.check_writable(&full, &current)?;
+            }
+            std::fs::write(&full, content)
                 .map_err(|e| format!("write_file {}: {e}", full.display()))?;
-            self.ledger.check_writable(&full, &current)?;
         }
-        std::fs::write(&full, content)
-            .map_err(|e| format!("write_file {}: {e}", full.display()))?;
         self.ledger.record_read(&full, content);
         let msg = format!("wrote {} bytes to {path}", content.len());
         if let Some(scoped) = self.discover_scoped_agents_md(&full) {
@@ -894,12 +1106,14 @@ impl Workspace {
     /// observation without any checker output; the caller appends that.
     pub fn edit_file(&mut self, path: &str, old: &str, new: &str) -> Result<String, String> {
         let full = self.resolve_writable(path)?;
-        let current = std::fs::read_to_string(&full)
-            .map_err(|e| format!("edit_file {}: {e}", full.display()))?;
+        let current = self.load_text(&full, "edit_file")?;
         self.ledger.check_writable(&full, &current)?;
         let updated = apply_exact_edit(&current, old, new)?;
-        std::fs::write(&full, &updated)
-            .map_err(|e| format!("edit_file {}: {e}", full.display()))?;
+        match self.remote_rel(&full) {
+            Some(rel) => self.store_remote(&full, &rel, &updated, Some(&current), "edit_file")?,
+            None => std::fs::write(&full, &updated)
+                .map_err(|e| format!("edit_file {}: {e}", full.display()))?,
+        }
         self.ledger.record_read(&full, &updated);
         let msg = format!("edited {path}");
         if let Some(scoped) = self.discover_scoped_agents_md(&full) {
@@ -917,6 +1131,18 @@ impl Workspace {
     pub fn glob(&self, pattern: &str) -> Result<String, String> {
         let matcher =
             glob::Pattern::new(pattern).map_err(|e| format!("glob: invalid pattern: {e}"))?;
+        if let Some(remote) = &self.remote {
+            // The remote may over-approximate; the match and order are ours.
+            let mut hits: Vec<String> = remote
+                .glob(&self.call_id, pattern)
+                .map_err(|e| format!("glob: {e}"))?
+                .into_iter()
+                .filter(|rel| !rel.is_empty() && matcher.matches(rel))
+                .collect();
+            hits.sort();
+            hits.dedup();
+            return Ok(hits.join("\n"));
+        }
         let mut hits = Vec::new();
         let mut dirs = vec![self.root.clone()];
         while let Some(dir) = dirs.pop() {
@@ -948,7 +1174,30 @@ impl Workspace {
     /// In-process grep over the workspace, as in `grep::grep_in_process`.
     pub fn grep(&self, pattern: &str, path: Option<&str>) -> Result<String, String> {
         let target = self.resolve(path.unwrap_or("."))?;
+        if let Some(rel) = self.remote_rel(&target) {
+            return self.grep_remote(pattern, &rel);
+        }
         crate::grep::grep_in_process(pattern, &target, &self.root, true)
+    }
+
+    /// Remote grep in the in-process format: `path:line:text`, root-relative
+    /// paths, and the same cap note.
+    fn grep_remote(&self, pattern: &str, rel: &str) -> Result<String, String> {
+        use crate::grep::MAX_GREP_MATCHES;
+        regex::Regex::new(pattern)
+            .map_err(|e| format!("invalid regex pattern '{pattern}': {e}"))?;
+        let remote = self.remote.as_ref().expect("remote_rel implies remote");
+        let matches = remote.grep(&self.call_id, pattern, rel, MAX_GREP_MATCHES)?;
+        let mut output = String::new();
+        for m in matches.iter().take(MAX_GREP_MATCHES) {
+            output.push_str(&format!("{}:{}:{}\n", m.path, m.line, m.text));
+        }
+        if matches.len() >= MAX_GREP_MATCHES {
+            output.push_str(&format!(
+                "[grep stopped: showing first {MAX_GREP_MATCHES} matches]\n"
+            ));
+        }
+        Ok(output)
     }
 }
 
@@ -1445,11 +1694,13 @@ impl Builtins {
         name: &str,
         args_json: &str,
     ) -> crate::react::ToolResultData {
+        self.files.set_call_id(tool_call_id);
         if name == READ_FILE
             && self.handles(name)
-            && !(self.shell_enabled
-                && self.bash_only
-                && self.host.commands().iter().any(|c| c == CAT))
+            && (self.files.remote().is_some()
+                || !(self.shell_enabled
+                    && self.bash_only
+                    && self.host.commands().iter().any(|c| c == CAT)))
         {
             let args: serde_json::Value = match serde_json::from_str(args_json) {
                 Ok(v) => v,
@@ -1525,6 +1776,8 @@ impl Builtins {
         if !self.handles(name) {
             return Err(format!("{name}: not a built-in tool in this action space"));
         }
+        self.files.set_call_id(tool_call_id);
+        let remote = self.files.remote().is_some();
         let args: serde_json::Value = serde_json::from_str(args_json)
             .map_err(|e| format!("{name}: arguments are not valid JSON: {e}"))?;
         let arg = |key: &str| -> Result<String, String> {
@@ -1545,7 +1798,8 @@ impl Builtins {
                     let (offset, limit, column) = page_arguments(&args)?;
                     return self.files.read_page(&path, offset, limit, column);
                 }
-                if self.shell_enabled
+                if !remote
+                    && self.shell_enabled
                     && self.bash_only
                     && self.host.commands().iter().any(|c| c == CAT)
                 {
@@ -1567,7 +1821,7 @@ impl Builtins {
             GREP => {
                 let path = args.get("path").and_then(serde_json::Value::as_str);
                 let pattern = arg("pattern")?;
-                if self.shell_enabled && self.host.commands().iter().any(|c| c == RG) {
+                if !remote && self.shell_enabled && self.host.commands().iter().any(|c| c == RG) {
                     self.run_rg(&pattern, path)
                 } else {
                     self.files.grep(&pattern, path)
@@ -1585,6 +1839,9 @@ impl Builtins {
             return None;
         }
         let (command, leading) = checker_for(Path::new(path))?;
+        if let Some(remote) = self.files.remote() {
+            return self.run_remote_checker(remote, command, leading, path);
+        }
         if !self.host.commands().iter().any(|c| c == command) {
             return None;
         }
@@ -1606,6 +1863,56 @@ impl Builtins {
             }
             Err(e) => Some(format!("checker {command} failed to run: {e}")),
         }
+    }
+
+    /// The post-edit checker, run natively in the remote workspace. `bash` is
+    /// always there; any other checker only when the remote lists it.
+    fn run_remote_checker(
+        &self,
+        remote: &crate::remote::RemoteHandle,
+        command: &str,
+        leading: &[&str],
+        path: &str,
+    ) -> Option<String> {
+        if command != "bash" && !remote.info().commands.iter().any(|c| c == command) {
+            return None;
+        }
+        let full = self.files.resolve(path).ok()?;
+        let rel = full.strip_prefix(self.files.root()).ok()?;
+        let mut script = String::from(command);
+        for arg in leading {
+            script.push(' ');
+            script.push_str(arg);
+        }
+        script.push(' ');
+        script.push_str(&crate::remote::shell_quote(&rel.to_string_lossy()));
+        let req = crate::remote::RemoteExec {
+            command: script,
+            ..Default::default()
+        };
+        Some(match remote.exec(&self.files.call_id, req) {
+            Ok(out) => format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(e) => format!("checker {command} failed to run: {e}"),
+        })
+    }
+
+    /// `bash` in a remote workspace: the whole script runs natively, as a
+    /// fresh process at the workspace root.
+    fn run_remote_bash(&self, command: &str, timeout_ms: Option<u64>) -> Result<String, String> {
+        let remote = self.files.remote().expect("caller checked remote");
+        let req = crate::remote::RemoteExec {
+            command: command.to_string(),
+            timeout_ms,
+            ..Default::default()
+        };
+        let out = remote
+            .exec(&self.files.call_id, req)
+            .map_err(|e| format!("bash: {e}"))?;
+        crate::remote::exec_observation(&out)
     }
 
     /// Runs `cat` through the host on the confined path. Its stdout is the file's
@@ -1758,6 +2065,15 @@ impl Builtins {
             .get("run_in_background")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        if self.files.remote().is_some() {
+            if background {
+                return Err(
+                    "bash: run_in_background is not supported with a remote workspace".to_string(),
+                );
+            }
+            let timeout_ms = args.get("timeout").and_then(serde_json::Value::as_u64);
+            return self.run_remote_bash(command, timeout_ms);
+        }
         if !background {
             return self.run_bash(command);
         }

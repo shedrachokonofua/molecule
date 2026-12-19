@@ -4,6 +4,7 @@ pub mod control;
 pub mod deltas;
 pub mod grep;
 pub mod react;
+pub mod remote;
 pub mod session;
 pub mod shell_guide;
 pub mod skills;
