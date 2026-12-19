@@ -67,6 +67,9 @@ struct RunResources {
     subagents: HashMap<u32, crate::spawn::ChildHandle>,
     jobs: HashMap<u32, String>,
     tool_spans: Vec<(String, String, tracing::Span)>,
+    /// A pending `bash` call's command, truncated, by call id: recorded on its
+    /// span only if the call fails.
+    bash_commands: HashMap<String, String>,
     /// Single-use `(name, args_json)` permits granted when `policy/check`
     /// returns `Allow` or when a pending `Ask` is approved via `control/poll`.
     approved_tool_permits: VecDeque<ToolCall>,
@@ -488,6 +491,9 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
                     molecule.skill.id=tracing::field::Empty,
                     molecule.skill.activation=tracing::field::Empty,
                     molecule.skill.revision=tracing::field::Empty,
+                    molecule.bash.command=tracing::field::Empty,
+                    molecule.bash.exit_code=tracing::field::Empty,
+                    molecule.bash.output=tracing::field::Empty,
                     otel.status_code=tracing::field::Empty,
                 );
                 if call.name == "load_skill" {
@@ -507,11 +513,19 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
                         },
                     );
                 }
-                self.resources.lock().await.tool_spans.push((
-                    call.id.clone(),
-                    call.name.clone(),
-                    span,
-                ));
+                let mut guard = self.resources.lock().await;
+                if call.name == "bash"
+                    && let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.args_json)
+                    && let Some(command) = args["command"].as_str()
+                {
+                    guard.bash_commands.insert(
+                        call.id.clone(),
+                        truncate_utf8(command, BASH_COMMAND_TRACE_BYTES).to_owned(),
+                    );
+                }
+                guard
+                    .tool_spans
+                    .push((call.id.clone(), call.name.clone(), span));
             }
             Event::ToolResult(result) => {
                 let mut guard = self.resources.lock().await;
@@ -527,6 +541,10 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
                     );
                     if result.is_error {
                         span.record("otel.status_code", "ERROR");
+                    }
+                    let command = guard.bash_commands.remove(&result.id);
+                    if let Some(command) = command.filter(|_| result.is_error) {
+                        record_bash_failure(&span, &command, &result.output);
                     }
                     if matches!(name.as_str(), "load_skill" | "read_skill_file")
                         && !result.is_error
@@ -554,6 +572,45 @@ impl bindings::molecule::agent::events::Host for Arc<RunState> {
         }
         self.event_sink.emit(&self.event_path, e).await;
     }
+}
+
+/// Bytes of a failed `bash` command kept on its tool span.
+const BASH_COMMAND_TRACE_BYTES: usize = 512;
+/// Bytes of a failed `bash` call's output kept on its tool span.
+const BASH_OUTPUT_TRACE_BYTES: usize = 1024;
+
+/// The longest prefix of `text` within `max` bytes that ends on a char boundary.
+fn truncate_utf8(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Records why a `bash` call failed: its command, the exit code the SDK puts
+/// on the observation's first line (`exit code N`), and the head of what the
+/// command wrote (stdout then stderr, as the model saw it). Only the command
+/// and its output: the environment is never recorded.
+fn record_bash_failure(span: &tracing::Span, command: &str, observation: &str) {
+    let (exit_code, output) = match observation
+        .strip_prefix("exit code ")
+        .and_then(|rest| rest.split_once('\n'))
+        .and_then(|(code, output)| Some((code.parse::<i64>().ok()?, output)))
+    {
+        Some((code, output)) => (Some(code), output),
+        None => (None, observation),
+    };
+    let output = truncate_utf8(output, BASH_OUTPUT_TRACE_BYTES);
+    span.record("molecule.bash.command", command);
+    if let Some(code) = exit_code {
+        span.record("molecule.bash.exit_code", code);
+    }
+    span.record("molecule.bash.output", output);
+    tracing::info!(parent: span, command, exit_code, output, "bash tool call failed");
 }
 
 /// The readable part of a job's own event, or `None` when it narrates nothing.

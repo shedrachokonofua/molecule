@@ -29,6 +29,9 @@ impl Visit for Fields {
     fn record_u64(&mut self, field: &Field, value: u64) {
         self.0.insert(field.name().to_owned(), value.to_string());
     }
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.0.insert(field.name().to_owned(), value.to_string());
+    }
 }
 
 type Captured = Arc<Mutex<(HashMap<u64, usize>, Vec<(String, Fields)>)>>;
@@ -206,5 +209,108 @@ async fn model_and_tool_spans_record_metadata_without_content() -> anyhow::Resul
             );
         }
     }
+    Ok(())
+}
+
+/// A failed `bash` call records its command, exit code and the head of its
+/// output on the tool span, truncated; a successful one records none of them.
+#[tokio::test]
+async fn failed_bash_call_records_command_exit_code_and_output() -> anyhow::Result<()> {
+    let Some(bytes) = require_component("molecule-agent") else {
+        return Ok(());
+    };
+    let components = molecule_host::testing::components_dir().unwrap();
+    let long = "x".repeat(2000);
+    let failing = format!("sed -n 1p {long}");
+    let model = ScriptedModel::new(vec![
+        ScriptedTurn {
+            tool_calls: vec![
+                ToolCall {
+                    id: "call-ok".into(),
+                    name: "bash".into(),
+                    args_json: serde_json::json!({"command": "echo fine"}).to_string(),
+                },
+                ToolCall {
+                    id: "call-fail".into(),
+                    name: "bash".into(),
+                    args_json: serde_json::json!({"command": failing}).to_string(),
+                },
+            ],
+            ..Default::default()
+        },
+        ScriptedTurn {
+            text: "done".into(),
+            ..Default::default()
+        },
+    ]);
+    let host = Host::new(
+        HostConfig::new(Registry::load(&components)?)
+            .limits(Limits {
+                epoch_deadline: Duration::from_secs(600),
+                memory_bytes: 512 * 1024 * 1024,
+            })
+            .model_provider(Arc::new(NamedModel(model))),
+    );
+    let dir = tempfile::tempdir()?;
+    let request = RunRequest {
+        input: "run".into(),
+        config: AgentConfig {
+            system_prompt: String::new(),
+            action_space: ActionSpace::Tools,
+            shell_enabled: true,
+            limits: AgentLimits {
+                max_turns: 4,
+                deadline_ms: 600_000,
+                context_window: 100_000,
+                spawn_depth_remaining: 0,
+                spawn_max_concurrency: 0,
+                child_max_turns: None,
+            },
+            answer_schema: None,
+            plan: false,
+            reasoning_effort: None,
+            cache_key: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        },
+        session: None,
+    };
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::registry().with(Capture(captured.clone()));
+    let handle = subscriber::with_default(subscriber, || {
+        host.run_agent(
+            &bytes,
+            Workspace::new(dir.path().to_path_buf(), WorkspaceMode::ReadWrite),
+            request,
+        )
+    });
+    handle.join().await?;
+    let spans = captured.lock().unwrap();
+    let tool = |id: &str| {
+        &spans
+            .1
+            .iter()
+            .find(|(name, fields)| {
+                name == "gen_ai.tool"
+                    && fields.0.get("gen_ai.tool.call.id").map(String::as_str) == Some(id)
+            })
+            .unwrap_or_else(|| panic!("tool span {id}"))
+            .1
+            .0
+    };
+    let ok = tool("call-ok");
+    assert!(!ok.contains_key("molecule.bash.command"), "{ok:?}");
+    assert!(!ok.contains_key("molecule.bash.output"), "{ok:?}");
+    let failed = tool("call-fail");
+    assert_eq!(
+        failed.get("molecule.bash.exit_code").map(String::as_str),
+        Some("127")
+    );
+    let command = &failed["molecule.bash.command"];
+    assert_eq!(command.len(), 512);
+    assert!(command.starts_with("sed -n 1p xxx"), "{command}");
+    let output = &failed["molecule.bash.output"];
+    assert!(output.starts_with("sed: command not found\n"), "{output}");
+    assert!(output.len() <= 1024, "{}", output.len());
     Ok(())
 }
