@@ -534,8 +534,8 @@ impl Host {
         let effective_shell = self.config.shell_enabled && request.config.shell_enabled;
         request.config.shell_enabled = effective_shell;
         let workspace = if self.config.tool_provider.is_some() {
-            workspace.clone().with_remote_skills().unwrap_or_else(|_| {
-                tracing::warn!("remote materialization unavailable");
+            workspace.clone().with_remote_skills().unwrap_or_else(|error| {
+                tracing::warn!(error = %format_args!("{error:#}"), "remote materialization unavailable");
                 workspace
             })
         } else {
