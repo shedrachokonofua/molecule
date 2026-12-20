@@ -795,6 +795,22 @@ impl McpSlot {
         target: &McpServerConfig,
         handler: McpClientHandler,
     ) -> anyhow::Result<RunningMcpClient> {
+        const RETRY_DELAYS: &[Duration] = &[Duration::from_millis(200), Duration::from_millis(600)];
+
+        fn is_transient_connect_error(error: &str) -> bool {
+            let lower = error.to_ascii_lowercase();
+            lower.contains("http 502")
+                || lower.contains("http 503")
+                || lower.contains("http 504")
+                || lower.contains("status: 502")
+                || lower.contains("status: 503")
+                || lower.contains("status: 504")
+                || lower.contains("connection reset")
+                || lower.contains("broken pipe")
+                || lower.contains("unexpected eof")
+                || lower.contains("incomplete message")
+        }
+
         let mut headers = HashMap::new();
         if let Some(credential) = &target.credential {
             headers.insert(
@@ -803,20 +819,49 @@ impl McpSlot {
             );
         }
         let http = shared_mcp_http_client()?;
-        let config = StreamableHttpClientTransportConfig::with_uri(target.upstream.to_string())
-            .custom_headers(headers);
-        let transport =
-            StreamableHttpClientTransport::with_client(NoStandaloneStream(http), config);
-        rmcp::service::serve_client_with_lifecycle(
-            handler,
-            transport,
-            ClientLifecycleMode::Auto {
-                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-                legacy_version: Some(ProtocolVersion::V_2025_11_25),
-            },
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("connecting to MCP server {}: {error}", target.name))
+
+        for attempt in 0..=RETRY_DELAYS.len() {
+            let config = StreamableHttpClientTransportConfig::with_uri(target.upstream.to_string())
+                .custom_headers(headers.clone());
+            let transport = StreamableHttpClientTransport::with_client(
+                NoStandaloneStream(http.clone()),
+                config,
+            );
+            match rmcp::service::serve_client_with_lifecycle(
+                handler.clone(),
+                transport,
+                ClientLifecycleMode::Auto {
+                    preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                    legacy_version: Some(ProtocolVersion::V_2025_11_25),
+                },
+            )
+            .await
+            {
+                Ok(client) => return Ok(client),
+                Err(error) => {
+                    let message = error.to_string();
+                    if let Some(&delay) = RETRY_DELAYS
+                        .get(attempt)
+                        .filter(|_| is_transient_connect_error(&message))
+                    {
+                        tracing::warn!(
+                            server = %target.name,
+                            attempt = attempt + 1,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %message,
+                            "transient MCP connect failure; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(anyhow::anyhow!(
+                        "connecting to MCP server {}: {message}",
+                        target.name
+                    ));
+                }
+            }
+        }
+        unreachable!()
     }
 
     fn release_when_idle(slot: Arc<Self>, client: Arc<RunningMcpClient>) {
@@ -4199,5 +4244,90 @@ mod tests {
             recovered_names,
             vec![("meridian", "ha_search"), ("pop", "pop_deploy")]
         );
+    }
+
+    #[tokio::test]
+    async fn connect_retries_transient_502_on_discover() {
+        use axum::response::IntoResponse;
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_c = attempts.clone();
+
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |body: bytes::Bytes| {
+                let attempts_c = attempts_c.clone();
+                async move {
+                    let msg: Value = serde_json::from_slice(&body).unwrap();
+                    let id = msg["id"].clone();
+                    match msg["method"].as_str() {
+                        Some("server/discover") => {
+                            let n = attempts_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if n == 0 {
+                                return (axum::http::StatusCode::BAD_GATEWAY, "Bad Gateway")
+                                    .into_response();
+                            }
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": "Method not found: server/discover"
+                                }
+                            }))
+                            .into_response()
+                        }
+                        Some("initialize") => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mnemo", "version": "0.1.0" }
+                            }
+                        }))
+                        .into_response(),
+                        Some("tools/list") => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "mnemo.search_messages",
+                                    "description": "Search archive",
+                                    "inputSchema": { "type": "object", "properties": {} }
+                                }]
+                            }
+                        }))
+                        .into_response(),
+                        _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(vec![McpServerConfig {
+                name: "mnemo".to_owned(),
+                upstream: format!("http://{addr}/mcp").parse().unwrap(),
+                credential: None,
+                allowed_tools: None,
+            }])),
+            McpScope::new("org/retry-502"),
+            Arc::new(McpToolCache::default()),
+        );
+
+        let granted = provider.granted_tools().await;
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let names: Vec<(&str, &str)> = granted
+            .iter()
+            .map(|g| (g.server.as_str(), g.tool.name.as_ref()))
+            .collect();
+        assert_eq!(names, vec![("mnemo", "mnemo.search_messages")]);
     }
 }
