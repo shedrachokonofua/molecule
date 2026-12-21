@@ -692,12 +692,18 @@ fn openai_messages(messages: &[Message]) -> serde_json::Value {
                     if !m.content.is_empty() {
                         msg["content"] = serde_json::Value::String(m.content.clone());
                     }
-                    if !m.tool_calls.is_empty() {
+                    let has_thinking_blocks =
                         if let Some(blocks) =
                             parse_reasoning_blocks(m.reasoning_blocks_json.as_deref())
                         {
                             msg["thinking_blocks"] = serde_json::Value::Array(blocks);
-                        } else if let Some(reasoning) = m.reasoning.as_deref()
+                            true
+                        } else {
+                            false
+                        };
+                    if !m.tool_calls.is_empty() {
+                        if !has_thinking_blocks
+                            && let Some(reasoning) = m.reasoning.as_deref()
                             && !reasoning.is_empty()
                         {
                             msg["reasoning_content"] =

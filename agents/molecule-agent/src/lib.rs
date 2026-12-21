@@ -395,6 +395,7 @@ mod component {
                 None => SessionState::default(),
             };
             stored.externalize_inline_images(&WitBlobs);
+            let prev_pinned = stored.pinned_mcp_instructions.clone();
             let live_instructions: Vec<(String, String)> = tool_call::instructions()
                 .into_iter()
                 .map(|entry| (entry.server, entry.instructions))
@@ -403,6 +404,19 @@ mod component {
                 &mut stored.pinned_mcp_instructions,
                 &live_instructions,
             );
+            // If MCP server grants changed across resume (mutating the system
+            // prompt prefix), drop stale thinking signatures from prior turns.
+            if !stored.history.is_empty() && stored.pinned_mcp_instructions != prev_pinned {
+                for msg in &mut stored.history {
+                    if let react::Message::Assistant {
+                        reasoning_blocks_json,
+                        ..
+                    } = msg
+                    {
+                        *reasoning_blocks_json = None;
+                    }
+                }
+            }
             let mcp_guidance = super::format_mcp_instructions(&stored.pinned_mcp_instructions);
             let system_blocks = super::split_system_prompt_with_mcp(
                 &req.config.system_prompt,
@@ -442,7 +456,6 @@ mod component {
                 reasoning_effort: req.config.reasoning_effort.clone(),
                 cache_key: req.config.cache_key.clone(),
                 last_input_tokens: None,
-                turn_meter: None,
             };
             let files = match remote {
                 Some(info) => workspace().with_remote(std::sync::Arc::new(WitRemote {
@@ -567,7 +580,6 @@ mod component {
         reasoning_effort: Option<String>,
         cache_key: Option<String>,
         last_input_tokens: Option<u64>,
-        turn_meter: Option<String>,
     }
 
     impl WitModel {
@@ -589,10 +601,6 @@ mod component {
     }
 
     impl ModelClient for WitModel {
-        fn set_turn_meter(&mut self, meter: Option<&str>) {
-            self.turn_meter = meter.map(str::to_owned);
-        }
-
         fn respond(
             &mut self,
             history: &[react::Message],
@@ -601,18 +609,6 @@ mod component {
         ) -> Result<Turn, react::ModelError> {
             let mut messages = self.system_messages();
             messages.extend(history.iter().map(to_wit_message));
-            if let Some(meter) = self.turn_meter.take() {
-                messages.push(model_types::Message {
-                    role: model_types::Role::User,
-                    content: meter,
-                    blocks: Vec::new(),
-                    reasoning: None,
-                    reasoning_blocks_json: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                    is_error: false,
-                });
-            }
 
             let stream = chat::complete(&chat::ChatRequest {
                 messages,

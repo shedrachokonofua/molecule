@@ -250,10 +250,12 @@ pub trait ModelClient {
         None
     }
 
-    /// Supplies a plain ephemeral resource meter (elapsed time and turn count)
-    /// for the next [`ModelClient::respond`] call only. Never persisted in
-    /// `history`; models that surface it append it at the tail of the wire
-    /// message list so the cached conversation prefix stays unchanged.
+    /// Deprecated no-op hook retained for trait compatibility. Turn/elapsed
+    /// meters are appended durably to the last tool observation of each batch
+    /// rather than injected as ephemeral trailing user messages, because
+    /// removing an ephemeral message on the next turn mutates the preceding
+    /// prefix and invalidates provider prefix-bound thinking signatures (e.g.
+    /// Anthropic Claude 5.5 `thinking-binding-controls`).
     fn set_turn_meter(&mut self, _meter: Option<&str>) {}
 }
 
@@ -947,20 +949,7 @@ fn run_resumed_inner(
                         sink.delta(delta);
                     }
                 };
-                let meter = (!in_repair)
-                    .then(|| {
-                        format_turn_meter(
-                            now_ms().saturating_sub(start),
-                            config.bounds.deadline_ms,
-                            turns_used,
-                            config.bounds.max_turns,
-                        )
-                    })
-                    .flatten();
-                model.set_turn_meter(meter.as_deref());
-                let res = model.respond(&history, plan.as_deref(), &mut on_piece);
-                model.set_turn_meter(None);
-                res
+                model.respond(&history, plan.as_deref(), &mut on_piece)
             };
             if res.is_ok()
                 && let Some(usage) = model.last_input_tokens()
@@ -1213,6 +1202,26 @@ fn run_resumed_inner(
                 StuckAction::None => {}
             }
         }
+        let elapsed_ms = now_ms().saturating_sub(start);
+        if !canceled
+            && !stop
+            && pending.is_empty()
+            && elapsed_ms < config.bounds.deadline_ms
+            && let Some(meter) = format_turn_meter(
+                elapsed_ms,
+                config.bounds.deadline_ms,
+                turns_used.saturating_add(1),
+                config.bounds.max_turns,
+            )
+            && let Some(Message::Observation { output, .. }) = history.last_mut()
+        {
+            if output.is_empty() {
+                output.push_str(&meter);
+            } else {
+                output.push_str("\n\n");
+                output.push_str(&meter);
+            }
+        }
         history.extend(steers.drain(..).map(Message::User));
         let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
         sink.checkpoint(&SessionState {
@@ -1288,8 +1297,18 @@ fn ensure_schema_in_history(history: &mut Vec<Message>, schema: Option<&Value>) 
             .iter()
             .any(|message| matches!(message, Message::Nudge(text) if text == &note));
         if !present {
-            let insert_at = usize::from(!history.is_empty());
-            history.insert(insert_at, Message::Nudge(note));
+            let has_assistant = history
+                .iter()
+                .any(|message| matches!(message, Message::Assistant { .. }));
+            if has_assistant {
+                // Never insert before existing assistant turns: mutating an
+                // earlier prefix invalidates provider-bound thinking signatures
+                // and busts the cached prompt prefix.
+                history.push(Message::Nudge(note));
+            } else {
+                let insert_at = usize::from(!history.is_empty());
+                history.insert(insert_at, Message::Nudge(note));
+            }
         }
     }
 }
@@ -6434,23 +6453,23 @@ mod loop_tests {
     }
 
     #[test]
-    fn ephemeral_turn_meter_reports_elapsed_clock_and_never_leaks_to_history() {
-        struct MeteredModel {
+    fn durable_turn_meter_appends_to_tool_observation_and_preserves_prefix() {
+        struct RecordingModel {
             turns: VecDeque<Turn>,
-            current_meter: Option<String>,
-            meters_seen: Vec<Option<String>>,
+            histories_seen: Vec<Vec<Message>>,
+            ephemeral_meters_seen: Vec<Option<String>>,
         }
-        impl ModelClient for MeteredModel {
+        impl ModelClient for RecordingModel {
             fn set_turn_meter(&mut self, meter: Option<&str>) {
-                self.current_meter = meter.map(str::to_owned);
+                self.ephemeral_meters_seen.push(meter.map(str::to_owned));
             }
             fn respond(
                 &mut self,
-                _history: &[Message],
+                history: &[Message],
                 _plan: Option<&str>,
                 _pieces: &mut dyn FnMut(StreamPiece),
             ) -> Result<Turn, ModelError> {
-                self.meters_seen.push(self.current_meter.clone());
+                self.histories_seen.push(history.to_vec());
                 Ok(self.turns.pop_front().expect("turn"))
             }
         }
@@ -6460,14 +6479,15 @@ mod loop_tests {
             "required": ["ok"],
             "properties": { "ok": { "type": "boolean" } }
         });
-        let mut model = MeteredModel {
+        let mut model = RecordingModel {
             turns: VecDeque::from([
+                turn_call("bash", "{\"command\":\"true\"}"),
                 turn_call("bash", "{\"command\":\"true\"}"),
                 final_turn("not json"),
                 final_turn("{\"ok\":true}"),
             ]),
-            current_meter: None,
-            meters_seen: Vec::new(),
+            histories_seen: Vec::new(),
+            ephemeral_meters_seen: Vec::new(),
         };
         let mut tools = Tools {
             known: vec!["bash"],
@@ -6508,36 +6528,55 @@ mod loop_tests {
             },
         );
         assert_eq!(out.status, Status::Completed);
-        assert_eq!(model.meters_seen.len(), 3);
-        let m0 = model.meters_seen[0].as_deref().expect("turn 1 meter");
-        let m1 = model.meters_seen[1].as_deref().expect("turn 2 meter");
+        assert_eq!(model.histories_seen.len(), 4);
         assert!(
-            m0.starts_with("[elapsed: ") && m0.ends_with("/ 360s | turn: 1/30]"),
-            "got {m0}"
+            model.ephemeral_meters_seen.is_empty(),
+            "no ephemeral turn meter should ever be injected"
         );
-        assert!(
-            m1.starts_with("[elapsed: ") && m1.ends_with("/ 360s | turn: 2/30]"),
-            "got {m1}"
-        );
-        assert_ne!(m0, m1, "elapsed seconds advance between turns");
-        assert_eq!(model.meters_seen[2], None, "schema repair turns omit meter");
-        assert_eq!(model.current_meter, None, "meter cleared after respond");
 
-        for msg in out.history.iter().chain(out.session.history.iter()) {
-            let text = format!("{msg:?}");
-            assert!(
-                !text.contains("[elapsed:"),
-                "ephemeral meter must never persist into history: {text}"
-            );
-        }
+        // Turn 2's trailing observation carries the durable meter inside tool output.
+        let Some(Message::Observation { output: obs1, .. }) = model.histories_seen[1].last() else {
+            panic!("expected tool observation before turn 2");
+        };
+        assert!(
+            obs1.contains("[elapsed: ") && obs1.ends_with("/ 360s | turn: 2/30]"),
+            "turn 2 observation missing durable meter: {obs1}"
+        );
+
+        // Turn 3's trailing observation carries an advancing meter, AND Turn 2's
+        // entire prefix stays byte-for-byte identical so prefix-bound thinking
+        // signatures remain valid across turns.
+        assert_eq!(
+            &model.histories_seen[2][..model.histories_seen[1].len()],
+            &model.histories_seen[1][..],
+            "prefix before turn 2 assistant message must remain immutable"
+        );
+        let Some(Message::Observation { output: obs2, .. }) = model.histories_seen[2].last() else {
+            panic!("expected tool observation before turn 3");
+        };
+        assert!(
+            obs2.contains("[elapsed: ") && obs2.ends_with("/ 360s | turn: 3/30]"),
+            "turn 3 observation missing durable meter: {obs2}"
+        );
+        assert_ne!(obs1, obs2, "elapsed seconds advance between turns");
+
+        // Schema repair turns never append a synthetic meter.
+        let repair_tail = model.histories_seen[3].last().expect("repair tail");
+        assert!(
+            !format!("{repair_tail:?}").contains("[elapsed:"),
+            "repair nudge must not include a meter: {repair_tail:?}"
+        );
 
         // Unbounded deadline omits the meter cleanly.
         config.bounds.deadline_ms = u64::MAX;
         config.answer_schema = None;
-        let mut unbounded = MeteredModel {
-            turns: VecDeque::from([final_turn("done")]),
-            current_meter: None,
-            meters_seen: Vec::new(),
+        let mut unbounded = RecordingModel {
+            turns: VecDeque::from([
+                turn_call("bash", "{\"command\":\"true\"}"),
+                final_turn("done"),
+            ]),
+            histories_seen: Vec::new(),
+            ephemeral_meters_seen: Vec::new(),
         };
         let out2 = run_resumed(
             "check status",
@@ -6553,7 +6592,9 @@ mod loop_tests {
             &mut || 0,
         );
         assert_eq!(out2.status, Status::Completed);
-        assert_eq!(unbounded.meters_seen, vec![None]);
+        for msg in &out2.history {
+            assert!(!format!("{msg:?}").contains("[elapsed:"));
+        }
     }
 
     #[test]

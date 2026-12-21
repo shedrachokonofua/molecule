@@ -306,6 +306,26 @@ fn stub_one_observation(
     }
 }
 
+/// Clears `reasoning_blocks_json` on every `Message::Assistant` strictly after
+/// `first_mutated_idx`. Provider-bound thinking signatures (e.g. Anthropic
+/// Claude 5.5 `thinking-binding-controls`) bind cryptographically to the exact
+/// preceding message prefix; mutating an earlier message invalidates every
+/// subsequent signature and turns them into dead wire payload (or 400 errors).
+fn invalidate_thinking_after(messages: &mut [Message], first_mutated_idx: usize) {
+    for msg in messages
+        .iter_mut()
+        .skip(first_mutated_idx.saturating_add(1))
+    {
+        if let Message::Assistant {
+            reasoning_blocks_json,
+            ..
+        } = msg
+        {
+            *reasoning_blocks_json = None;
+        }
+    }
+}
+
 pub(crate) fn stub_before_index_until(
     history: &[Message],
     before_idx: usize,
@@ -316,9 +336,10 @@ pub(crate) fn stub_before_index_until(
     let skills = recent_skills(history, before_idx, window);
     let mut loads = std::collections::HashMap::new();
     let mut shed_bytes: usize = 0;
+    let mut first_mutated: Option<usize> = None;
     let target_shed_bytes =
         tokens_to_shed.map(|t| usize::try_from(t.saturating_mul(4)).unwrap_or(usize::MAX));
-    history
+    let mut out: Vec<Message> = history
         .iter()
         .enumerate()
         .map(|(i, message)| {
@@ -328,12 +349,29 @@ pub(crate) fn stub_before_index_until(
                 return message.clone();
             }
             match message {
-                Message::Assistant { tool_calls, .. } => {
+                Message::Assistant {
+                    text,
+                    reasoning,
+                    reasoning_blocks_json,
+                    tool_calls,
+                } => {
                     loads.clear();
                     for call in tool_calls.iter().filter(|c| c.name == "load_skill") {
                         loads.insert(&call.id, &call.args_json);
                     }
-                    message.clone()
+                    if i < before_idx && reasoning_blocks_json.is_some() {
+                        first_mutated.get_or_insert(i);
+                        shed_bytes = shed_bytes
+                            .saturating_add(reasoning_blocks_json.as_deref().map_or(0, str::len));
+                        Message::Assistant {
+                            text: text.clone(),
+                            reasoning: reasoning.clone(),
+                            reasoning_blocks_json: None,
+                            tool_calls: tool_calls.clone(),
+                        }
+                    } else {
+                        message.clone()
+                    }
                 }
                 Message::Observation {
                     call_id,
@@ -381,6 +419,7 @@ pub(crate) fn stub_before_index_until(
                     } else {
                         stub_one_observation(call_id, output, *is_error, offload_dir)
                     };
+                    first_mutated.get_or_insert(i);
                     let new_bytes = message_bytes(&stubbed);
                     shed_bytes = shed_bytes.saturating_add(old_bytes.saturating_sub(new_bytes));
                     stubbed
@@ -388,7 +427,11 @@ pub(crate) fn stub_before_index_until(
                 other => other.clone(),
             }
         })
-        .collect()
+        .collect();
+    if let Some(idx) = first_mutated {
+        invalidate_thinking_after(&mut out, idx);
+    }
+    out
 }
 
 /// Cache-friendly chunked image eviction.
@@ -418,15 +461,18 @@ pub fn evict_images_chunked(history: &[Message], budget: usize, chunk: usize) ->
     let excess = total_images - budget;
     let mut to_evict = (excess.div_ceil(step) * step).min(total_images);
 
-    history
+    let mut first_mutated: Option<usize> = None;
+    let mut out: Vec<Message> = history
         .iter()
-        .map(|m| match m {
+        .enumerate()
+        .map(|(i, m)| match m {
             Message::Observation {
                 call_id,
                 output,
                 blocks,
                 is_error,
             } if to_evict > 0 && blocks.iter().any(is_image) => {
+                first_mutated.get_or_insert(i);
                 let new_blocks = blocks
                     .iter()
                     .map(|b| match b {
@@ -448,7 +494,11 @@ pub fn evict_images_chunked(history: &[Message], budget: usize, chunk: usize) ->
             }
             other => other.clone(),
         })
-        .collect()
+        .collect();
+    if let Some(idx) = first_mutated {
+        invalidate_thinking_after(&mut out, idx);
+    }
+    out
 }
 
 /// Keep only real tool results, never instructions copied from a summary.
@@ -611,7 +661,19 @@ pub fn fold_middle(history: &[Message], summary: &str, window: u32) -> Vec<Messa
             folded.push(history[idx].clone());
         }
     }
+    let tail_start = folded.len();
     folded.extend(history[start..].iter().cloned());
+    if start > pinned {
+        for msg in &mut folded[tail_start..] {
+            if let Message::Assistant {
+                reasoning_blocks_json,
+                ..
+            } = msg
+            {
+                *reasoning_blocks_json = None;
+            }
+        }
+    }
     folded
 }
 
@@ -1650,5 +1712,114 @@ Current State & Next Steps: Error: 401 on refresh token still pending";
         let pos_b = note.find("id=job-b").expect("job-b");
         assert!(pos_a < pos_b, "jobs must be sorted by native_id: {note}");
         assert!(note.contains("service=\"api\" ready=true"));
+    }
+
+    #[test]
+    fn prefix_mutations_clear_subsequent_thinking_signatures_and_preserve_intact_ones() {
+        let signed = |id: &str, sig: &str| Message::Assistant {
+            text: String::new(),
+            reasoning: Some("thought".to_string()),
+            reasoning_blocks_json: Some(format!(
+                r#"[{{"type":"thinking","thinking":"thought","signature":"{sig}"}}]"#
+            )),
+            tool_calls: vec![crate::react::ToolCall {
+                id: id.to_string(),
+                name: "read_file".to_string(),
+                args_json: "{}".to_string(),
+            }],
+        };
+
+        // 1. stub_before_index clears thinking on stubbed & subsequent turns.
+        let history = vec![
+            Message::User("task".to_string()),
+            signed("c1", "sig1"),
+            observation("c1", &"x".repeat(400)),
+            signed("c2", "sig2"),
+            observation("c2", "small"),
+        ];
+        let stubbed = stub_before_index(&history, 3, None);
+        assert!(
+            matches!(
+                &stubbed[1],
+                Message::Assistant {
+                    reasoning_blocks_json: None,
+                    ..
+                }
+            ),
+            "stubbed turn should clear stale thinking blocks"
+        );
+        assert!(
+            matches!(
+                &stubbed[3],
+                Message::Assistant {
+                    reasoning_blocks_json: None,
+                    ..
+                }
+            ),
+            "subsequent turn after stub mutation must clear stale thinking blocks"
+        );
+
+        // 2. evict_images_chunked preserves signatures BEFORE the first evicted image
+        //    and clears signatures AFTER the first evicted image.
+        let img = || ContentBlock::Image {
+            mime_type: "image/png".to_string(),
+            data_base64: "AAAA".to_string(),
+        };
+        let img_history = vec![
+            Message::User("inspect".to_string()),
+            signed("i1", "sig_before"),
+            Message::Observation {
+                call_id: "i1".to_string(),
+                output: "img1".to_string(),
+                blocks: vec![img()],
+                is_error: false,
+            },
+            signed("i2", "sig_after"),
+            Message::Observation {
+                call_id: "i2".to_string(),
+                output: "img2".to_string(),
+                blocks: vec![img()],
+                is_error: false,
+            },
+        ];
+        let evicted = evict_images_chunked(&img_history, 1, 1);
+        assert!(
+            matches!(
+                &evicted[1],
+                Message::Assistant {
+                    reasoning_blocks_json: Some(_),
+                    ..
+                }
+            ),
+            "assistant turn before first evicted image has intact prefix"
+        );
+        assert!(
+            matches!(
+                &evicted[3],
+                Message::Assistant {
+                    reasoning_blocks_json: None,
+                    ..
+                }
+            ),
+            "assistant turn after evicted image must clear invalidated signature"
+        );
+
+        // 3. fold_middle clears signatures on the kept recent tail when a fold occurs.
+        let mut fold_hist = vec![Message::User("task".to_string())];
+        for n in 0..8 {
+            fold_hist.push(signed(&format!("f{n}"), &format!("sig{n}")));
+            fold_hist.push(observation(&format!("f{n}"), &"y".repeat(200)));
+        }
+        let folded = fold_middle(&fold_hist, "compact summary", 200);
+        assert!(
+            folded.iter().all(|m| !matches!(
+                m,
+                Message::Assistant {
+                    reasoning_blocks_json: Some(_),
+                    ..
+                }
+            )),
+            "folded recent window must clear signatures bound to the pre-fold prefix"
+        );
     }
 }
