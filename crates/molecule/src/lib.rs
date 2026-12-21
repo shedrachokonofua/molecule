@@ -3,6 +3,7 @@ pub mod compaction;
 pub mod control;
 pub mod deltas;
 pub mod grep;
+pub mod json_truncate;
 pub mod react;
 pub mod remote;
 pub mod session;

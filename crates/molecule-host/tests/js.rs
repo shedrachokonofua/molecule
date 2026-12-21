@@ -755,3 +755,147 @@ return {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn js_codemode_normalizes_llm_code_compacts_large_json_and_lightweight_search()
+-> anyhow::Result<()> {
+    let Some(registry) = JS_REGISTRY.as_ref() else {
+        eprintln!("skipping: target/components/js.wasm not built");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::new(dir.path().to_path_buf(), WorkspaceMode::ReadWrite);
+    let ctx = CommandHostContext {
+        tool_provider: Some(Arc::new(MockTools)),
+        policy_hook: Arc::new(MockPolicy),
+        command_capabilities: js_caps(),
+        ..CommandHostContext::default()
+    };
+
+    // 1. Cloudflare-style `async () => { ... }` wrapped in markdown code fences.
+    let arrow_code = "```ts\nasync () => {\n  const r: { sum: number } = await mcp.demo.add({ a: 10, b: 15 });\n  return { fromArrow: r.sum };\n}\n```";
+    let out = run_command_with_context(
+        registry,
+        &ws,
+        &CommandSpec::new("js", ["-e", arrow_code]),
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx.clone(),
+    )
+    .await?;
+    assert_eq!(
+        out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(v["fromArrow"], 25);
+
+    // 2. Trailing expression without explicit `return` + `export default`.
+    let expr_out = run_command_with_context(
+        registry,
+        &ws,
+        &CommandSpec::new("js", ["-e", "const x = 6; x * 7"]),
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx.clone(),
+    )
+    .await?;
+    assert_eq!(
+        expr_out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&expr_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&expr_out.stdout).trim(), "42");
+
+    let export_out = run_command_with_context(
+        registry,
+        &ws,
+        &CommandSpec::new(
+            "js",
+            ["-e", "export default async () => ({ exported: true })"],
+        ),
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx.clone(),
+    )
+    .await?;
+    assert_eq!(
+        export_out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let ev: serde_json::Value = serde_json::from_slice(&export_out.stdout)?;
+    assert_eq!(ev["exported"], true);
+
+    // 3. Large return (>1 KB) emits compact JSON (single line, no pretty indentation).
+    let compact_code = "Array.from({ length: 80 }, (_, i) => ({ id: i, msg: 'row-' + i }))";
+    let compact_out = run_command_with_context(
+        registry,
+        &ws,
+        &CommandSpec::new("js", ["-e", compact_code]),
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx.clone(),
+    )
+    .await?;
+    assert_eq!(
+        compact_out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&compact_out.stderr)
+    );
+    let stdout_str = String::from_utf8_lossy(&compact_out.stdout);
+    assert!(stdout_str.len() > 1024);
+    assert!(
+        !stdout_str.contains("\n  "),
+        "large code_mode return must be compact JSON, got:\n{}",
+        &stdout_str[..stdout_str.len().min(300)]
+    );
+    let parsed_rows: Vec<serde_json::Value> = serde_json::from_str(&stdout_str)?;
+    assert_eq!(parsed_rows.len(), 80);
+
+    // 4. Lightweight ranked `tools.search()` (no raw parameters schema) + dot-notation `describe()`.
+    let search_code = r#"
+const hits = tools.search('add');
+const dotDesc = tools.describe('demo.add');
+return {
+  hitCount: hits.length,
+  firstPath: hits[0]?.path,
+  hasRawParamsInSearch: 'parameters' in (hits[0] ?? {}),
+  hasSigInSearch: typeof hits[0]?.signature === 'string',
+  dotName: dotDesc?.name,
+  dotHasParams: 'parameters' in (dotDesc ?? {}),
+};
+"#;
+    let search_out = run_command_with_context(
+        registry,
+        &ws,
+        &CommandSpec::new("js", ["-e", search_code]),
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx,
+    )
+    .await?;
+    assert_eq!(
+        search_out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&search_out.stderr)
+    );
+    let sv: serde_json::Value = serde_json::from_slice(&search_out.stdout)?;
+    assert_eq!(sv["firstPath"], "demo.add");
+    assert_eq!(sv["hasRawParamsInSearch"], false);
+    assert_eq!(sv["hasSigInSearch"], true);
+    assert_eq!(sv["dotName"], "mcp__demo__add");
+    assert_eq!(sv["dotHasParams"], true);
+    Ok(())
+}

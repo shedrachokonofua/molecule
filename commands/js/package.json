@@ -5,6 +5,7 @@
   "type": "module",
   "dependencies": {
     "@bytecodealliance/componentize-js": "0.25.0",
+    "acorn": "^8.19.2",
     "esbuild": "0.28.2",
     "sucrase": "3.35.1"
   }

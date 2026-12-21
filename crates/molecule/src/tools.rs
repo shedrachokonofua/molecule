@@ -156,8 +156,13 @@ pub(crate) fn sanitize_handle_id(call_id: &str) -> String {
 
 /// Bounds a tool result for the transcript. When `offload_dir` is `Some` and
 /// `text` exceeds [`RESULT_CAP_CHARS`], the full output is written losslessly to
-/// `<offload_dir>/<call_id>.txt` and the inline observation keeps both the head
-/// and tail (preserving headers and trailing errors) plus the exact file handle.
+/// `<offload_dir>/<call_id>.txt`.
+///
+/// Structured JSON objects and arrays are compacted first (fitting losslessly
+/// when pretty-printing alone pushed them over the cap) and otherwise shrunk
+/// structurally in place via [`crate::json_truncate::shrink_json_value`] so the
+/// inline observation remains valid JSON of the same shape plus the offload
+/// handle. Unstructured text keeps head + tail plus the file handle.
 pub fn cap_result_with_offload(text: &str, call_id: &str, offload_dir: Option<&Path>) -> String {
     let total = text.chars().count();
     if total <= RESULT_CAP_CHARS {
@@ -170,6 +175,37 @@ pub fn cap_result_with_offload(text: &str, call_id: &str, offload_dir: Option<&P
             .ok()
             .map(|_| full_path)
     });
+
+    let trimmed = text.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && (val.is_object() || val.is_array())
+    {
+        if let Ok(compact) = serde_json::to_string(&val)
+            && compact.chars().count() <= RESULT_CAP_CHARS
+        {
+            // Removing pretty-print whitespace alone fit losslessly under the cap.
+            return compact;
+        }
+        let note = match &saved_path {
+            Some(path) => format!(
+                "full output ({} bytes) saved to {}; use read_file with path, offset and limit to inspect omitted entries",
+                text.len(),
+                path.display()
+            ),
+            None => "full output not saved".to_string(),
+        };
+        let footer = format!(
+            "\n\n[... JSON structurally truncated from {} bytes; {note} ...]",
+            text.len()
+        );
+        let budget = RESULT_CAP_CHARS
+            .saturating_sub(footer.chars().count())
+            .max(2);
+        let (shrunk_json, _) = crate::json_truncate::shrink_json_value(val, budget);
+        return format!("{shrunk_json}{footer}");
+    }
+
     let head_end = text
         .char_indices()
         .nth(OFFLOAD_HEAD_CHARS)
@@ -2623,6 +2659,59 @@ mod builtin_dispatch_tests {
         assert_eq!(
             std::fs::read_to_string(offload.join("call_123.txt")).unwrap(),
             big
+        );
+    }
+
+    #[test]
+    fn test_cap_result_with_offload_compacts_pretty_json_losslessly() {
+        let rows: Vec<serde_json::Value> = (0..450)
+            .map(|i| serde_json::json!({"id": i, "ok": true, "ns": "prod"}))
+            .collect();
+        let pretty = serde_json::to_string_pretty(&rows).unwrap();
+        assert!(pretty.chars().count() > RESULT_CAP_CHARS);
+        let capped = cap_result_with_offload(&pretty, "pretty-1", None);
+        assert!(capped.chars().count() <= RESULT_CAP_CHARS);
+        assert!(!capped.contains("TRUNCATED"));
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&capped).unwrap();
+        assert_eq!(parsed.len(), 450);
+    }
+
+    #[test]
+    fn test_cap_result_with_offload_structurally_shrinks_oversized_json_with_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let offload = dir.path().join("outputs");
+        let payload = serde_json::json!({
+            "summary": {"total": 200, "ok": 199, "err": 1},
+            "rows": (0..200).map(|i| serde_json::json!({
+                "id": i,
+                "message": format!("long log line {i} {}", "x".repeat(200))
+            })).collect::<Vec<_>>()
+        });
+        let raw = serde_json::to_string(&payload).unwrap();
+        assert!(raw.chars().count() > RESULT_CAP_CHARS);
+        let capped = cap_result_with_offload(&raw, "json/42", Some(&offload));
+        assert!(capped.chars().count() <= RESULT_CAP_CHARS);
+        let (json_part, footer) = capped
+            .split_once("\n\n[... JSON structurally truncated")
+            .expect("must have structural truncation footer");
+        assert!(footer.contains("json_42.txt"), "{footer}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(json_part).expect("inline JSON must remain valid");
+        assert_eq!(parsed["summary"]["total"], 200);
+        assert_eq!(parsed["summary"]["err"], 1);
+        assert!(
+            parsed["rows"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains(crate::json_truncate::TRUNCATION_MARKER)
+        );
+        assert_eq!(
+            std::fs::read_to_string(offload.join("json_42.txt")).unwrap(),
+            raw
         );
     }
 

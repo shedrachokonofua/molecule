@@ -6,7 +6,19 @@ import { getStderr } from 'wasi:cli/stderr@0.2.12';
 import { subscribeDuration, now as monotonicNow } from 'wasi:clocks/monotonic-clock@0.2.12';
 import { getDirectories } from 'wasi:filesystem/preopens@0.2.12';
 import { list as hostListTools, invoke as hostInvokeTool, invokeBatch as hostInvokeBatch } from 'molecule:tools/call@0.1.0';
+import * as acorn from 'acorn';
 import { transform as sucraseTransform } from 'sucrase';
+
+const PRETTY_JSON_THRESHOLD = 1024;
+
+function formatJsonOutput(value) {
+  if (typeof value === 'string') return value;
+  const compact = JSON.stringify(value);
+  if (compact === undefined) return '';
+  return compact.length <= PRETTY_JSON_THRESHOLD
+    ? JSON.stringify(value, null, 2)
+    : compact;
+}
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const textEncoder = new TextEncoder();
@@ -829,7 +841,13 @@ function createToolsBridge() {
     if (raw.isError) {
       throw new Error(raw.text || `tool ${name} failed`);
     }
-    if (raw.structured !== undefined) return raw.structured;
+    if (raw.structured !== undefined) {
+      if (typeof raw.structured === 'string') {
+        const inner = parseJsonSafe(raw.structured);
+        if (inner !== undefined) return inner;
+      }
+      return raw.structured;
+    }
     const parsed = parseJsonSafe(raw.text);
     return parsed !== undefined ? parsed : raw.text;
   };
@@ -945,46 +963,148 @@ function createToolsBridge() {
     return `mcp__${server}__${tool}`;
   };
 
+  const parseToolPath = (toolName) => {
+    if (toolName.startsWith('mcp__')) {
+      const rest = toolName.slice(5);
+      const sep = rest.indexOf('__');
+      if (sep > 0) {
+        const server = rest.slice(0, sep);
+        const method = rest.slice(sep + 2);
+        return { server, method, path: `${server}.${method}` };
+      }
+    }
+    return { server: '', method: toolName, path: toolName };
+  };
+
+  const buildSignature = (spec) =>
+    `function ${spec.name}(args: ${schemaToTs(spec.parameters)}): ${
+      spec.outputSchema ? schemaToTs(spec.outputSchema) : 'unknown'
+    }`;
+
   const describe = (name) => {
     const specs = cachedSpecs ?? list();
     const needle = String(name || '').trim();
-    const spec =
-      specs.find((t) => t.name === needle) ||
-      specs.find((t) => t.name.endsWith(`__${needle}`));
+    if (!needle) return undefined;
+    let spec = specs.find((t) => t.name === needle);
+    if (!spec && needle.includes('.')) {
+      const dot = needle.indexOf('.');
+      const srv = needle.slice(0, dot);
+      const meth = needle.slice(dot + 1);
+      const resolved = resolveServerTool(srv, meth);
+      spec = specs.find((t) => t.name === resolved);
+    }
+    if (!spec) {
+      spec = specs.find((t) => t.name.endsWith(`__${needle}`));
+    }
     if (!spec) return undefined;
+    const { server, method, path } = parseToolPath(spec.name);
     return {
       ...spec,
+      server,
+      method,
+      path,
       readOnly: Boolean(spec.annotations?.readOnlyHint),
-      signature: `function ${spec.name}(args: ${schemaToTs(spec.parameters)}): ${
-        spec.outputSchema ? schemaToTs(spec.outputSchema) : 'unknown'
-      }`,
+      signature: buildSignature(spec),
+    };
+  };
+
+  // Weighted multi-field search adapted from @cloudflare/codemode/connectors/search.ts.
+  // Returns lightweight summaries + TypeScript signatures without dumping raw JSON Schemas.
+  const normalizeSearchText = (value) =>
+    String(value || '')
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/[_./:-]+/g, ' ')
+      .toLowerCase()
+      .trim();
+
+  const tokenizeSearch = (value) =>
+    normalizeSearchText(value)
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean);
+
+  const scoreField = (queryNorm, queryTokens, rawText, weight) => {
+    const raw = normalizeSearchText(rawText);
+    if (!raw) return { score: 0, matched: new Set(), exactPhrase: false };
+    const tokens = tokenizeSearch(raw);
+    let score = 0;
+    const matched = new Set();
+    const exactPhrase = queryNorm.length > 0 && raw.includes(queryNorm);
+    if (queryNorm.length > 0) {
+      if (raw === queryNorm) score += weight * 14;
+      else if (raw.startsWith(queryNorm)) score += weight * 9;
+      else if (exactPhrase) score += weight * 6;
+    }
+    for (const qt of queryTokens) {
+      if (tokens.includes(qt)) {
+        score += weight * 4;
+        matched.add(qt);
+      } else if (tokens.some((c) => c.startsWith(qt) || qt.startsWith(c))) {
+        score += weight * 2;
+        matched.add(qt);
+      } else if (raw.includes(qt)) {
+        score += weight;
+        matched.add(qt);
+      }
+    }
+    return { score, matched, exactPhrase };
+  };
+
+  const toSearchSummary = (spec, score) => {
+    const { server, method, path } = parseToolPath(spec.name);
+    return {
+      name: spec.name,
+      server,
+      method,
+      path,
+      description: spec.description,
+      readOnly: Boolean(spec.annotations?.readOnlyHint),
+      signature: buildSignature(spec),
+      ...(score !== undefined ? { score } : {}),
     };
   };
 
   const search = (query = '', limit = 10) => {
     const specs = cachedSpecs ?? list();
-    const terms = String(query)
-      .toLowerCase()
-      .split(/[\s,]+/)
-      .filter(Boolean);
     const max = Math.max(1, Math.min(Number(limit) || 10, 50));
-    if (terms.length === 0) {
-      return specs.slice(0, max).map((s) => describe(s.name));
+    const queryNorm = normalizeSearchText(query);
+    const queryTokens = tokenizeSearch(query);
+    if (queryTokens.length === 0) {
+      return specs.slice(0, max).map((s) => toSearchSummary(s));
     }
+    const minCoverage = queryTokens.length <= 2 ? 1 : 0.6;
     const scored = [];
     for (const s of specs) {
-      const hayName = s.name.toLowerCase();
-      const hayDesc = (s.description || '').toLowerCase();
+      const { server, method, path } = parseToolPath(s.name);
+      const fields = [
+        scoreField(queryNorm, queryTokens, path, 12),
+        scoreField(queryNorm, queryTokens, method, 10),
+        scoreField(queryNorm, queryTokens, server, 8),
+        scoreField(queryNorm, queryTokens, s.description || '', 5),
+      ];
+      const matched = new Set();
       let score = 0;
-      for (const term of terms) {
-        if (hayName === term || hayName.endsWith(`__${term}`)) score += 5;
-        else if (hayName.includes(term)) score += 2;
-        else if (hayDesc.includes(term)) score += 1;
+      let exactPhrase = false;
+      for (const f of fields) {
+        score += f.score;
+        if (f.exactPhrase) exactPhrase = true;
+        for (const t of f.matched) matched.add(t);
       }
-      if (score > 0) scored.push({ score, spec: s });
+      if (matched.size === 0) continue;
+      const coverage = matched.size / queryTokens.length;
+      if (coverage < minCoverage && !exactPhrase) continue;
+      score += coverage === 1 ? 25 : Math.round(coverage * 10);
+      const pathTokens = tokenizeSearch(path);
+      const methodTokens = tokenizeSearch(method);
+      if (pathTokens[0] === queryTokens[0] || methodTokens[0] === queryTokens[0]) {
+        score += 8;
+      }
+      if (normalizeSearchText(path) === queryNorm || normalizeSearchText(method) === queryNorm) {
+        score += 20;
+      }
+      scored.push({ score, spec: s });
     }
     scored.sort((a, b) => b.score - a.score || a.spec.name.localeCompare(b.spec.name));
-    return scored.slice(0, max).map((x) => describe(x.spec.name));
+    return scored.slice(0, max).map((x) => toSearchSummary(x.spec, x.score));
   };
 
   const mcp = new Proxy(
@@ -1118,7 +1238,7 @@ function runToolCli(args, tools, stdout, stderr) {
   if (sub === 'list') {
     const items = tools.list();
     if (rest.includes('--json')) {
-      writeStream(stdout, JSON.stringify(items, null, 2) + '\n');
+      writeStream(stdout, formatJsonOutput(items) + '\n');
     } else if (items.length === 0) {
       writeStream(stdout, '(no tools available)\n');
     } else {
@@ -1140,10 +1260,7 @@ function runToolCli(args, tools, stdout, stderr) {
       writeStream(stderr, `tool describe: unknown tool '${name}'\n`);
       return 1;
     }
-    const sig = `function ${spec.name}(args: ${schemaToTs(spec.parameters)}): ${
-      spec.outputSchema ? schemaToTs(spec.outputSchema) : 'unknown'
-    }`;
-    writeStream(stdout, JSON.stringify({ ...spec, signature: sig }, null, 2) + '\n');
+    writeStream(stdout, formatJsonOutput(spec) + '\n');
     return 0;
   }
   if (sub === 'call') {
@@ -1159,7 +1276,7 @@ function runToolCli(args, tools, stdout, stderr) {
     try {
       const res = tools.callRaw(name, rawArgs);
       if (res.structured !== undefined) {
-        writeStream(stdout, JSON.stringify(res.structured, null, 2) + '\n');
+        writeStream(stdout, formatJsonOutput(res.structured) + '\n');
       } else if (res.text) {
         writeStream(stdout, res.text.endsWith('\n') ? res.text : res.text + '\n');
       }
@@ -1462,11 +1579,90 @@ function createRuntime(rawArgs) {
   }
 
   
-  function transformCode(source, filePath) {
-    const stripped = source.replace(/^#!.*\n/, '');
-    const transforms = filePath.endsWith('.js') || filePath.endsWith('.mjs')
-      ? ['imports']
-      : ['typescript', 'imports'];
+  function stripCodeFences(code) {
+    const match = code.match(/^```(?:js|javascript|typescript|ts|tsx|jsx)?\s*\n([\s\S]*?)```\s*$/);
+    return match ? match[1] : code;
+  }
+
+  // AST-based eval normalization adapted from @cloudflare/codemode/src/normalize.ts:
+  // strips markdown fences, auto-invokes standalone `async () => { ... }` /
+  // `export default` / single named functions, and splices `return (...)` onto a
+  // trailing expression statement so LLM-generated snippets never silently return
+  // `undefined`.
+  function normalizeEvalJs(jsSource) {
+    const source = jsSource.trim();
+    if (!source) return '';
+    try {
+      const ast = acorn.parse(source, {
+        ecmaVersion: 'latest',
+        sourceType: 'module',
+        allowReturnOutsideFunction: true,
+        allowAwaitOutsideFunction: true,
+      });
+      if (ast.body.length === 0) return source;
+
+      if (ast.body.length === 1 && ast.body[0].type === 'ExpressionStatement') {
+        const expr = ast.body[0].expression;
+        if (expr.type === 'ArrowFunctionExpression' || expr.type === 'FunctionExpression') {
+          return `return await (${source.slice(expr.start, expr.end)})();`;
+        }
+      }
+
+      if (ast.body.length === 1 && ast.body[0].type === 'ExportDefaultDeclaration') {
+        const decl = ast.body[0].declaration;
+        const inner = source.slice(decl.start, decl.end);
+        if (decl.type === 'FunctionDeclaration' && !decl.id) {
+          return `return await (${inner})();`;
+        }
+        if (decl.type === 'ClassDeclaration' && !decl.id) {
+          return `return (${inner});`;
+        }
+        return normalizeEvalJs(inner);
+      }
+
+      if (ast.body.length === 1 && ast.body[0].type === 'FunctionDeclaration') {
+        const name = ast.body[0].id?.name;
+        if (name) {
+          return `${source}\nreturn await ${name}();`;
+        }
+      }
+
+      const last = ast.body[ast.body.length - 1];
+      if (last?.type === 'ExpressionStatement') {
+        const before = source.slice(0, last.start);
+        const exprText = source.slice(last.expression.start, last.expression.end);
+        return `${before}return (${exprText});`;
+      }
+
+      return source;
+    } catch {
+      return source;
+    }
+  }
+
+  function transformCode(source, filePath, normalizeEval = false) {
+    let stripped = source.replace(/^#!.*\n/, '');
+    if (normalizeEval) {
+      stripped = stripCodeFences(stripped.trim());
+    }
+    const isJs = filePath.endsWith('.js') || filePath.endsWith('.mjs');
+    if (normalizeEval) {
+      const tsStripped = isJs
+        ? stripped
+        : sucraseTransform(stripped, {
+            transforms: ['typescript'],
+            filePath,
+            disableESTransforms: true,
+          }).code;
+      const normalized = normalizeEvalJs(tsStripped);
+      const { code } = sucraseTransform(normalized, {
+        transforms: ['imports'],
+        filePath,
+        disableESTransforms: true,
+      });
+      return lowerUnicodeRegexLiterals(code.replace(/\bimport\.meta\b/g, '__import_meta'));
+    }
+    const transforms = isJs ? ['imports'] : ['typescript', 'imports'];
     const { code } = sucraseTransform(stripped, { transforms, filePath, disableESTransforms: true });
     return lowerUnicodeRegexLiterals(code.replace(/\bimport\.meta\b/g, '__import_meta'));
   }
@@ -1507,8 +1703,8 @@ function createRuntime(rawArgs) {
     };
   }
 
-  async function execSource(source, filePath, isMain) {
-    const code = transformCode(source, filePath);
+  async function execSource(source, filePath, isMain, normalizeEval = false) {
+    const code = transformCode(source, filePath, normalizeEval);
     const dir = pathMod.dirname(filePath);
     const mod = { exports: {} };
     const fn = new AsyncFunction(
@@ -1566,12 +1762,9 @@ export const run = {
         const code = isStdin ? textDecoder.decode(readAllStdin()) : (rest[1] ?? '');
         const scriptArgs = isStdin ? rest.slice(1) : rest.slice(2);
         rt.processObj.argv = [binName, '<eval>', ...scriptArgs];
-        const result = await rt.execSource(code, `${rt.processObj.cwd()}/eval.ts`, true);
+        const result = await rt.execSource(code, `${rt.processObj.cwd()}/eval.ts`, true, true);
         if (result !== undefined) {
-          writeStream(
-            rt.stdout,
-            (typeof result === 'string' ? result : JSON.stringify(result, null, 2)) + '\n',
-          );
+          writeStream(rt.stdout, formatJsonOutput(result) + '\n');
         }
         return;
       }
