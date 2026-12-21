@@ -449,6 +449,16 @@ impl crate::bindings::molecule::tools::call::Host for CommandStoreState {
         }
     }
 
+    async fn instructions(
+        &mut self,
+    ) -> Vec<crate::bindings::molecule::tools::call::ServerInstructions> {
+        if let Some(provider) = &self.context.tool_provider {
+            provider.server_instructions().await
+        } else {
+            Vec::new()
+        }
+    }
+
     async fn invoke(&mut self, name: String, args_json: String) -> Result<ToolOutput, String> {
         let Some(provider) = &self.context.tool_provider else {
             return Err("tool provider not configured".to_string());
@@ -556,6 +566,164 @@ impl crate::bindings::molecule::tools::call::Host for CommandStoreState {
             )
             .await
             .map_err(|e| format!("{e:#}"))
+    }
+
+    async fn invoke_batch(
+        &mut self,
+        calls: Vec<crate::bindings::molecule::tools::call::ToolInvocation>,
+    ) -> Vec<Result<ToolOutput, String>> {
+        if calls.is_empty() {
+            return Vec::new();
+        }
+        let Some(provider) = self.context.tool_provider.clone() else {
+            return calls
+                .into_iter()
+                .map(|_| Err("tool provider not configured".to_string()))
+                .collect();
+        };
+        let total = calls.len();
+        let mut final_results: Vec<Option<Result<ToolOutput, String>>> = vec![None; total];
+        let mut authorized_indices: Vec<usize> = Vec::with_capacity(total);
+        let mut authorized_calls: Vec<crate::bindings::molecule::tools::call::ToolInvocation> =
+            Vec::with_capacity(total);
+
+        // Enforce per-call policy & interactive approvals sequentially before
+        // dispatching so approval prompts never race and denied calls never run.
+        for (idx, call) in calls.into_iter().enumerate() {
+            if Instant::now() >= self.deadline_at {
+                final_results[idx] = Some(Err("command deadline exceeded".to_string()));
+                continue;
+            }
+            let call_id = format!(
+                "cmd-tool-{}",
+                CMD_TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let tool_call = ToolCall {
+                id: call_id,
+                name: call.name.clone(),
+                args_json: call.args_json.clone(),
+            };
+            let verdict = match self
+                .context
+                .policy_hook
+                .check_for_job(&tool_call, self.context.job_identity.clone())
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    final_results[idx] = Some(Err(e.to_string()));
+                    continue;
+                }
+            };
+            match verdict {
+                PolicyVerdict::Allow => {
+                    authorized_indices.push(idx);
+                    authorized_calls.push(call);
+                }
+                PolicyVerdict::Deny(reason) => {
+                    final_results[idx] =
+                        Some(Err(format!("policy denied tool `{}`: {reason}", call.name)));
+                }
+                PolicyVerdict::Ask(approval_id) => {
+                    let mut deferred: Vec<Control> = Vec::new();
+                    let decision = loop {
+                        if Instant::now() >= self.deadline_at {
+                            break Err(format!(
+                                "approval `{approval_id}` for tool `{}` timed out",
+                                call.name
+                            ));
+                        }
+                        let mut controls: Vec<Control> = self.pending_controls.drain(..).collect();
+                        controls.extend(
+                            self.context
+                                .control_source
+                                .poll_for_job(self.context.job_identity.clone())
+                                .await,
+                        );
+                        let mut decided = None;
+                        let mut canceled_reason = None;
+                        for ctrl in controls {
+                            match ctrl {
+                                Control::Approval(a)
+                                    if a.id == approval_id && decided.is_none() =>
+                                {
+                                    decided = Some(a.approved);
+                                }
+                                Control::Cancel(reason) => {
+                                    if canceled_reason.is_none() {
+                                        canceled_reason = Some(reason.clone());
+                                    }
+                                    deferred.push(Control::Cancel(reason));
+                                }
+                                other => deferred.push(other),
+                            }
+                        }
+                        if let Some(reason) = canceled_reason {
+                            break Err(format!("canceled while awaiting approval: {reason}"));
+                        }
+                        match decided {
+                            Some(true) => break Ok(()),
+                            Some(false) => {
+                                break Err(format!(
+                                    "approval denied for tool `{}` (id `{approval_id}`)",
+                                    call.name
+                                ));
+                            }
+                            None => tokio::time::sleep(Duration::from_millis(50)).await,
+                        }
+                    };
+                    if !deferred.is_empty()
+                        && !self
+                            .context
+                            .control_source
+                            .requeue_for_job(self.context.job_identity.clone(), deferred.clone())
+                    {
+                        self.pending_controls.extend(deferred);
+                    }
+                    match decision {
+                        Ok(()) => {
+                            authorized_indices.push(idx);
+                            authorized_calls.push(call);
+                        }
+                        Err(err) => {
+                            final_results[idx] = Some(Err(err));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !authorized_calls.is_empty() {
+            let remaining = self.deadline_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                for idx in authorized_indices {
+                    final_results[idx] = Some(Err("command deadline exceeded".to_string()));
+                }
+            } else {
+                let batch_fut = crate::workspace::TOOL_WORKSPACE.scope(
+                    self.workspace.clone(),
+                    provider
+                        .invoke_batch_for_job(authorized_calls, self.context.job_identity.clone()),
+                );
+                match tokio::time::timeout(remaining, batch_fut).await {
+                    Ok(batch_results) => {
+                        for (idx, res) in authorized_indices.into_iter().zip(batch_results) {
+                            final_results[idx] = Some(res);
+                        }
+                    }
+                    Err(_) => {
+                        for idx in authorized_indices {
+                            final_results[idx] = Some(Err("command deadline exceeded".to_string()));
+                        }
+                    }
+                }
+            }
+        }
+
+        final_results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("missing batch result".to_string())))
+            .collect()
     }
 }
 

@@ -5,7 +5,7 @@ import { getStdout } from 'wasi:cli/stdout@0.2.12';
 import { getStderr } from 'wasi:cli/stderr@0.2.12';
 import { subscribeDuration, now as monotonicNow } from 'wasi:clocks/monotonic-clock@0.2.12';
 import { getDirectories } from 'wasi:filesystem/preopens@0.2.12';
-import { list as hostListTools, invoke as hostInvokeTool } from 'molecule:tools/call@0.1.0';
+import { list as hostListTools, invoke as hostInvokeTool, invokeBatch as hostInvokeBatch } from 'molecule:tools/call@0.1.0';
 import { transform as sucraseTransform } from 'sucrase';
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -818,6 +818,22 @@ function createToolsBridge() {
     return cachedSpecs;
   };
 
+  const normalizeOutput = (name, res) => {
+    const raw = {
+      text: res.text,
+      blocks: res.blocks ?? [],
+      structured: res.structuredJson ? parseJsonSafe(res.structuredJson) : undefined,
+      meta: res.metaJson ? parseJsonSafe(res.metaJson) : undefined,
+      isError: Boolean(res.isError),
+    };
+    if (raw.isError) {
+      throw new Error(raw.text || `tool ${name} failed`);
+    }
+    if (raw.structured !== undefined) return raw.structured;
+    const parsed = parseJsonSafe(raw.text);
+    return parsed !== undefined ? parsed : raw.text;
+  };
+
   const callRaw = (name, args = {}) => {
     const argsJson = typeof args === 'string' ? args : JSON.stringify(args ?? {});
     const res = hostInvokeTool(name, argsJson);
@@ -840,6 +856,80 @@ function createToolsBridge() {
     return parsed !== undefined ? parsed : raw.text;
   };
 
+  // Microtask batcher: concurrent calls queued in the same tick (e.g. via
+  // `Promise.all([mcp.a.x(), mcp.b.y()])` or `Promise.allSettled(...)`) flush
+  // through one `molecule:tools/call.invoke-batch` host call, where Rust fans
+  // out read-only calls concurrently on Tokio while keeping writes ordered.
+  let pendingBatch = [];
+  let batchScheduled = false;
+
+  const flushBatch = () => {
+    batchScheduled = false;
+    const batch = pendingBatch;
+    pendingBatch = [];
+    if (batch.length === 0) return;
+
+    if (batch.length === 1 || typeof hostInvokeBatch !== 'function') {
+      for (const item of batch) {
+        try {
+          const res = hostInvokeTool(item.name, item.argsJson);
+          item.resolve(normalizeOutput(item.name, res));
+        } catch (err) {
+          const msg = err?.payload ?? err?.message ?? String(err);
+          item.reject(new Error(typeof msg === 'string' ? msg : JSON.stringify(msg)));
+        }
+      }
+      return;
+    }
+
+    let outcomes;
+    try {
+      outcomes = hostInvokeBatch(
+        batch.map((item) => ({ name: item.name, argsJson: item.argsJson })),
+      );
+    } catch (err) {
+      const msg = err?.payload ?? err?.message ?? String(err);
+      const error = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+      for (const item of batch) item.reject(error);
+      return;
+    }
+
+    for (let i = 0; i < batch.length; i++) {
+      const item = batch[i];
+      const out = outcomes[i];
+      if (!out) {
+        item.reject(new Error(`missing batch result for ${item.name}`));
+        continue;
+      }
+      if (out.tag === 'err') {
+        item.reject(new Error(String(out.val || `tool ${item.name} failed`)));
+        continue;
+      }
+      const val = out.tag === 'ok' ? out.val : out;
+      try {
+        item.resolve(normalizeOutput(item.name, val));
+      } catch (err) {
+        item.reject(err);
+      }
+    }
+  };
+
+  const callAsync = (name, args = {}) => {
+    const argsJson = typeof args === 'string' ? args : JSON.stringify(args ?? {});
+    return new Promise((resolve, reject) => {
+      pendingBatch.push({ name, argsJson, resolve, reject });
+      if (!batchScheduled) {
+        batchScheduled = true;
+        queueMicrotask(flushBatch);
+      }
+    });
+  };
+
+  const batch = (calls) =>
+    Promise.all(
+      (calls || []).map((c) => callAsync(c.name, c.arguments ?? c.args ?? {})),
+    );
+
   // Cloudflare CodeMode style proxy: `mcp.<server>.<tool>(args)`
   const resolveServerTool = (server, tool) => {
     const specs = cachedSpecs ?? list();
@@ -855,6 +945,48 @@ function createToolsBridge() {
     return `mcp__${server}__${tool}`;
   };
 
+  const describe = (name) => {
+    const specs = cachedSpecs ?? list();
+    const needle = String(name || '').trim();
+    const spec =
+      specs.find((t) => t.name === needle) ||
+      specs.find((t) => t.name.endsWith(`__${needle}`));
+    if (!spec) return undefined;
+    return {
+      ...spec,
+      readOnly: Boolean(spec.annotations?.readOnlyHint),
+      signature: `function ${spec.name}(args: ${schemaToTs(spec.parameters)}): ${
+        spec.outputSchema ? schemaToTs(spec.outputSchema) : 'unknown'
+      }`,
+    };
+  };
+
+  const search = (query = '', limit = 10) => {
+    const specs = cachedSpecs ?? list();
+    const terms = String(query)
+      .toLowerCase()
+      .split(/[\s,]+/)
+      .filter(Boolean);
+    const max = Math.max(1, Math.min(Number(limit) || 10, 50));
+    if (terms.length === 0) {
+      return specs.slice(0, max).map((s) => describe(s.name));
+    }
+    const scored = [];
+    for (const s of specs) {
+      const hayName = s.name.toLowerCase();
+      const hayDesc = (s.description || '').toLowerCase();
+      let score = 0;
+      for (const term of terms) {
+        if (hayName === term || hayName.endsWith(`__${term}`)) score += 5;
+        else if (hayName.includes(term)) score += 2;
+        else if (hayDesc.includes(term)) score += 1;
+      }
+      if (score > 0) scored.push({ score, spec: s });
+    }
+    scored.sort((a, b) => b.score - a.score || a.spec.name.localeCompare(b.spec.name));
+    return scored.slice(0, max).map((x) => describe(x.spec.name));
+  };
+
   const mcp = new Proxy(
     {},
     {
@@ -865,7 +997,7 @@ function createToolsBridge() {
           {
             get(_t2, toolProp) {
               if (typeof toolProp !== 'string') return undefined;
-              return async (args = {}) => call(resolveServerTool(serverProp, toolProp), args);
+              return (args = {}) => callAsync(resolveServerTool(serverProp, toolProp), args);
             },
           },
         );
@@ -875,30 +1007,102 @@ function createToolsBridge() {
 
   return {
     list,
-    describe: (name) => list().find((t) => t.name === name),
+    describe,
+    search,
     call,
+    callAsync,
+    batch,
     callRaw,
     mcp,
   };
 }
 
-function schemaToTs(schema) {
-  if (!schema || typeof schema !== 'object') return 'unknown';
-  if (Array.isArray(schema.enum)) {
-    return schema.enum.map((v) => JSON.stringify(v)).join(' | ');
+function formatPropKey(key) {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? key : JSON.stringify(key);
+}
+
+function resolveJsonPointer(root, ref) {
+  if (typeof ref !== 'string' || !ref.startsWith('#')) return undefined;
+  const parts = ref
+    .slice(1)
+    .split('/')
+    .filter(Boolean)
+    .map((p) => p.replace(/~1/g, '/').replace(/~0/g, '~'));
+  let cur = root;
+  for (const part of parts) {
+    if (!cur || typeof cur !== 'object') return undefined;
+    cur = cur[part];
   }
-  if (schema.type === 'string') return 'string';
-  if (schema.type === 'number' || schema.type === 'integer') return 'number';
-  if (schema.type === 'boolean') return 'boolean';
-  if (schema.type === 'null') return 'null';
-  if (schema.type === 'array') return `${schemaToTs(schema.items)}[]`;
-  if (schema.type === 'object' || schema.properties) {
-    const req = new Set(Array.isArray(schema.required) ? schema.required : []);
-    const props = Object.entries(schema.properties || {}).map(
-      ([k, v]) => `${k}${req.has(k) ? '' : '?'}: ${schemaToTs(v)}`,
-    );
-    return props.length ? `{ ${props.join('; ')} }` : 'Record<string, unknown>';
+  return cur;
+}
+
+function schemaToTs(schema, root = schema, depth = 0, visited = new Set()) {
+  if (!schema || typeof schema !== 'object' || depth > 4) return 'unknown';
+  if (typeof schema.$ref === 'string') {
+    if (visited.has(schema.$ref)) return 'unknown';
+    visited.add(schema.$ref);
+    const target = resolveJsonPointer(root, schema.$ref);
+    const res = target ? schemaToTs(target, root, depth + 1, visited) : 'unknown';
+    visited.delete(schema.$ref);
+    return res;
   }
+  if ('const' in schema) return JSON.stringify(schema.const);
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    const items = schema.enum.slice(0, 12).map((v) => JSON.stringify(v));
+    if (schema.enum.length > 12) items.push('...');
+    return items.join(' | ');
+  }
+  for (const unionKey of ['anyOf', 'oneOf']) {
+    if (Array.isArray(schema[unionKey]) && schema[unionKey].length > 0) {
+      const parts = [...new Set(schema[unionKey].slice(0, 8).map((v) => schemaToTs(v, root, depth + 1, visited)))];
+      return parts.join(' | ');
+    }
+  }
+  if (Array.isArray(schema.allOf) && schema.allOf.length > 0) {
+    const parts = [
+      ...new Set(
+        schema.allOf
+          .slice(0, 6)
+          .map((v) => schemaToTs(v, root, depth + 1, visited))
+          .filter((t) => t !== 'unknown'),
+      ),
+    ];
+    if (parts.length > 0) return parts.join(' & ');
+  }
+  const renderKind = (kind) => {
+    if (kind === 'string') return 'string';
+    if (kind === 'number' || kind === 'integer') return 'number';
+    if (kind === 'boolean') return 'boolean';
+    if (kind === 'null') return 'null';
+    if (kind === 'array') {
+      const item = schemaToTs(schema.items, root, depth + 1, visited);
+      return item.includes(' | ') || item.includes(' & ') ? `(${item})[]` : `${item}[]`;
+    }
+    if (kind === 'object') {
+      const entries = Object.entries(schema.properties || {}).sort(([a], [b]) => a.localeCompare(b));
+      if (entries.length === 0) {
+        if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
+          return `Record<string, ${schemaToTs(schema.additionalProperties, root, depth + 1, visited)}>`;
+        }
+        return 'Record<string, unknown>';
+      }
+      const req = new Set(Array.isArray(schema.required) ? schema.required : []);
+      const props = entries
+        .slice(0, 24)
+        .map(([k, v]) => `${formatPropKey(k)}${req.has(k) ? '' : '?'}: ${schemaToTs(v, root, depth + 1, visited)}`);
+      if (entries.length > 24) props.push(`/* +${entries.length - 24} more */`);
+      return `{ ${props.join('; ')} }`;
+    }
+    return 'unknown';
+  };
+  if (Array.isArray(schema.type)) {
+    return [...new Set(schema.type.map(renderKind))].join(' | ');
+  }
+  if (typeof schema.type === 'string') {
+    const base = renderKind(schema.type);
+    return schema.nullable && base !== 'null' && !base.includes('null') ? `${base} | null` : base;
+  }
+  if (schema.properties) return renderKind('object');
   return 'unknown';
 }
 

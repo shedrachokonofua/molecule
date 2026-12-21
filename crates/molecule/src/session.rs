@@ -34,6 +34,11 @@ pub struct SessionState {
     /// so resumed turns do not re-inject them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen_agents_md: Vec<String>,
+    /// MCP server instructions pinned at session start (server -> guidance text)
+    /// so background server refreshes never mutate the cached system prefix
+    /// mid-session while revoked servers are pruned on resume.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned_mcp_instructions: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,6 +148,7 @@ mod tests {
             pending_call_ids: vec!["c1".to_string()],
             read_ledger: BTreeMap::new(),
             seen_agents_md: Vec::new(),
+            pinned_mcp_instructions: BTreeMap::new(),
         }
     }
 

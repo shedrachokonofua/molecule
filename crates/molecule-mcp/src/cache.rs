@@ -91,6 +91,7 @@ struct Entry {
     tools: Arc<Vec<rmcp::model::Tool>>,
     capabilities: Option<ServerCapabilities>,
     protocol_version: Option<ProtocolVersion>,
+    instructions: Option<String>,
     fetched: Instant,
     ttl: Duration,
     used: u64,
@@ -201,6 +202,12 @@ impl McpToolCache {
         state.entries.get(key)?.protocol_version.clone()
     }
 
+    /// Returns the cached server-provided instructions for `key`, if stored.
+    pub fn instructions(&self, key: &McpCacheKey) -> Option<String> {
+        let state = self.lock();
+        state.entries.get(key)?.instructions.clone()
+    }
+
     /// Atomically returns cached [`ServerCapabilities`] paired with the
     /// negotiated [`ProtocolVersion`] for `key`, if capabilities were stored.
     pub(crate) fn capabilities_and_version(
@@ -264,6 +271,31 @@ impl McpToolCache {
         capabilities: Option<ServerCapabilities>,
         protocol_version: Option<ProtocolVersion>,
     ) {
+        self.insert_with_peer_meta(
+            key,
+            tools,
+            ttl_ms,
+            cache_scope,
+            capabilities,
+            protocol_version,
+            None,
+        );
+    }
+
+    /// Inserts `tools` together with optional [`ServerCapabilities`], negotiated
+    /// [`ProtocolVersion`], and server-provided `instructions`, honoring MCP
+    /// `2026-07-28` `ttlMs` and `cacheScope` hints.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_with_peer_meta(
+        &self,
+        key: McpCacheKey,
+        tools: Arc<Vec<rmcp::model::Tool>>,
+        ttl_ms: Option<u64>,
+        cache_scope: Option<CacheScope>,
+        capabilities: Option<ServerCapabilities>,
+        protocol_version: Option<ProtocolVersion>,
+        instructions: Option<String>,
+    ) {
         if cache_scope == Some(CacheScope::Private) {
             self.remove(&key);
             return;
@@ -295,6 +327,12 @@ impl McpToolCache {
                 .get(&key)
                 .and_then(|existing| existing.protocol_version.clone())
         });
+        let preserved_instructions = instructions.filter(|s| !s.trim().is_empty()).or_else(|| {
+            state
+                .entries
+                .get(&key)
+                .and_then(|existing| existing.instructions.clone())
+        });
         state.clock += 1;
         let tick = state.clock;
         state.entries.insert(
@@ -303,6 +341,7 @@ impl McpToolCache {
                 tools,
                 capabilities: preserved_caps,
                 protocol_version: preserved_version,
+                instructions: preserved_instructions,
                 fetched: Instant::now(),
                 ttl,
                 used: tick,

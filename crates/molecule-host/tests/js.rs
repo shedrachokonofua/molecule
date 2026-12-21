@@ -583,3 +583,175 @@ return await r.json();
     assert_eq!(egress_json["injected"], true);
     Ok(())
 }
+
+#[tokio::test]
+async fn js_codemode_promise_all_executes_concurrently_via_invoke_batch_and_supports_search_describe()
+-> anyhow::Result<()> {
+    let Some(registry) = JS_REGISTRY.as_ref() else {
+        eprintln!("skipping: target/components/js.wasm not built");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let ws = Workspace::new(dir.path().to_path_buf(), WorkspaceMode::ReadWrite);
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct ConcurrentDemoProvider {
+        batch_invocations: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl ToolProvider for ConcurrentDemoProvider {
+        async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+            Ok(vec![
+                ToolSpec {
+                    name: "mcp__demo__slow_read".to_string(),
+                    title: None,
+                    description: "Delayed read-only lookup".to_string(),
+                    parameters_json: serde_json::json!({
+                        "type": "object",
+                        "properties": { "id": { "type": "integer" } },
+                        "required": ["id"]
+                    })
+                    .to_string(),
+                    output_schema_json: Some(
+                        serde_json::json!({
+                            "type": "object",
+                            "properties": { "id": { "type": "integer" } },
+                            "required": ["id"]
+                        })
+                        .to_string(),
+                    ),
+                    annotations_json: Some(serde_json::json!({"readOnlyHint": true}).to_string()),
+                },
+                ToolSpec {
+                    name: "mcp__demo__failing_read".to_string(),
+                    title: None,
+                    description: "Read that fails".to_string(),
+                    parameters_json: serde_json::json!({"type": "object", "properties": {}})
+                        .to_string(),
+                    output_schema_json: None,
+                    annotations_json: Some(serde_json::json!({"readOnlyHint": true}).to_string()),
+                },
+            ])
+        }
+
+        async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
+            let out = self.invoke_rich(name, args_json).await?;
+            if out.is_error {
+                anyhow::bail!(out.text);
+            }
+            Ok(out.text)
+        }
+
+        async fn invoke_rich(&self, name: String, args_json: String) -> anyhow::Result<ToolOutput> {
+            if name == "mcp__demo__failing_read" {
+                return Ok(ToolOutput {
+                    text: "boom".to_string(),
+                    blocks: Vec::new(),
+                    structured_json: None,
+                    meta_json: None,
+                    is_error: true,
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let v: serde_json::Value = serde_json::from_str(&args_json)?;
+            let id = v["id"].as_i64().unwrap_or(0);
+            let out = serde_json::json!({ "id": id }).to_string();
+            Ok(ToolOutput {
+                text: out.clone(),
+                blocks: Vec::new(),
+                structured_json: Some(out),
+                meta_json: None,
+                is_error: false,
+            })
+        }
+
+        async fn invoke_batch_for_job(
+            &self,
+            calls: Vec<molecule_host::hooks::ToolInvocation>,
+            _job: Option<molecule_host::hooks::JobIdentity>,
+        ) -> Vec<Result<ToolOutput, String>> {
+            self.batch_invocations.fetch_add(1, Ordering::SeqCst);
+            let futs = calls.into_iter().map(|c| async move {
+                self.invoke_rich(c.name, c.args_json)
+                    .await
+                    .map_err(|e| e.to_string())
+            });
+            futures::future::join_all(futs).await
+        }
+    }
+
+    let batch_invocations = Arc::new(AtomicUsize::new(0));
+    let ctx = CommandHostContext {
+        tool_provider: Some(Arc::new(ConcurrentDemoProvider {
+            batch_invocations: batch_invocations.clone(),
+        })),
+        command_capabilities: js_caps(),
+        ..CommandHostContext::default()
+    };
+
+    let code = r#"
+const t0 = Date.now();
+const vals = await Promise.all([
+  mcp.demo.slow_read({ id: 1 }),
+  mcp.demo.slow_read({ id: 2 }),
+  mcp.demo.slow_read({ id: 3 }),
+  mcp.demo.slow_read({ id: 4 }),
+]);
+const elapsedMs = Date.now() - t0;
+const settled = await Promise.allSettled([
+  mcp.demo.slow_read({ id: 5 }),
+  mcp.demo.failing_read({}),
+]);
+const desc = tools.describe('slow_read');
+const found = tools.search('slow');
+return {
+  ids: vals.map((v) => v.id),
+  elapsedMs,
+  settledStatus: settled.map((s) => s.status),
+  descSig: desc?.signature ?? '',
+  descReadOnly: desc?.readOnly ?? false,
+  foundNames: found.map((f) => f.name),
+};
+"#;
+    let out = run_command_with_context(
+        registry,
+        &ws,
+        &CommandSpec::new("js", ["-e", code]),
+        &Limits::default(),
+        None,
+        OUTPUT_CAP_BYTES,
+        ctx,
+    )
+    .await?;
+    assert_eq!(
+        out.code,
+        0,
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(json["ids"], serde_json::json!([1, 2, 3, 4]));
+    assert_eq!(
+        json["settledStatus"],
+        serde_json::json!(["fulfilled", "rejected"])
+    );
+    assert!(
+        json["descSig"].as_str().unwrap().contains("id: number"),
+        "{json}"
+    );
+    assert_eq!(json["descReadOnly"], true);
+    assert_eq!(
+        json["foundNames"],
+        serde_json::json!(["mcp__demo__slow_read"])
+    );
+    assert!(
+        batch_invocations.load(Ordering::SeqCst) >= 2,
+        "Promise.all and Promise.allSettled must dispatch through WIT invoke-batch"
+    );
+    let elapsed_ms = json["elapsedMs"].as_u64().unwrap();
+    assert!(
+        elapsed_ms < 420,
+        "4 x 120ms read-only calls should complete concurrently (<420ms), took {elapsed_ms}ms"
+    );
+    Ok(())
+}

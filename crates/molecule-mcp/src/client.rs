@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use futures::future::Either;
 use molecule_host::hooks::{
-    CommandCapabilities, ControlSource, JobIdentity, PolicyHook, ToolOutput, ToolProvider, ToolSpec,
+    CommandCapabilities, ControlSource, JobIdentity, PolicyHook, ServerInstructions,
+    ToolInvocation, ToolOutput, ToolProvider, ToolSpec,
 };
 use molecule_host::http::HttpHandler;
 use molecule_host::limits::{Limits, SharedMemoryBudget};
@@ -31,6 +32,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use tracing::Instrument as _;
 
 use crate::cache::{CacheLookup, MCP_TOOLS_TTL, McpCacheKey, McpScope, McpToolCache};
 use crate::ext::{
@@ -60,6 +62,14 @@ pub const MCP_SEARCH_MAX_LIMIT: usize = 25;
 /// Maximum characters in `search_tools`'s description before large deferred
 /// servers switch from flat tool names to `<prefix>_* (N)` summaries.
 pub const MCP_SEARCH_DESC_MAX_CHARS: usize = 24_000;
+
+/// Maximum concurrent read-only MCP tool calls across all servers in one
+/// `invoke_batch` / Code Mode `Promise.all` batch.
+pub const MCP_BATCH_GLOBAL_CONCURRENCY: usize = 8;
+
+/// Maximum concurrent read-only MCP tool calls to any single upstream MCP
+/// server in one `invoke_batch` / Code Mode `Promise.all` batch.
+pub const MCP_BATCH_PER_SERVER_CONCURRENCY: usize = 4;
 
 /// Approval-safe timeout for remote MCP `tools/call` (65 minutes).
 pub const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(65 * 60);
@@ -564,6 +574,7 @@ fn shared_mcp_http_client() -> anyhow::Result<reqwest::Client> {
 struct SlotPeerMeta {
     capabilities: ServerCapabilities,
     protocol_version: ProtocolVersion,
+    instructions: Option<String>,
 }
 
 struct McpSlot {
@@ -718,12 +729,19 @@ impl McpSlot {
                     .await
                     .map_err(|e| anyhow::anyhow!("MCP connect task failed: {e}"))??;
                 if let Some(info) = connected.peer_info() {
+                    let instructions = info
+                        .instructions
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                     *self
                         .peer_meta
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(SlotPeerMeta {
                         capabilities: info.capabilities.clone(),
                         protocol_version: info.protocol_version.clone(),
+                        instructions,
                     });
                 }
                 let client = Arc::new(connected);
@@ -966,13 +984,14 @@ impl McpSlot {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                     let peer_meta = self.peer_meta();
-                    cache.insert_with_capabilities_and_version(
+                    cache.insert_with_peer_meta(
                         key.clone(),
                         tools.clone(),
                         merged.ttl_ms,
                         merged.cache_scope,
                         peer_meta.as_ref().map(|meta| meta.capabilities.clone()),
-                        peer_meta.map(|meta| meta.protocol_version),
+                        peer_meta.as_ref().map(|meta| meta.protocol_version.clone()),
+                        peer_meta.and_then(|meta| meta.instructions),
                     );
                 }
                 Ok(tools)
@@ -1362,6 +1381,34 @@ impl McpToolProvider {
         Ok(granted.iter().map(mcp_direct_spec).collect())
     }
 
+    /// Returns server-provided usage instructions (`server/discover.instructions`
+    /// or `initialize.instructions`) for all currently authorized servers that
+    /// supplied non-empty guidance, deterministically sorted by server name.
+    pub fn server_instructions(&self) -> Vec<ServerInstructions> {
+        let targets = self.source.servers();
+        let slots = self.slots();
+        let mut out = Vec::new();
+        for target in &targets {
+            let key = self.key(target);
+            let instructions = slots
+                .get(&target.name)
+                .and_then(|slot| slot.peer_meta().and_then(|meta| meta.instructions))
+                .or_else(|| self.cache.instructions(&key));
+            if let Some(text) = instructions
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.push(ServerInstructions {
+                    server: target.name.clone(),
+                    instructions: text.to_owned(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.server.cmp(&b.server));
+        out
+    }
+
     fn capability_servers(&self) -> CapabilityServers {
         let mut out = CapabilityServers::default();
         let targets = self.source.servers();
@@ -1408,13 +1455,23 @@ impl McpToolProvider {
     async fn search(&self, args_json: &str) -> anyhow::Result<String> {
         #[derive(serde::Deserialize)]
         struct Search {
-            query: String,
+            #[serde(default)]
+            query: Option<String>,
+            #[serde(default)]
+            names: Vec<String>,
+            #[serde(default)]
+            server: Option<String>,
             #[serde(default)]
             limit: Option<usize>,
         }
-        let Search { query, limit } = serde_json::from_str(args_json).map_err(|error| {
+        let Search {
+            query,
+            names,
+            server,
+            limit,
+        } = serde_json::from_str(args_json).map_err(|error| {
             anyhow::anyhow!(
-                "{} takes {{\"query\": \"tool names or keywords\"}}: {error}",
+                "{} takes {{\"query\": \"...\"}} or {{\"names\": [\"...\"]}}: {error}",
                 self.meta_names.search_tools
             )
         })?;
@@ -1422,24 +1479,117 @@ impl McpToolProvider {
             .unwrap_or(MCP_SEARCH_MAX)
             .clamp(1, MCP_SEARCH_MAX_LIMIT);
         let granted = self.granted_tools().await;
-        let found = search_tools_with_limit(&granted, &query, max_results);
-        if found.is_empty() {
+        let filtered: Vec<&GrantedTool> = granted
+            .iter()
+            .filter(|g| server.as_deref().is_none_or(|s| g.server == s))
+            .collect();
+
+        let (matched, missing): (Vec<&GrantedTool>, Vec<String>) = if !names.is_empty() {
+            let mut found = Vec::new();
+            let mut not_found = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for raw_name in &names {
+                let needle = raw_name.trim().trim_start_matches(MCP_PREFIX);
+                if needle.is_empty() {
+                    continue;
+                }
+                let exact = filtered.iter().copied().find(|g| {
+                    g.tool.name.as_ref() == needle
+                        || format!("{}__{}", g.server, g.tool.name) == needle
+                        || format!("{}.{}", g.server, g.tool.name) == needle
+                        || format!("{}/{}", g.server, g.tool.name) == needle
+                });
+                if let Some(hit) = exact {
+                    if seen.insert((hit.server.clone(), hit.tool.name.to_string())) {
+                        found.push(hit);
+                    }
+                } else {
+                    not_found.push(raw_name.clone());
+                }
+            }
+            (found.into_iter().take(max_results).collect(), not_found)
+        } else {
+            let q = query.as_deref().unwrap_or_default().trim();
+            if q.is_empty() {
+                return Ok(format!(
+                    "{} requires a non-empty \"query\" or \"names\" array.",
+                    self.meta_names.search_tools
+                ));
+            }
+            let pool: Vec<GrantedTool> = filtered.into_iter().cloned().collect();
+            let hits: Vec<(String, String)> = search_tools_with_limit(&pool, q, max_results)
+                .into_iter()
+                .map(|g| (g.server.clone(), g.tool.name.to_string()))
+                .collect();
+            let resolved: Vec<&GrantedTool> = hits
+                .into_iter()
+                .filter_map(|(srv, tool)| {
+                    granted
+                        .iter()
+                        .find(|g| g.server == srv && g.tool.name.as_ref() == tool)
+                })
+                .collect();
+            (resolved, Vec::new())
+        };
+
+        if matched.is_empty() {
+            let candidate_names: Vec<&str> = granted
+                .iter()
+                .filter(|g| server.as_deref().is_none_or(|s| g.server == s))
+                .map(|g| g.tool.name.as_ref())
+                .collect();
+            let lookup_term = query
+                .as_deref()
+                .filter(|q| !q.trim().is_empty())
+                .or_else(|| names.first().map(String::as_str))
+                .unwrap_or_default();
+            let suggestions = crate::schema::suggest_similar_names(candidate_names, lookup_term, 5);
+            if suggestions.is_empty() {
+                return Ok(format!(
+                    "No MCP tool matches {lookup_term:?}. The tools are listed by server in {}'s description.",
+                    self.meta_names.search_tools
+                ));
+            }
             return Ok(format!(
-                "No MCP tool matches {query:?}. The tools are listed by server in {}'s description.",
-                self.meta_names.search_tools
+                "No MCP tool matches {lookup_term:?}. Closest available tools: {}",
+                suggestions.join(", ")
             ));
         }
-        let found: Vec<Value> = found
+
+        let found_json: Vec<Value> = matched
             .into_iter()
             .map(|granted| {
+                let input_val = Value::Object((*granted.tool.input_schema).clone());
+                let out_val = granted
+                    .tool
+                    .output_schema
+                    .as_ref()
+                    .map(|s| Value::Object((**s).clone()));
                 let mut obj = serde_json::Map::new();
                 obj.insert("server".to_owned(), Value::String(granted.server.clone()));
                 obj.insert(
                     "tool".to_owned(),
                     Value::String(granted.tool.name.to_string()),
                 );
+                obj.insert(
+                    "signature".to_owned(),
+                    Value::String(crate::schema::format_ts_signature(
+                        granted.tool.name.as_ref(),
+                        &input_val,
+                        out_val.as_ref(),
+                    )),
+                );
                 if let Some(title) = &granted.tool.title {
                     obj.insert("title".to_owned(), Value::String(title.clone()));
+                }
+                if granted
+                    .tool
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.read_only_hint)
+                    == Some(true)
+                {
+                    obj.insert("readOnly".to_owned(), Value::Bool(true));
                 }
                 obj.insert(
                     "description".to_owned(),
@@ -1452,15 +1602,16 @@ impl McpToolProvider {
                             .to_owned(),
                     ),
                 );
-                obj.insert(
-                    "parameters".to_owned(),
-                    Value::Object((*granted.tool.input_schema).clone()),
-                );
-                if let Some(out_schema) = &granted.tool.output_schema {
+                let param_docs = crate::schema::format_param_docs(&input_val, 8);
+                if !param_docs.is_empty() {
                     obj.insert(
-                        "outputSchema".to_owned(),
-                        Value::Object((**out_schema).clone()),
+                        "paramDocs".to_owned(),
+                        Value::Array(param_docs.into_iter().map(Value::String).collect()),
                     );
+                }
+                obj.insert("parameters".to_owned(), input_val);
+                if let Some(out_schema) = out_val {
+                    obj.insert("outputSchema".to_owned(), out_schema);
                 }
                 if let Some(ann) = &granted.tool.annotations
                     && let Ok(v) = serde_json::to_value(ann)
@@ -1470,25 +1621,159 @@ impl McpToolProvider {
                 Value::Object(obj)
             })
             .collect();
-        Ok(serde_json::to_string_pretty(&found)?)
+        if missing.is_empty() {
+            Ok(serde_json::to_string_pretty(&found_json)?)
+        } else {
+            Ok(serde_json::to_string_pretty(&json!({
+                "tools": found_json,
+                "notFound": missing,
+            }))?)
+        }
+    }
+
+    fn cached_server_tools(
+        &self,
+        key: &McpCacheKey,
+        slot: &McpSlot,
+    ) -> Option<Arc<Vec<rmcp::model::Tool>>> {
+        slot.private_cached().or_else(|| self.cache.peek(key))
     }
 
     fn is_explicitly_mutating(&self, key: &McpCacheKey, slot: &McpSlot, tool: &str) -> bool {
-        let lookup = |tools: &[rmcp::model::Tool]| {
-            tools
-                .iter()
-                .find(|t| t.name.as_ref() == tool)
-                .is_some_and(|t| {
-                    t.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(false)
-                })
+        let Some(tools) = self.cached_server_tools(key, slot) else {
+            return false;
         };
-        if let Some(private) = slot.private_cached() {
-            return lookup(&private);
+        tools
+            .iter()
+            .find(|t| t.name.as_ref() == tool)
+            .is_some_and(|t| t.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(false))
+    }
+
+    /// Returns `true` only when `name` is known to be read-only (explicit MCP
+    /// `annotations.readOnlyHint == true` or a read-only meta-tool), making it
+    /// safe to parallelize inside `invoke_batch`.
+    pub fn is_read_only_call(&self, name: &str) -> bool {
+        if name == self.meta_names.search_tools {
+            return true;
         }
-        if let Some(cached) = self.cache.peek(key) {
-            return lookup(&cached);
+        let Some((server, tool)) = split_mcp_name(name) else {
+            return false;
+        };
+        let Some(target) = self.source.servers().into_iter().find(|t| t.name == server) else {
+            return false;
+        };
+        let key = self.key(&target);
+        let slots = self.slots();
+        let tools = slots
+            .get(server)
+            .and_then(|slot| slot.private_cached())
+            .or_else(|| self.cache.peek(&key));
+        let Some(tools) = tools else {
+            return false;
+        };
+        tools
+            .iter()
+            .find(|t| t.name.as_ref() == tool)
+            .is_some_and(|t| t.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true))
+    }
+
+    /// Executes a batch of tool invocations, parallelizing consecutive
+    /// explicitly read-only calls under bounded global (`MCP_BATCH_GLOBAL_CONCURRENCY`)
+    /// and per-server (`MCP_BATCH_PER_SERVER_CONCURRENCY`) semaphores while
+    /// keeping mutable or unannotated calls strictly ordered.
+    pub async fn invoke_batch_rich(
+        &self,
+        calls: Vec<ToolInvocation>,
+    ) -> Vec<Result<ToolOutput, String>> {
+        if calls.is_empty() {
+            return Vec::new();
         }
-        false
+        if calls.len() == 1 {
+            let call = calls.into_iter().next().unwrap();
+            return vec![
+                self.invoke_rich(call.name, call.args_json)
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+            ];
+        }
+
+        let global_sem = Arc::new(tokio::sync::Semaphore::new(MCP_BATCH_GLOBAL_CONCURRENCY));
+        let mut server_sems: HashMap<String, Arc<tokio::sync::Semaphore>> = HashMap::new();
+        let mut results: Vec<Result<ToolOutput, String>> = Vec::with_capacity(calls.len());
+
+        let mut i = 0;
+        while i < calls.len() {
+            let effective_name = |c: &ToolInvocation| -> String {
+                if c.name == self.meta_names.call_tool {
+                    unwrap_call_tool(&c.args_json)
+                        .map(|(target, _)| target)
+                        .unwrap_or_else(|_| c.name.clone())
+                } else {
+                    c.name.clone()
+                }
+            };
+            let first_eff = effective_name(&calls[i]);
+            if !self.is_read_only_call(&first_eff) {
+                let call = &calls[i];
+                let res = self
+                    .invoke_rich(call.name.clone(), call.args_json.clone())
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                results.push(res);
+                i += 1;
+                continue;
+            }
+
+            // Collect maximal contiguous run of explicitly read-only calls.
+            let start = i;
+            let mut run_servers: Vec<Option<String>> = Vec::new();
+            while i < calls.len() {
+                let eff = effective_name(&calls[i]);
+                if !self.is_read_only_call(&eff) {
+                    break;
+                }
+                let srv = split_mcp_name(&eff).map(|(s, _)| s.to_owned());
+                if let Some(s) = &srv {
+                    server_sems.entry(s.clone()).or_insert_with(|| {
+                        Arc::new(tokio::sync::Semaphore::new(
+                            MCP_BATCH_PER_SERVER_CONCURRENCY,
+                        ))
+                    });
+                }
+                run_servers.push(srv);
+                i += 1;
+            }
+
+            let parent_span = tracing::Span::current();
+            let futs = calls[start..i].iter().zip(run_servers).map(|(call, srv)| {
+                let g_sem = Arc::clone(&global_sem);
+                let s_sem = srv.as_ref().and_then(|s| server_sems.get(s)).cloned();
+                let name = call.name.clone();
+                let args_json = call.args_json.clone();
+                let span = parent_span.clone();
+                async move {
+                    let _g_permit = g_sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| format!("batch semaphore closed: {e}"))?;
+                    let _s_permit = match s_sem {
+                        Some(sem) => Some(
+                            sem.acquire_owned()
+                                .await
+                                .map_err(|e| format!("server semaphore closed: {e}"))?,
+                        ),
+                        None => None,
+                    };
+                    self.invoke_rich(name, args_json)
+                        .await
+                        .map_err(|e| format!("{e:#}"))
+                }
+                .instrument(span)
+            });
+            let batch_out = futures::future::join_all(futs).await;
+            results.extend(batch_out);
+        }
+        results
     }
 
     async fn lease_server(
@@ -2342,6 +2627,48 @@ impl McpToolProvider {
         let key = self.key(&target);
         let slot = self.slot(&target, &key);
 
+        // Local fast-fail validation against cached tool schemas (never triggers
+        // extra network calls; server-side validation remains authoritative for
+        // uncached tools or unsupported JSON Schema constructs).
+        if let Some(cached_tools) = self.cached_server_tools(&key, &slot) {
+            if let Some(found) = cached_tools.iter().find(|t| t.name.as_ref() == tool) {
+                let input_schema = Value::Object((*found.input_schema).clone());
+                let validation_errors = crate::schema::validate_tool_args(
+                    &input_schema,
+                    &Value::Object(arguments.clone()),
+                );
+                if !validation_errors.is_empty() {
+                    let out_schema = found
+                        .output_schema
+                        .as_ref()
+                        .map(|s| Value::Object((**s).clone()));
+                    let sig = crate::schema::format_ts_signature(
+                        found.name.as_ref(),
+                        &input_schema,
+                        out_schema.as_ref(),
+                    );
+                    anyhow::bail!(
+                        "invalid arguments for {server}/{tool}:\n- {}\nExpected signature: {sig}",
+                        validation_errors.join("\n- ")
+                    );
+                }
+            } else {
+                let allowed_names: Vec<&str> = cached_tools
+                    .iter()
+                    .filter(|t| self.source.is_tool_allowed(server, t.name.as_ref()))
+                    .map(|t| t.name.as_ref())
+                    .collect();
+                let suggestions = crate::schema::suggest_similar_names(allowed_names, tool, 4);
+                if suggestions.is_empty() {
+                    anyhow::bail!("unknown tool `{tool}` on MCP server `{server}`");
+                }
+                anyhow::bail!(
+                    "unknown tool `{tool}` on MCP server `{server}`. Did you mean: {}?",
+                    suggestions.join(", ")
+                );
+            }
+        }
+
         let _exclusive_guard = if self.is_explicitly_mutating(&key, &slot, tool) {
             Some(slot.exclusive.lock().await)
         } else {
@@ -2434,6 +2761,10 @@ impl ToolProvider for SharedMcpTools {
         self.0.list().await
     }
 
+    async fn server_instructions(&self) -> Vec<ServerInstructions> {
+        self.0.server_instructions()
+    }
+
     async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
         let out = self.invoke_rich(name, args_json).await?;
         if out.is_error {
@@ -2457,6 +2788,25 @@ impl ToolProvider for SharedMcpTools {
         }
         self.0.invoke_rich(name, args_json).await
     }
+
+    async fn invoke_batch_for_job(
+        &self,
+        calls: Vec<ToolInvocation>,
+        job: Option<JobIdentity>,
+    ) -> Vec<Result<ToolOutput, String>> {
+        if calls.iter().any(|c| c.name == self.0.meta_names.code_mode) {
+            let mut out = Vec::with_capacity(calls.len());
+            for c in calls {
+                out.push(
+                    self.invoke_rich_for_job(c.name, c.args_json, job.clone())
+                        .await
+                        .map_err(|e| format!("{e:#}")),
+                );
+            }
+            return out;
+        }
+        self.0.invoke_batch_rich(calls).await
+    }
 }
 
 /// Adapter handed to `js.wasm` commands (`molecule:tools/call`) exposing all
@@ -2467,6 +2817,10 @@ pub struct CommandMcpTools(pub Arc<McpToolProvider>);
 impl ToolProvider for CommandMcpTools {
     async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
         self.0.list_all_direct().await
+    }
+
+    async fn server_instructions(&self) -> Vec<ServerInstructions> {
+        self.0.server_instructions()
     }
 
     async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
@@ -2486,10 +2840,45 @@ impl ToolProvider for CommandMcpTools {
         }
         self.0.invoke_rich(name, args_json).await
     }
+
+    async fn invoke_batch_for_job(
+        &self,
+        calls: Vec<ToolInvocation>,
+        _job: Option<JobIdentity>,
+    ) -> Vec<Result<ToolOutput, String>> {
+        let mut results: Vec<Option<Result<ToolOutput, String>>> = vec![None; calls.len()];
+        let mut allowed = Vec::with_capacity(calls.len());
+        let mut allowed_idx = Vec::with_capacity(calls.len());
+        for (idx, call) in calls.into_iter().enumerate() {
+            if call.name == self.0.meta_names.code_mode {
+                results[idx] = Some(Err(format!(
+                    "recursive {} is not permitted inside Code Mode",
+                    self.0.meta_names.code_mode
+                )));
+            } else {
+                allowed_idx.push(idx);
+                allowed.push(call);
+            }
+        }
+        if !allowed.is_empty() {
+            let batch = self.0.invoke_batch_rich(allowed).await;
+            for (idx, res) in allowed_idx.into_iter().zip(batch) {
+                results[idx] = Some(res);
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("missing batch result".to_owned())))
+            .collect()
+    }
 }
 
 #[async_trait::async_trait]
 impl ToolProvider for McpToolProvider {
+    async fn server_instructions(&self) -> Vec<ServerInstructions> {
+        McpToolProvider::server_instructions(self)
+    }
+
     async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
         let granted = self.granted_tools().await;
         let (direct, deferred) =
@@ -2569,6 +2958,14 @@ impl ToolProvider for McpToolProvider {
             );
         }
         self.call_rich(&name, &args_json).await
+    }
+
+    async fn invoke_batch_for_job(
+        &self,
+        calls: Vec<ToolInvocation>,
+        _job: Option<JobIdentity>,
+    ) -> Vec<Result<ToolOutput, String>> {
+        self.invoke_batch_rich(calls).await
     }
 }
 
@@ -2905,10 +3302,12 @@ fn mcp_direct_spec(granted: &GrantedTool) -> ToolSpec {
 
 fn mcp_search_spec(names: &MetaToolNames, deferred: &[&GrantedTool]) -> ToolSpec {
     let header = format!(
-        "Look on-demand MCP tools up before calling them with {}: returns each matching tool's server, name, description, JSON Schema parameters, outputSchema and annotations. Query with tool names from the list below (several at once, space-separated) or with keywords.\n\nOn-demand MCP tools by server:",
+        "Look up on-demand MCP tool schemas and TypeScript signatures (or fetch several exact tools in one call via `names`). If a tool's signature is already shown below or known from earlier in the session, call it directly with {} without searching first.\n\nOn-demand MCP tools by server:",
         names.call_tool
     );
     let groups = group_by_server(deferred);
+
+    // Tier 1: compact inline TypeScript signatures for simple tools when budget permits.
     let mut description = header.clone();
     for (server, tools) in &groups {
         description.push_str("\n- ");
@@ -2918,9 +3317,34 @@ fn mcp_search_spec(names: &MetaToolNames, deferred: &[&GrantedTool]) -> ToolSpec
             if i > 0 {
                 description.push_str(", ");
             }
-            description.push_str(&granted.tool.name);
+            let input_val = Value::Object((*granted.tool.input_schema).clone());
+            if let Some(sig) =
+                crate::schema::format_compact_inventory_sig(granted.tool.name.as_ref(), &input_val)
+            {
+                description.push_str(&sig);
+            } else {
+                description.push_str(&granted.tool.name);
+            }
         }
     }
+
+    // Tier 2: fall back to flat tool names by server if compact signatures exceed budget.
+    if description.chars().count() > MCP_SEARCH_DESC_MAX_CHARS {
+        description = header.clone();
+        for (server, tools) in &groups {
+            description.push_str("\n- ");
+            description.push_str(server);
+            description.push_str(": ");
+            for (i, granted) in tools.iter().enumerate() {
+                if i > 0 {
+                    description.push_str(", ");
+                }
+                description.push_str(&granted.tool.name);
+            }
+        }
+    }
+
+    // Tier 3: fall back to `<prefix>_* (N)` summaries for very large catalogs.
     if description.chars().count() > MCP_SEARCH_DESC_MAX_CHARS {
         description = header;
         for (server, tools) in &groups {
@@ -2959,12 +3383,20 @@ fn mcp_search_spec(names: &MetaToolNames, deferred: &[&GrantedTool]) -> ToolSpec
                     "type": "string",
                     "description": "Tool names or keywords, space-separated."
                 },
+                "names": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Exact tool names to inspect in one batch lookup."
+                },
+                "server": {
+                    "type": "string",
+                    "description": "Optional server name to narrow lookup."
+                },
                 "limit": {
                     "type": "integer",
                     "description": format!("Maximum tools to return (default {MCP_SEARCH_MAX}, max {MCP_SEARCH_MAX_LIMIT}).")
                 }
-            },
-            "required": ["query"]
+            }
         })
         .to_string(),
         output_schema_json: None,
@@ -2977,13 +3409,13 @@ fn mcp_call_spec(names: &MetaToolNames) -> ToolSpec {
         name: names.call_tool.clone(),
         title: Some("Call MCP Tool".to_owned()),
         description: format!(
-            "Call an MCP tool after looking its schema up with {}.",
+            "Call an authorized MCP tool directly when its signature is already known, or after inspecting unfamiliar parameters with {}.",
             names.search_tools
         ),
         parameters_json: json!({
             "type": "object",
             "properties": {
-                "server": { "type": "string", "description": "Server name from search_tools." },
+                "server": { "type": "string", "description": "Server name." },
                 "tool": { "type": "string", "description": "Tool name on that server." },
                 "arguments": { "type": "object", "description": "Arguments matching the tool's parameters." }
             },
@@ -3094,7 +3526,7 @@ fn mcp_code_mode_spec(names: &MetaToolNames) -> ToolSpec {
     ToolSpec {
         name: names.code_mode.clone(),
         title: Some("Code Mode (TypeScript/JS)".to_owned()),
-        description: "Run sandboxed TypeScript/JavaScript inside the Wasm JS runtime with `mcp.<server>.<tool>(args)` proxies, `tools.list()`, `tools.describe(name)`, `fetch()` (subject to host HTTP policy), and Node/Bun-style `fs`/`path`/`os`/`process`/`Bun` globals (or `node:fs`, `node:fs/promises`, `node:path`, `node:os`, `node:url` imports; no `Deno` global) over `/work` and mounted dirs. Ideal for chaining multiple MCP calls, filtering large results in code, and returning a compact summary.".to_owned(),
+        description: "Run sandboxed TypeScript/JavaScript inside the Wasm JS runtime with `mcp.<server>.<tool>(args)` proxies (use `Promise.all([...])` / `Promise.allSettled([...])` to execute independent read-only MCP calls concurrently!), `tools.list()`, `tools.search(query)`, `tools.describe(name)` (returns canonical TypeScript signature), `fetch()` (subject to host HTTP policy), and Node/Bun-style `fs`/`path`/`os`/`process`/`Bun` globals (or `node:fs`, `node:fs/promises`, `node:path`, `node:os`, `node:url` imports; no `Deno` global) over `/work` and mounted dirs. Ideal for fanning out independent reads in parallel, filtering large results in code, and returning a compact summary.".to_owned(),
         parameters_json: json!({
             "type": "object",
             "properties": {
@@ -4329,5 +4761,377 @@ mod tests {
             .map(|g| (g.server.as_str(), g.tool.name.as_ref()))
             .collect();
         assert_eq!(names, vec![("mnemo", "mnemo.search_messages")]);
+    }
+
+    #[tokio::test]
+    async fn captures_instructions_from_discover_and_legacy_initialize_and_caches_per_scope() {
+        use axum::response::IntoResponse;
+
+        // Modern 2026-07-28 server returning server/discover.instructions.
+        let modern_app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|axum::Json(req): axum::Json<Value>| async move {
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                match req.get("method").and_then(Value::as_str) {
+                    Some("server/discover") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "complete",
+                            "supportedVersions": ["2026-07-28", "2025-11-25"],
+                            "capabilities": { "tools": {} },
+                            "instructions": "Modern server guidance: prefix tables with otel.",
+                            "ttlMs": 60000,
+                            "cacheScope": "public",
+                            "_meta": {
+                                "io.modelcontextprotocol/serverInfo": { "name": "modern", "version": "1.0.0" }
+                            }
+                        }
+                    }))
+                    .into_response(),
+                    Some("tools/list") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "complete",
+                            "ttlMs": 60000,
+                            "cacheScope": "public",
+                            "tools": [{
+                                "name": "ping",
+                                "description": "Ping",
+                                "inputSchema": { "type": "object", "properties": {} }
+                            }]
+                        }
+                    }))
+                    .into_response(),
+                    _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                }
+            }),
+        );
+        let modern_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let modern_addr = modern_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(modern_listener, modern_app).await.unwrap();
+        });
+
+        // Legacy 2025-11-25 server rejecting server/discover and returning initialize.instructions.
+        let legacy_app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(|axum::Json(req): axum::Json<Value>| async move {
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                match req.get("method").and_then(Value::as_str) {
+                    Some("server/discover") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32601, "message": "Method not found" }
+                    }))
+                    .into_response(),
+                    Some("initialize") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "legacy", "version": "1.0.0" },
+                            "instructions": "Legacy server guidance: pass limit <= 50."
+                        }
+                    }))
+                    .into_response(),
+                    Some("tools/list") => axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "query",
+                                "description": "Query",
+                                "inputSchema": { "type": "object", "properties": {} }
+                            }]
+                        }
+                    }))
+                    .into_response(),
+                    _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                }
+            }),
+        );
+        let legacy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let legacy_addr = legacy_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(legacy_listener, legacy_app).await.unwrap();
+        });
+
+        let cache = Arc::new(McpToolCache::default());
+        let servers = vec![
+            McpServerConfig {
+                name: "zeta-modern".to_owned(),
+                upstream: format!("http://{modern_addr}/mcp").parse().unwrap(),
+                credential: None,
+                allowed_tools: None,
+            },
+            McpServerConfig {
+                name: "alpha-legacy".to_owned(),
+                upstream: format!("http://{legacy_addr}/mcp").parse().unwrap(),
+                credential: None,
+                allowed_tools: None,
+            },
+        ];
+
+        let provider1 = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(servers.clone())),
+            McpScope::new("org/inst-scope"),
+            cache.clone(),
+        );
+        let _ = provider1.list().await.unwrap();
+        let inst1 = provider1.server_instructions();
+        assert_eq!(inst1.len(), 2);
+        assert_eq!(inst1[0].server, "alpha-legacy");
+        assert!(inst1[0].instructions.contains("Legacy server guidance"));
+        assert_eq!(inst1[1].server, "zeta-modern");
+        assert!(inst1[1].instructions.contains("Modern server guidance"));
+
+        // Second provider sharing the same scope & cache serves cached instructions
+        // without even needing a live slot connection.
+        let provider2 = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(servers.clone())),
+            McpScope::new("org/inst-scope"),
+            cache.clone(),
+        );
+        let inst2 = provider2.server_instructions();
+        assert_eq!(inst2.len(), 2);
+        assert_eq!(inst2[0].instructions, inst1[0].instructions);
+        assert_eq!(inst2[1].instructions, inst1[1].instructions);
+
+        // Different scope never inherits cached instructions.
+        let other_scope = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(servers)),
+            McpScope::new("org/other-scope"),
+            cache,
+        );
+        assert!(other_scope.server_instructions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn typed_discovery_batch_concurrency_and_local_validation() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::AtomicUsize;
+
+        let upstream_calls = Arc::new(AtomicUsize::new(0));
+        let event_log: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let uc = upstream_calls.clone();
+        let el = event_log.clone();
+
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+                let uc = uc.clone();
+                let el = el.clone();
+                async move {
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    match req.get("method").and_then(Value::as_str) {
+                        Some("server/discover") => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32601, "message": "not found" }
+                        }))
+                        .into_response(),
+                        Some("initialize") => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "demo", "version": "1.0.0" }
+                            }
+                        }))
+                        .into_response(),
+                        Some("tools/list") => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    {
+                                        "name": "read_item",
+                                        "description": "Read an item",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "properties": {
+                                                "id": { "type": "integer", "description": "Item ID" }
+                                            },
+                                            "required": ["id"]
+                                        },
+                                        "annotations": { "readOnlyHint": true }
+                                    },
+                                    {
+                                        "name": "write_item",
+                                        "description": "Mutate an item",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "id": { "type": "integer" }
+                                            },
+                                            "required": ["id"]
+                                        },
+                                        "annotations": { "readOnlyHint": false }
+                                    }
+                                ]
+                            }
+                        }))
+                        .into_response(),
+                        Some("tools/call") => {
+                            uc.fetch_add(1, SeqCst);
+                            let name = req["params"]["name"].as_str().unwrap_or("").to_owned();
+                            let item_id = req["params"]["arguments"]["id"].as_i64().unwrap_or(0);
+                            el.lock().unwrap().push(format!("start:{name}:{item_id}"));
+                            if name == "read_item" {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            el.lock().unwrap().push(format!("end:{name}:{item_id}"));
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": format!("{{\"ok\":true,\"id\":{item_id}}}") }]
+                                }
+                            }))
+                            .into_response()
+                        }
+                        _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(vec![McpServerConfig {
+                name: "demo".to_owned(),
+                upstream: format!("http://{addr}/mcp").parse().unwrap(),
+                credential: None,
+                allowed_tools: None,
+            }])),
+            McpScope::new("org/p2345"),
+            Arc::new(McpToolCache::default()),
+        )
+        .with_direct_max(0);
+
+        // Phase 2+3: deferred inventory embeds compact TypeScript signatures.
+        let specs = provider.list().await.unwrap();
+        let search_spec = specs
+            .iter()
+            .find(|s| s.name == provider.meta_names.search_tools)
+            .unwrap();
+        assert!(
+            search_spec
+                .description
+                .contains("read_item({ id: number })"),
+            "{}",
+            search_spec.description
+        );
+
+        // Phase 3: exact multi-tool lookup returns signatures + readOnly + notFound.
+        let lookup = provider
+            .invoke(
+                provider.meta_names.search_tools.clone(),
+                json!({ "names": ["read_item", "write_item", "missing_one"] }).to_string(),
+            )
+            .await
+            .unwrap();
+        let lookup_val: Value = serde_json::from_str(&lookup).unwrap();
+        assert_eq!(lookup_val["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(lookup_val["tools"][0]["readOnly"], true);
+        assert!(
+            lookup_val["tools"][0]["signature"]
+                .as_str()
+                .unwrap()
+                .contains("id: number")
+        );
+        assert_eq!(lookup_val["notFound"], json!(["missing_one"]));
+
+        // Phase 5: local validation catches missing/bad args and misspelled tool names with 0 network calls.
+        let bad_args = provider
+            .invoke_rich(
+                "mcp__demo__read_item".to_owned(),
+                json!({ "id": "not-an-int", "extra": 1 }).to_string(),
+            )
+            .await
+            .expect_err("bad args must fail locally");
+        assert!(
+            bad_args.to_string().contains("expected integer"),
+            "{bad_args}"
+        );
+        assert!(
+            bad_args.to_string().contains("Expected signature:"),
+            "{bad_args}"
+        );
+
+        let typo = provider
+            .invoke_rich("mcp__demo__read_itm".to_owned(), "{}".to_owned())
+            .await
+            .expect_err("misspelled tool must fail locally");
+        assert!(
+            typo.to_string().contains("Did you mean: read_item"),
+            "{typo}"
+        );
+        assert_eq!(
+            upstream_calls.load(SeqCst),
+            0,
+            "local validation must not hit upstream MCP server"
+        );
+
+        // Phase 4: batch executes read1 + read2 concurrently, then write strictly after, then read3.
+        let started = Instant::now();
+        let batch = provider
+            .invoke_batch_rich(vec![
+                ToolInvocation {
+                    name: "mcp__demo__read_item".to_owned(),
+                    args_json: json!({ "id": 1 }).to_string(),
+                },
+                ToolInvocation {
+                    name: "mcp__demo__read_item".to_owned(),
+                    args_json: json!({ "id": 2 }).to_string(),
+                },
+                ToolInvocation {
+                    name: "mcp__demo__write_item".to_owned(),
+                    args_json: json!({ "id": 99 }).to_string(),
+                },
+                ToolInvocation {
+                    name: "mcp__demo__read_item".to_owned(),
+                    args_json: json!({ "id": 3 }).to_string(),
+                },
+            ])
+            .await;
+        let elapsed = started.elapsed();
+        assert!(batch.iter().all(Result::is_ok), "{batch:?}");
+        assert!(
+            elapsed < Duration::from_millis(310),
+            "read1+read2 should overlap (~220ms total vs >320ms serial), took {elapsed:?}"
+        );
+        let events = event_log.lock().unwrap().clone();
+        let write_start = events
+            .iter()
+            .position(|e| e == "start:write_item:99")
+            .unwrap();
+        let write_end = events
+            .iter()
+            .position(|e| e == "end:write_item:99")
+            .unwrap();
+        let read1_end = events.iter().position(|e| e == "end:read_item:1").unwrap();
+        let read2_end = events.iter().position(|e| e == "end:read_item:2").unwrap();
+        let read3_start = events
+            .iter()
+            .position(|e| e == "start:read_item:3")
+            .unwrap();
+        assert!(
+            read1_end < write_start && read2_end < write_start,
+            "{events:?}"
+        );
+        assert!(write_end < read3_start, "{events:?}");
     }
 }

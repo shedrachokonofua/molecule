@@ -11,6 +11,18 @@ interface call {
         is-error: bool,
     }
 
+    record server-instructions {
+        server: string,
+        instructions: string,
+    }
+
+    record tool-invocation {
+        name: string,
+        args-json: string,
+    }
+
     %list: func() -> list<tool-spec>;
+    instructions: func() -> list<server-instructions>;
     invoke: func(name: string, args-json: string) -> result<tool-output, string>;
+    invoke-batch: func(calls: list<tool-invocation>) -> list<result<tool-output, string>>;
 }

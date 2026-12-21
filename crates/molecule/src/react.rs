@@ -699,6 +699,19 @@ pub fn run_resumed(
     io: RunIo<'_>,
     now_ms: &mut dyn FnMut() -> u64,
 ) -> Outcome {
+    let pinned = stored.pinned_mcp_instructions.clone();
+    let mut outcome = run_resumed_inner(input, stored, config, io, now_ms);
+    outcome.session.pinned_mcp_instructions = pinned;
+    outcome
+}
+
+fn run_resumed_inner(
+    input: &str,
+    stored: SessionState,
+    config: &RunConfig<'_>,
+    io: RunIo<'_>,
+    now_ms: &mut dyn FnMut() -> u64,
+) -> Outcome {
     let RunIo {
         model,
         tools,
@@ -709,6 +722,7 @@ pub fn run_resumed(
     let start = now_ms();
     let initial_read_ledger = stored.read_ledger;
     let initial_seen_agents_md = stored.seen_agents_md;
+    let pinned_mcp_instructions = stored.pinned_mcp_instructions;
     let initial_fold_passes = stored.fold_passes;
     tools.restore_session_state(&initial_read_ledger, &initial_seen_agents_md);
     let mut history = stored.history;
@@ -1210,6 +1224,7 @@ pub fn run_resumed(
             pending_call_ids: pending.clone(),
             read_ledger: read_ledger.clone(),
             seen_agents_md: seen_agents_md.clone(),
+            pinned_mcp_instructions: pinned_mcp_instructions.clone(),
         });
         if canceled {
             return finish_pending_with_extras(
@@ -1658,6 +1673,7 @@ fn finish_pending_with_extras(
             pending_call_ids: pending,
             read_ledger,
             seen_agents_md,
+            pinned_mcp_instructions: BTreeMap::new(),
         },
         history,
     }

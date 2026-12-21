@@ -1594,6 +1594,16 @@ impl bindings::molecule::tools::call::Host for Arc<RunState> {
         }
     }
 
+    async fn instructions(&mut self) -> Vec<bindings::molecule::tools::call::ServerInstructions> {
+        if let Some(provider) = &self.tool_provider {
+            crate::workspace::TOOL_WORKSPACE
+                .scope(self.workspace.clone(), provider.server_instructions())
+                .await
+        } else {
+            Vec::new()
+        }
+    }
+
     async fn invoke(
         &mut self,
         name: String,
@@ -1714,6 +1724,17 @@ impl bindings::molecule::tools::call::Host for Arc<RunState> {
         externalize_tool_output_images(&self.workspace, &self.in_memory_blobs, &mut output.blocks)
             .await;
         Ok(output)
+    }
+
+    async fn invoke_batch(
+        &mut self,
+        calls: Vec<bindings::molecule::tools::call::ToolInvocation>,
+    ) -> Vec<Result<bindings::molecule::tools::call::ToolOutput, String>> {
+        let mut results = Vec::with_capacity(calls.len());
+        for call in calls {
+            results.push(self.invoke(call.name, call.args_json).await);
+        }
+        results
     }
 }
 

@@ -19,7 +19,7 @@ pub use crate::bindings::molecule::model::types::{
     ToolCall, ToolSpec, Usage,
 };
 pub use crate::bindings::molecule::policy::check::Verdict;
-pub use crate::bindings::molecule::tools::call::ToolOutput;
+pub use crate::bindings::molecule::tools::call::{ServerInstructions, ToolInvocation, ToolOutput};
 
 /// A provider failure with a machine-readable kind and optional partial output.
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +95,31 @@ pub trait ToolProvider: Send + Sync {
         _job: Option<JobIdentity>,
     ) -> anyhow::Result<ToolOutput> {
         self.invoke_rich(name, args_json).await
+    }
+
+    /// Server-provided usage guidance for authorized servers (e.g. MCP
+    /// `server/discover.instructions` or `initialize.instructions`).
+    async fn server_instructions(&self) -> Vec<ServerInstructions> {
+        Vec::new()
+    }
+
+    /// Invokes a batch of tool calls, optionally running explicitly read-only
+    /// calls concurrently while preserving order for mutable or unknown calls.
+    /// Defaults to sequential [`ToolProvider::invoke_rich_for_job`].
+    async fn invoke_batch_for_job(
+        &self,
+        calls: Vec<ToolInvocation>,
+        job: Option<JobIdentity>,
+    ) -> Vec<Result<ToolOutput, String>> {
+        let mut results = Vec::with_capacity(calls.len());
+        for call in calls {
+            let res = self
+                .invoke_rich_for_job(call.name, call.args_json, job.clone())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            results.push(res);
+        }
+        results
     }
 }
 
