@@ -415,6 +415,7 @@ mod component {
                     content: block.clone(),
                     blocks: Vec::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     is_error: false,
@@ -442,6 +443,7 @@ mod component {
                     content: meter,
                     blocks: Vec::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     is_error: false,
@@ -475,6 +477,7 @@ mod component {
             Ok(Turn {
                 text: completion.message.content,
                 reasoning: completion.message.reasoning,
+                reasoning_blocks_json: completion.message.reasoning_blocks_json,
                 tool_calls: completion
                     .message
                     .tool_calls
@@ -504,6 +507,7 @@ mod component {
                 content: prompt.to_string(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 is_error: false,
@@ -543,6 +547,7 @@ mod component {
                     content: super::SUMMARY_PROMPT.to_string(),
                     blocks: Vec::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     is_error: false,
@@ -552,6 +557,7 @@ mod component {
                     content: transcript,
                     blocks: Vec::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     is_error: false,
@@ -581,6 +587,7 @@ mod component {
                 content: "The run is ending. Provide the best partial answer, describing what was completed and what remains. Do not call tools.".to_string(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 is_error: false,
@@ -694,6 +701,7 @@ mod component {
                 content: text.clone(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 is_error: false,
@@ -701,12 +709,14 @@ mod component {
             react::Message::Assistant {
                 text,
                 reasoning,
+                reasoning_blocks_json,
                 tool_calls,
             } => model_types::Message {
                 role,
                 content: text.clone(),
                 blocks: Vec::new(),
                 reasoning: reasoning.clone(),
+                reasoning_blocks_json: reasoning_blocks_json.clone(),
                 tool_calls: tool_calls
                     .iter()
                     .map(|c| model_types::ToolCall {
@@ -728,6 +738,7 @@ mod component {
                 content: output.clone(),
                 blocks: blocks.iter().map(to_wit_block).collect(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
                 tool_call_id: Some(call_id.clone()),
                 is_error: *is_error,

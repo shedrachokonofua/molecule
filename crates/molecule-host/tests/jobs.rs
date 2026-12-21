@@ -206,6 +206,7 @@ impl molecule_host::hooks::ModelProvider for GatedChildModel {
                 content: "gated child answer".to_string(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 is_error: false,

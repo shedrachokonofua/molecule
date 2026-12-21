@@ -924,6 +924,7 @@ async fn test_run_resources_bounds_children_and_streams() -> anyhow::Result<()> 
                     content: "done".to_string(),
                     blocks: Vec::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![],
                     tool_call_id: None,
                     is_error: false,

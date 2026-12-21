@@ -427,6 +427,7 @@ mod tests {
         history.push(Message::Assistant {
             text: "progress".into(),
             reasoning: Some("private".into()),
+            reasoning_blocks_json: None,
             tool_calls: vec![call("a", "load_skill"), call("b", "read_file")],
         });
         let observation = |id: &str, output: String| Message::Observation {

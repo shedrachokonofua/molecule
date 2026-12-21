@@ -59,6 +59,7 @@ interface types {
         content: string,
         blocks: list<content-block>,
         reasoning: option<string>,
+        reasoning-blocks-json: option<string>,
         tool-calls: list<tool-call>,
         tool-call-id: option<string>,
         is-error: bool,

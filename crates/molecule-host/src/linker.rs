@@ -2511,6 +2511,7 @@ mod tests {
                     content: format!("img-{i}"),
                     blocks: vec![img_ref.clone()],
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![],
                     tool_call_id: Some(format!("c{i}")),
                     is_error: false,

@@ -132,6 +132,7 @@ mod tests {
                 Message::Assistant {
                     text: "looking".to_string(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: Vec::new(),
                 },
             ],

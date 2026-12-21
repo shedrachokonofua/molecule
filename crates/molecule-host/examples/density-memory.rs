@@ -54,6 +54,7 @@ impl ModelCompletionStream for BarrierStream {
                 content: "ok".to_owned(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 is_error: false,

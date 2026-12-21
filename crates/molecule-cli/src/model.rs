@@ -693,7 +693,11 @@ fn openai_messages(messages: &[Message]) -> serde_json::Value {
                         msg["content"] = serde_json::Value::String(m.content.clone());
                     }
                     if !m.tool_calls.is_empty() {
-                        if let Some(reasoning) = m.reasoning.as_deref()
+                        if let Some(blocks) =
+                            parse_reasoning_blocks(m.reasoning_blocks_json.as_deref())
+                        {
+                            msg["thinking_blocks"] = serde_json::Value::Array(blocks);
+                        } else if let Some(reasoning) = m.reasoning.as_deref()
                             && !reasoning.is_empty()
                         {
                             msg["reasoning_content"] =
@@ -786,6 +790,10 @@ fn anthropic_messages(messages: &[Message]) -> (Option<serde_json::Value>, serde
                 })),
                 Role::Assistant => {
                     let mut content = Vec::new();
+                    if let Some(blocks) = parse_reasoning_blocks(m.reasoning_blocks_json.as_deref())
+                    {
+                        content.extend(blocks);
+                    }
                     if !m.content.is_empty() {
                         content.push(serde_json::json!({ "type": "text", "text": m.content }));
                     }
@@ -816,12 +824,30 @@ enum Mapped {
     End(anyhow::Result<()>),
 }
 
+fn parse_reasoning_blocks(raw: Option<&str>) -> Option<Vec<serde_json::Value>> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let serde_json::Value::Array(blocks) = serde_json::from_str(raw).ok()? else {
+        return None;
+    };
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+/// One in-progress signed/redacted Anthropic thinking block accumulated across SSE deltas.
+enum OpenThinkingBlock {
+    Thinking { thinking: String, signature: String },
+    Redacted { data: String },
+}
+
 /// The accumulated reply, built from the events seen so far.
 #[derive(Default)]
 struct Accumulated {
     usage_reported: bool,
     text: String,
     reasoning: String,
+    open_thinking: std::collections::BTreeMap<u32, OpenThinkingBlock>,
     tool_calls: Vec<ToolCall>,
     input_tokens: u64,
     output_tokens: u64,
@@ -924,8 +950,119 @@ impl Accumulated {
         }
     }
 
+    fn push_thinking_text(&mut self, index: u32, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self.open_thinking.entry(index) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                if let OpenThinkingBlock::Thinking { thinking, .. } = e.get_mut() {
+                    thinking.push_str(text);
+                } else {
+                    e.insert(OpenThinkingBlock::Thinking {
+                        thinking: text.to_string(),
+                        signature: String::new(),
+                    });
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(OpenThinkingBlock::Thinking {
+                    thinking: text.to_string(),
+                    signature: String::new(),
+                });
+            }
+        }
+    }
+
+    fn push_thinking_signature(&mut self, index: u32, sig: &str) {
+        if sig.is_empty() {
+            return;
+        }
+        match self.open_thinking.entry(index) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                if let OpenThinkingBlock::Thinking { signature, .. } = e.get_mut() {
+                    signature.push_str(sig);
+                } else {
+                    e.insert(OpenThinkingBlock::Thinking {
+                        thinking: String::new(),
+                        signature: sig.to_string(),
+                    });
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(OpenThinkingBlock::Thinking {
+                    thinking: String::new(),
+                    signature: sig.to_string(),
+                });
+            }
+        }
+    }
+
+    fn push_redacted_thinking(&mut self, index: u32, data: &str) {
+        if data.is_empty() {
+            return;
+        }
+        self.open_thinking.insert(
+            index,
+            OpenThinkingBlock::Redacted {
+                data: data.to_string(),
+            },
+        );
+    }
+
+    fn push_openai_thinking_blocks(&mut self, blocks: &[serde_json::Value]) {
+        for block in blocks {
+            let idx = block.get("index").and_then(as_u32).unwrap_or(0);
+            match block.get("type").and_then(|v| v.as_str()) {
+                Some("thinking") => {
+                    if let Some(t) = block.get("thinking").and_then(|v| v.as_str()) {
+                        self.push_thinking_text(idx, t);
+                    }
+                    if let Some(sig) = block.get("signature").and_then(|v| v.as_str()) {
+                        self.push_thinking_signature(idx, sig);
+                    }
+                }
+                Some("redacted_thinking") => {
+                    if let Some(data) = block.get("data").and_then(|v| v.as_str()) {
+                        self.push_redacted_thinking(idx, data);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn take_reasoning_blocks_json(&mut self) -> Option<String> {
+        let mut finalized = Vec::new();
+        for (_, block) in std::mem::take(&mut self.open_thinking) {
+            match block {
+                OpenThinkingBlock::Thinking {
+                    thinking,
+                    signature,
+                } if !signature.is_empty() => {
+                    finalized.push(serde_json::json!({
+                        "type": "thinking",
+                        "thinking": thinking,
+                        "signature": signature,
+                    }));
+                }
+                OpenThinkingBlock::Redacted { data } if !data.is_empty() => {
+                    finalized.push(serde_json::json!({
+                        "type": "redacted_thinking",
+                        "data": data,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        (!finalized.is_empty())
+            .then(|| serde_json::to_string(&finalized).ok())
+            .flatten()
+    }
+
     fn completion(&mut self) -> Completion {
         self.close_tools();
+        let reasoning_blocks_json = self.take_reasoning_blocks_json();
         Completion {
             id: String::new(),
             message: Message {
@@ -934,6 +1071,7 @@ impl Accumulated {
                 blocks: Vec::new(),
                 reasoning: (!self.reasoning.is_empty())
                     .then(|| std::mem::take(&mut self.reasoning)),
+                reasoning_blocks_json,
                 tool_calls: std::mem::take(&mut self.tool_calls),
                 tool_call_id: None,
                 is_error: false,
@@ -1058,6 +1196,13 @@ impl Wire for OpenAiWire {
                     });
                 }
             }
+        }
+        if let Some(blocks) = choice
+            .pointer("/delta/thinking_blocks")
+            .or_else(|| choice.pointer("/delta/provider_specific_fields/thinking_blocks"))
+            .and_then(|v| v.as_array())
+        {
+            acc.push_openai_thinking_blocks(blocks);
         }
         let reasoning = choice
             .pointer("/delta/reasoning_content")
@@ -1188,13 +1333,27 @@ impl Wire for AnthropicWire {
                         }
                         Mapped::Nothing
                     }
-                    Some("thinking") => thinking_delta(
-                        acc,
-                        block,
-                        data.pointer("/content_block/thinking")
+                    Some("thinking") => {
+                        let text = data
+                            .pointer("/content_block/thinking")
                             .and_then(|v| v.as_str())
-                            .unwrap_or_default(),
-                    ),
+                            .unwrap_or_default();
+                        let sig = data
+                            .pointer("/content_block/signature")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        acc.push_thinking_text(block, text);
+                        acc.push_thinking_signature(block, sig);
+                        thinking_delta(acc, block, text)
+                    }
+                    Some("redacted_thinking") => {
+                        if let Some(d) =
+                            data.pointer("/content_block/data").and_then(|v| v.as_str())
+                        {
+                            acc.push_redacted_thinking(block, d);
+                        }
+                        Mapped::Nothing
+                    }
                     _ => Mapped::Nothing,
                 }
             }
@@ -1208,13 +1367,21 @@ impl Wire for AnthropicWire {
                             .unwrap_or_default(),
                         acc,
                     ),
-                    Some("thinking_delta") => thinking_delta(
-                        acc,
-                        block,
-                        data.pointer("/delta/thinking")
+                    Some("thinking_delta") => {
+                        let text = data
+                            .pointer("/delta/thinking")
                             .and_then(|v| v.as_str())
-                            .unwrap_or_default(),
-                    ),
+                            .unwrap_or_default();
+                        acc.push_thinking_text(block, text);
+                        thinking_delta(acc, block, text)
+                    }
+                    Some("signature_delta") => {
+                        if let Some(sig) = data.pointer("/delta/signature").and_then(|v| v.as_str())
+                        {
+                            acc.push_thinking_signature(block, sig);
+                        }
+                        Mapped::Nothing
+                    }
                     Some("input_json_delta") => {
                         let args = data
                             .pointer("/delta/partial_json")
@@ -1908,6 +2075,7 @@ data: {"type":"message_stop"}
                 content: "sys".to_string(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![],
                 tool_call_id: None,
                 is_error: false,
@@ -1917,6 +2085,7 @@ data: {"type":"message_stop"}
                 content: "calling".to_string(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".to_string(),
                     name: "bash".to_string(),
@@ -1930,6 +2099,7 @@ data: {"type":"message_stop"}
                 content: "out".to_string(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![],
                 tool_call_id: Some("c1".to_string()),
                 is_error: false,
@@ -1957,6 +2127,7 @@ data: {"type":"message_stop"}
                 content: "sys".to_string(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![],
                 tool_call_id: None,
                 is_error: false,
@@ -1966,6 +2137,7 @@ data: {"type":"message_stop"}
                 content: "calling".to_string(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".to_string(),
                     name: "bash".to_string(),
@@ -1979,6 +2151,7 @@ data: {"type":"message_stop"}
                 content: "out".to_string(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![],
                 tool_call_id: Some("c1".to_string()),
                 is_error: false,
@@ -2015,6 +2188,7 @@ data: {"type":"message_stop"}
             content: content.to_string(),
             blocks: Vec::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![],
             tool_call_id: Some(id.to_string()),
             is_error: false,
@@ -2025,6 +2199,7 @@ data: {"type":"message_stop"}
                 content: String::new(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![call("c1", "read_file"), call("c2", "glob")],
                 tool_call_id: None,
                 is_error: false,
@@ -2058,6 +2233,7 @@ data: {"type":"message_stop"}
                 data_base64: "AAAA".to_string(),
             })],
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![],
             tool_call_id: Some("t1".to_string()),
             is_error: false,
@@ -2105,6 +2281,7 @@ data: {"type":"message_stop"}
                     content: "hi".to_string(),
                     blocks: vec![],
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![],
                     tool_call_id: None,
                     is_error: false,
@@ -2158,6 +2335,7 @@ data: {"type":"message_stop"}
                 content: "hi".to_string(),
                 blocks: vec![],
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![],
                 tool_call_id: None,
                 is_error: false,
@@ -2244,6 +2422,7 @@ data: {"type":"message_stop"}
                     content: "hi".to_string(),
                     blocks: vec![],
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![],
                     tool_call_id: None,
                     is_error: false,
@@ -2295,6 +2474,7 @@ data: {"type":"message_stop"}
                 content: "hi".to_string(),
                 blocks: vec![],
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![],
                 tool_call_id: None,
                 is_error: false,
@@ -2347,6 +2527,7 @@ data: {"type":"message_stop"}
             content: fenced.clone(),
             blocks: vec![ContentBlock::Text(payload.to_string())],
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![],
             tool_call_id: Some("t1".to_string()),
             is_error: false,
@@ -2376,6 +2557,7 @@ data: {"type":"message_stop"}
             content: content.to_string(),
             blocks: Vec::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             is_error: false,
@@ -2479,6 +2661,7 @@ data: {"type":"message_stop"}
                     content: String::new(),
                     blocks: Vec::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![ToolCall {
                         id: "c1".to_string(),
                         name: "bash".to_string(),
@@ -2492,6 +2675,7 @@ data: {"type":"message_stop"}
                     content: "ok".to_string(),
                     blocks: Vec::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: Vec::new(),
                     tool_call_id: Some("c1".to_string()),
                     is_error: false,
@@ -2636,6 +2820,7 @@ data: {"type":"message_stop"}
                     content: String::new(),
                     blocks: Vec::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![ToolCall {
                         id: "c1".to_string(),
                         name: "bash".to_string(),
@@ -2649,6 +2834,7 @@ data: {"type":"message_stop"}
                     content: "failed".to_string(),
                     blocks: Vec::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: Vec::new(),
                     tool_call_id: Some("c1".to_string()),
                     is_error: true,
@@ -2731,6 +2917,7 @@ data: {"type":"message_stop"}
                 content: String::new(),
                 blocks: Vec::new(),
                 reasoning: Some("plan tool call".to_string()),
+                reasoning_blocks_json: None,
                 tool_calls: vec![ToolCall {
                     id: "c1".to_string(),
                     name: "bash".to_string(),
@@ -2744,6 +2931,7 @@ data: {"type":"message_stop"}
                 content: "final answer".to_string(),
                 blocks: Vec::new(),
                 reasoning: Some("final thoughts".to_string()),
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 is_error: false,
@@ -2765,6 +2953,7 @@ data: {"type":"message_stop"}
                 content: "boom".to_string(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
                 tool_call_id: Some("c1".to_string()),
                 is_error: true,
@@ -2774,6 +2963,7 @@ data: {"type":"message_stop"}
                 content: "ok".to_string(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
                 tool_call_id: Some("c2".to_string()),
                 is_error: false,
@@ -2968,6 +3158,79 @@ data: {"type":"message_stop"}
         assert_eq!(
             err_o.downcast_ref::<ModelFailure>().unwrap().kind,
             ErrorKind::Overflow
+        );
+    }
+
+    #[test]
+    fn test_thinking_blocks_accumulate_and_replay_openai_and_anthropic() {
+        // 1. OpenAI/LiteLLM SSE thinking_blocks (split thinking + signature + redacted + unsigned dropped).
+        let mut oai_acc = Accumulated::default();
+        let oai_wire = OpenAiWire;
+        for chunk in [
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"a ","thinking_blocks":[{"type":"thinking","thinking":"a ","index":0}]}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"b","thinking_blocks":[{"type":"thinking","thinking":"b","index":0}]}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning_content":"","thinking_blocks":[{"type":"thinking","thinking":"","signature":"sig0","index":0}]}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"thinking_blocks":[{"type":"redacted_thinking","data":"red1","index":1}]}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"thinking_blocks":[{"type":"thinking","thinking":"no-sig","index":2}]}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}),
+        ] {
+            oai_wire.event("", &chunk, &mut oai_acc);
+        }
+        let oai_comp = oai_acc.completion();
+        assert_eq!(oai_comp.message.reasoning.as_deref(), Some("a b"));
+        let expected_blocks = serde_json::json!([
+            {"type": "thinking", "thinking": "a b", "signature": "sig0"},
+            {"type": "redacted_thinking", "data": "red1"}
+        ]);
+        let got_blocks: serde_json::Value =
+            serde_json::from_str(oai_comp.message.reasoning_blocks_json.as_deref().unwrap())
+                .unwrap();
+        assert_eq!(got_blocks, expected_blocks);
+
+        let oai_sent = openai_messages(std::slice::from_ref(&oai_comp.message));
+        assert_eq!(oai_sent[0]["thinking_blocks"], expected_blocks);
+        assert!(oai_sent[0].get("reasoning_content").is_none());
+
+        // 2. Native Anthropic SSE thinking_delta + signature_delta + redacted_thinking + replay.
+        let mut anth_acc = Accumulated::default();
+        let anth_wire = AnthropicWire;
+        for (ev, chunk) in [
+            (
+                "content_block_start",
+                serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_anth"}}),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"red_anth"}}),
+            ),
+            (
+                "content_block_start",
+                serde_json::json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t1","name":"read"}}),
+            ),
+            (
+                "content_block_delta",
+                serde_json::json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+            ),
+        ] {
+            anth_wire.event(ev, &chunk, &mut anth_acc);
+        }
+        let anth_comp = anth_acc.completion();
+        let (_, anth_sent) = anthropic_messages(&[anth_comp.message]);
+        assert_eq!(
+            anth_sent[0]["content"],
+            serde_json::json!([
+                {"type": "thinking", "thinking": "plan", "signature": "sig_anth"},
+                {"type": "redacted_thinking", "data": "red_anth"},
+                {"type": "tool_use", "id": "t1", "name": "read", "input": {}}
+            ])
         );
     }
 }

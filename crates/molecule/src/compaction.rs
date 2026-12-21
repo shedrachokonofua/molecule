@@ -605,6 +605,7 @@ pub fn fold_middle(history: &[Message], summary: &str, window: u32) -> Vec<Messa
             folded.push(Message::Assistant {
                 text: String::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![call.clone()],
             });
             folded.push(history[idx].clone());
@@ -793,10 +794,13 @@ fn message_bytes(message: &Message) -> usize {
         Message::Assistant {
             text,
             reasoning,
+            reasoning_blocks_json,
             tool_calls,
         } => {
             text.len()
-                + reasoning.as_deref().map_or(0, str::len)
+                + reasoning_blocks_json
+                    .as_deref()
+                    .map_or_else(|| reasoning.as_deref().map_or(0, str::len), str::len)
                 + tool_calls
                     .iter()
                     .map(|c| c.name.len() + c.args_json.len())
@@ -840,6 +844,7 @@ mod tests {
         Message::Assistant {
             text: String::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: call_ids
                 .iter()
                 .map(|id| crate::react::ToolCall {
@@ -928,6 +933,7 @@ mod tests {
     fn test_summary_chunks_split_oversized_tool_arguments() {
         let middle = vec![Message::Assistant {
             reasoning: None,
+            reasoning_blocks_json: None,
             text: "calling tool".to_string(),
             tool_calls: vec![crate::react::ToolCall {
                 id: "call-id".to_string(),

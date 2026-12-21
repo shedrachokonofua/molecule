@@ -101,6 +101,8 @@ pub enum Message {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_blocks_json: Option<String>,
         tool_calls: Vec<ToolCall>,
     },
     Observation {
@@ -268,6 +270,7 @@ pub struct StreamPiece {
 pub struct Turn {
     pub text: String,
     pub reasoning: Option<String>,
+    pub reasoning_blocks_json: Option<String>,
     pub tool_calls: Vec<ToolCall>,
 }
 
@@ -812,6 +815,7 @@ pub fn run_resumed(
                     history.push(Message::Assistant {
                         text: String::new(),
                         reasoning: None,
+                        reasoning_blocks_json: None,
                         tool_calls: vec![call],
                     });
                     history.push(Message::Observation {
@@ -1110,6 +1114,7 @@ pub fn run_resumed(
                     history.push(Message::Assistant {
                         text: turn.text,
                         reasoning: turn.reasoning,
+                        reasoning_blocks_json: turn.reasoning_blocks_json,
                         tool_calls: Vec::new(),
                     });
                     history.push(Message::Nudge(format!("{SCHEMA_RETRY}\n{error}")));
@@ -1145,6 +1150,7 @@ pub fn run_resumed(
         history.push(Message::Assistant {
             text: turn.text.clone(),
             reasoning: turn.reasoning.clone(),
+            reasoning_blocks_json: turn.reasoning_blocks_json.clone(),
             tool_calls: turn.tool_calls.clone(),
         });
 
@@ -1588,6 +1594,7 @@ fn finish_with_extras(
         outcome.session.history.push(Message::Assistant {
             text: answer.clone(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: Vec::new(),
         });
     }
@@ -2109,6 +2116,7 @@ mod tests {
         let history = vec![Message::Assistant {
             text: "work completed so far".into(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: Vec::new(),
         }];
         let outcome = finish_pending(
@@ -2334,6 +2342,7 @@ mod tests {
             Message::Assistant {
                 text: String::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new()
             }
             .role(),
@@ -2473,6 +2482,7 @@ mod loop_tests {
         Turn {
             text: String::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![ToolCall {
                 id: format!("id-{name}"),
                 name: name.to_string(),
@@ -2485,6 +2495,7 @@ mod loop_tests {
         Turn {
             text: text.to_string(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: Vec::new(),
         }
     }
@@ -2823,6 +2834,7 @@ mod loop_tests {
                 Turn {
                     text: String::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![ToolCall {
                         id: "c0".to_string(),
                         name: "bash".to_string(),
@@ -2832,6 +2844,7 @@ mod loop_tests {
                 Turn {
                     text: String::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![ToolCall {
                         id: "c1".to_string(),
                         name: "bash".to_string(),
@@ -3831,6 +3844,7 @@ mod loop_tests {
                 Turn {
                     text: String::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![
                         ToolCall {
                             id: "a".to_string(),
@@ -3899,6 +3913,7 @@ mod loop_tests {
                 Turn {
                     text: String::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![
                         ToolCall {
                             id: "a".to_string(),
@@ -3962,6 +3977,7 @@ mod loop_tests {
                 Turn {
                     text: String::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![
                         ToolCall {
                             id: "a".to_string(),
@@ -4022,6 +4038,7 @@ mod loop_tests {
                 Turn {
                     text: String::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![
                         ToolCall {
                             id: "a".to_string(),
@@ -4515,6 +4532,7 @@ mod loop_tests {
         let three_reads = Turn {
             text: String::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![
                 ToolCall {
                     id: "a".to_string(),
@@ -4646,6 +4664,7 @@ mod loop_tests {
             history.push(Message::Assistant {
                 text: "recent".to_string(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
             });
         }
@@ -4724,6 +4743,7 @@ mod loop_tests {
         let read = |id: &str| Turn {
             text: String::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![ToolCall {
                 id: id.to_string(),
                 name: "read_file".to_string(),
@@ -4782,6 +4802,7 @@ mod loop_tests {
         let read = |id: &str| Turn {
             text: String::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![ToolCall {
                 id: id.to_string(),
                 name: "read_file".to_string(),
@@ -4840,6 +4861,7 @@ mod loop_tests {
         let read = |id: &str| Turn {
             text: String::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![ToolCall {
                 id: id.to_string(),
                 name: "read_file".to_string(),
@@ -4910,6 +4932,7 @@ mod loop_tests {
         let read = |id: &str| Turn {
             text: String::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![ToolCall {
                 id: id.to_string(),
                 name: "read_file".to_string(),
@@ -5004,6 +5027,7 @@ mod loop_tests {
             Message::Assistant {
                 text: "x".repeat(44_000),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
             },
             Message::User("next".to_string()),
@@ -5053,6 +5077,7 @@ mod loop_tests {
         let read = |id: &str| Turn {
             text: String::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![ToolCall {
                 id: id.to_string(),
                 name: "read_file".to_string(),
@@ -5232,6 +5257,7 @@ mod loop_tests {
             Message::Assistant {
                 text: "did it".to_string(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
             },
         ];
@@ -5377,6 +5403,7 @@ mod loop_tests {
                     1 => Ok(Turn {
                         text: String::new(),
                         reasoning: Some("thinking step 1".to_string()),
+                        reasoning_blocks_json: None,
                         tool_calls: vec![ToolCall {
                             id: "c1".to_string(),
                             name: "echo".to_string(),
@@ -5392,6 +5419,7 @@ mod loop_tests {
                         Ok(Turn {
                             text: "recovered".to_string(),
                             reasoning: None,
+                            reasoning_blocks_json: None,
                             tool_calls: Vec::new(),
                         })
                     }
@@ -5503,6 +5531,7 @@ mod loop_tests {
             history.push(Message::Assistant {
                 text: String::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![ToolCall {
                     id: id.clone(),
                     name: "read_file".to_string(),
@@ -5554,6 +5583,7 @@ mod loop_tests {
             stub_at_floor.push(Message::Assistant {
                 text: String::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![ToolCall {
                     id: id.clone(),
                     name: "read_file".to_string(),
@@ -5625,6 +5655,7 @@ mod loop_tests {
                 Ok(Turn {
                     text: String::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![ToolCall {
                         id: format!("call-{}", self.sent),
                         name: "read_file".to_string(),
@@ -6207,6 +6238,7 @@ mod loop_tests {
             history.push(Message::Assistant {
                 text: String::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: vec![ToolCall {
                     id: format!("c{i}"),
                     name: "read".into(),
@@ -6741,6 +6773,7 @@ mod loop_tests {
                 h.push(Message::Assistant {
                     text: String::new(),
                     reasoning: None,
+                    reasoning_blocks_json: None,
                     tool_calls: vec![ToolCall {
                         id: format!("c{i}"),
                         name: "write_file".to_string(),
@@ -7054,6 +7087,7 @@ mod loop_tests {
         let turn1 = Turn {
             text: String::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![
                 ToolCall {
                     id: "c1".into(),
@@ -7070,6 +7104,7 @@ mod loop_tests {
         let turn2 = Turn {
             text: String::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![ToolCall {
                 id: "c3".into(),
                 name: "load_skill".into(),
