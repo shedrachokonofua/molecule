@@ -45,15 +45,11 @@ pub const MCP_PREFIX: &str = "mcp__";
 /// Maximum tools on a single MCP server listed directly with full JSON Schemas.
 /// Larger servers route through `search_tools` + `call_tool` so smaller servers
 /// stay directly callable without being crowded out.
-pub const MCP_DIRECT_SERVER_MAX: usize = 16;
+pub const MCP_DIRECT_SERVER_MAX: usize = 32;
 
 /// Maximum total MCP tools listed directly across all servers before remaining
 /// servers route through `search_tools` + `call_tool`.
-pub const MCP_DIRECT_MAX: usize = 24;
-
-/// Maximum total serialized schema bytes (`name + description + input_schema`)
-/// across all directly registered MCP servers before remaining servers defer.
-pub const MCP_DIRECT_SCHEMA_MAX_BYTES: usize = 20_480;
+pub const MCP_DIRECT_MAX: usize = 64;
 
 /// Default maximum tools returned by one `search_tools` query.
 pub const MCP_SEARCH_MAX: usize = 10;
@@ -1020,7 +1016,6 @@ pub struct McpToolProvider {
     list_timeout: Duration,
     direct_max: usize,
     direct_server_max: usize,
-    direct_schema_max_bytes: usize,
     slots: std::sync::Mutex<HashMap<String, Arc<McpSlot>>>,
     interceptor: Option<Arc<dyn CallInterceptor>>,
     skills_dir: Option<PathBuf>,
@@ -1080,7 +1075,6 @@ impl McpToolProvider {
             list_timeout: MCP_LIST_TIMEOUT,
             direct_max: MCP_DIRECT_MAX,
             direct_server_max: MCP_DIRECT_SERVER_MAX,
-            direct_schema_max_bytes: MCP_DIRECT_SCHEMA_MAX_BYTES,
             slots: std::sync::Mutex::new(HashMap::new()),
             interceptor: None,
             skills_dir: None,
@@ -1121,14 +1115,6 @@ impl McpToolProvider {
     /// (default: [`MCP_DIRECT_SERVER_MAX`]).
     pub fn with_direct_server_max(mut self, direct_server_max: usize) -> Self {
         self.direct_server_max = direct_server_max;
-        self
-    }
-
-    /// Overrides the maximum total serialized schema bytes across directly
-    /// registered MCP servers before remaining servers defer
-    /// (default: [`MCP_DIRECT_SCHEMA_MAX_BYTES`]).
-    pub fn with_direct_schema_max_bytes(mut self, direct_schema_max_bytes: usize) -> Self {
-        self.direct_schema_max_bytes = direct_schema_max_bytes;
         self
     }
 
@@ -2506,12 +2492,8 @@ impl ToolProvider for CommandMcpTools {
 impl ToolProvider for McpToolProvider {
     async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
         let granted = self.granted_tools().await;
-        let (direct, deferred) = partition_direct_and_deferred(
-            &granted,
-            self.direct_server_max,
-            self.direct_max,
-            self.direct_schema_max_bytes,
-        );
+        let (direct, deferred) =
+            partition_direct_and_deferred(&granted, self.direct_server_max, self.direct_max);
         let mut specs: Vec<ToolSpec> = direct.into_iter().map(mcp_direct_spec).collect();
         if !deferred.is_empty() {
             specs.push(mcp_search_spec(&self.meta_names, &deferred));
@@ -2830,37 +2812,20 @@ fn group_by_server<'a>(tools: &[&'a GrantedTool]) -> Vec<(&'a str, Vec<&'a Grant
     groups
 }
 
-fn granted_tool_schema_bytes(granted: &GrantedTool) -> usize {
-    let name_len = MCP_PREFIX.len() + granted.server.len() + 2 + granted.tool.name.len();
-    let desc_len = granted.tool.description.as_deref().map_or(0, str::len);
-    let schema_len = Value::Object((*granted.tool.input_schema).clone())
-        .to_string()
-        .len();
-    name_len + desc_len + schema_len
-}
-
 /// Partitions granted MCP tools into `(direct, deferred)` by server:
 /// servers with at most `direct_server_max` tools that fit within the remaining
-/// `direct_total_max` count and `direct_schema_max_bytes` byte budgets stay
-/// directly registered with full schemas; larger or overflow servers route
-/// through `search_tools` + `call_tool`.
+/// `direct_total_max` budget stay directly registered with full schemas; larger
+/// or overflow servers route through `search_tools` + `call_tool`.
 fn partition_direct_and_deferred<'a>(
     granted: &'a [GrantedTool],
     direct_server_max: usize,
     direct_total_max: usize,
-    direct_schema_max_bytes: usize,
 ) -> (Vec<&'a GrantedTool>, Vec<&'a GrantedTool>) {
     let refs: Vec<&'a GrantedTool> = granted.iter().collect();
     let mut direct = Vec::new();
     let mut deferred = Vec::new();
-    let mut direct_bytes = 0usize;
     for (_server, tools) in group_by_server(&refs) {
-        let server_bytes: usize = tools.iter().map(|t| granted_tool_schema_bytes(t)).sum();
-        if tools.len() <= direct_server_max
-            && direct.len() + tools.len() <= direct_total_max
-            && direct_bytes.saturating_add(server_bytes) <= direct_schema_max_bytes
-        {
-            direct_bytes += server_bytes;
+        if tools.len() <= direct_server_max && direct.len() + tools.len() <= direct_total_max {
             direct.extend(tools);
         } else {
             deferred.extend(tools);
@@ -3476,8 +3441,7 @@ mod tests {
 
         // Per-server cap 4, total cap 6: small_a (3) + small_b (2) stay direct;
         // huge (10 > 4) and overflow (5 + 3 > 6) defer.
-        let (direct, deferred) =
-            partition_direct_and_deferred(&granted, 4, 6, MCP_DIRECT_SCHEMA_MAX_BYTES);
+        let (direct, deferred) = partition_direct_and_deferred(&granted, 4, 6);
         let direct_servers: Vec<&str> = direct.iter().map(|t| t.server.as_str()).collect();
         let deferred_servers: Vec<&str> = deferred.iter().map(|t| t.server.as_str()).collect();
         assert_eq!(
@@ -3492,21 +3456,9 @@ mod tests {
         );
 
         // Zero budget defers everything.
-        let (direct_zero, deferred_zero) =
-            partition_direct_and_deferred(&granted, 0, 0, MCP_DIRECT_SCHEMA_MAX_BYTES);
+        let (direct_zero, deferred_zero) = partition_direct_and_deferred(&granted, 0, 0);
         assert!(direct_zero.is_empty());
         assert_eq!(deferred_zero.len(), granted.len());
-
-        // Byte budget defers a verbose server even when its tool count is small.
-        let fat = vec![
-            fake_granted("lean", "ping", "short"),
-            fake_granted("verbose", "heavy", &"x".repeat(4_000)),
-        ];
-        let (direct_bytes, deferred_bytes) = partition_direct_and_deferred(&fat, 16, 24, 2_048);
-        assert_eq!(direct_bytes.len(), 1);
-        assert_eq!(direct_bytes[0].server, "lean");
-        assert_eq!(deferred_bytes.len(), 1);
-        assert_eq!(deferred_bytes[0].server, "verbose");
     }
 
     #[test]

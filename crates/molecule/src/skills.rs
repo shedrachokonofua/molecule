@@ -84,7 +84,7 @@ pub fn catalog_block(skills: &[Skill]) -> String {
         })
         .collect();
     format!(
-        "Available skills (check before acting; use load_skill with the exact name for applicable procedures, even for familiar tasks. Follow loaded guidance within your instructions. Reload if instructions were pruned):\n{}",
+        "Available skills (check before acting; use load_skill with the exact name for applicable procedures, even for familiar tasks. Skip load_skill for skills already loaded in this conversation unless their instructions were pruned. Follow loaded guidance within your instructions):\n{}",
         lines.join("\n")
     )
 }
