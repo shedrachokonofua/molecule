@@ -784,8 +784,10 @@ pub fn run_resumed(
                 name: "load_skill".into(),
                 args_json: serde_json::json!({"name":name}).to_string(),
             };
+            let mut active_skills = crate::skills::active_skills(&history);
             let mut gate = Gate {
                 tools,
+                active_skills: &mut active_skills,
                 policy,
                 sink,
                 plan: &mut plan,
@@ -1146,11 +1148,13 @@ pub fn run_resumed(
             tool_calls: turn.tool_calls.clone(),
         });
 
+        let mut active_skills = crate::skills::active_skills(&history);
         let observations = run_calls(
             &turn.tool_calls,
             config.plan_enabled,
             &mut Gate {
                 tools,
+                active_skills: &mut active_skills,
                 policy,
                 sink,
                 plan: &mut plan,
@@ -1790,6 +1794,7 @@ fn available_tools(mut specs: Vec<String>, plan_enabled: bool) -> Vec<String> {
 /// available names, the gate and the deadline check.
 struct Gate<'a> {
     tools: &'a mut dyn ToolHost,
+    active_skills: &'a mut std::collections::HashMap<String, Option<String>>,
     policy: &'a mut dyn PolicyGate,
     sink: &'a mut dyn EventSink,
     plan: &'a mut Option<String>,
@@ -1818,9 +1823,40 @@ fn run_one(
             is_error: false,
         };
     }
+    if call.name == "load_skill"
+        && let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.args_json)
+        && let Some(name) = args["name"].as_str()
+        && let Some(rev) = gate.active_skills.get(name)
+    {
+        let mut stub = serde_json::json!({
+            "skill": name,
+            "alreadyLoaded": true,
+            "note": "Already loaded in this conversation; follow the instructions above without reloading."
+        });
+        if let Some(revision) = rev {
+            stub["revision"] = serde_json::json!(revision);
+        }
+        let text = stub.to_string();
+        emit_tool_output(gate.sink, call, &text);
+        return ToolResultData {
+            text,
+            blocks: Vec::new(),
+            is_error: false,
+        };
+    }
     let offload_dir = gate.tools.offload_dir().map(std::path::Path::to_path_buf);
     let mut res = gate.tools.invoke_rich(call);
     normalize_and_cap_tool_result(call, &mut res, offload_dir.as_deref());
+    if call.name == "load_skill"
+        && !res.is_error
+        && let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.args_json)
+        && let Some(name) = args["name"].as_str()
+        && let Ok(body) = serde_json::from_str::<serde_json::Value>(&res.text)
+        && body["skillMd"].is_string()
+    {
+        let rev = body["revision"].as_str().map(str::to_owned);
+        gate.active_skills.insert(name.to_owned(), rev);
+    }
     emit_tool_output(gate.sink, call, &res.text);
     res
 }
@@ -6983,5 +7019,110 @@ mod loop_tests {
             "scoped AGENTS.md must re-inject on post-fold read: {:?}",
             model.observations_after_fold
         );
+    }
+
+    #[test]
+    fn duplicate_load_skill_returns_already_loaded_while_present_in_history() {
+        struct SkillHost {
+            invocations: usize,
+            revision: String,
+        }
+        impl ToolHost for SkillHost {
+            fn specs(&self) -> Vec<String> {
+                vec!["load_skill".to_string()]
+            }
+            fn is_read_only(&self, _name: &str) -> bool {
+                true
+            }
+            fn invoke(&mut self, call: &ToolCall) -> Result<String, String> {
+                assert_eq!(call.name, "load_skill");
+                self.invocations += 1;
+                Ok(serde_json::json!({
+                    "origin": "local",
+                    "skill": "decisions",
+                    "revision": self.revision,
+                    "skillMd": "# Decisions\nFull skill body.",
+                })
+                .to_string())
+            }
+        }
+
+        let rev = crate::skills::revision(b"# Decisions\nFull skill body.");
+        // Turn 1: two duplicate load_skill calls in one batch.
+        // Turn 2: another repeat load_skill call in a later turn.
+        // Turn 3: final answer.
+        let turn1 = Turn {
+            text: String::new(),
+            reasoning: None,
+            tool_calls: vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "load_skill".into(),
+                    args_json: r#"{"name":"decisions"}"#.into(),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "load_skill".into(),
+                    args_json: r#"{"name":"decisions"}"#.into(),
+                },
+            ],
+        };
+        let turn2 = Turn {
+            text: String::new(),
+            reasoning: None,
+            tool_calls: vec![ToolCall {
+                id: "c3".into(),
+                name: "load_skill".into(),
+                args_json: r#"{"name":"decisions"}"#.into(),
+            }],
+        };
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn1, turn2, final_turn("ok")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut host = SkillHost {
+            invocations: 0,
+            revision: rev.clone(),
+        };
+        let mut recorder = Recorder::default();
+        let out = run(
+            "plan",
+            &RunConfig {
+                bounds: Bounds {
+                    max_turns: 10,
+                    deadline_ms: u64::MAX,
+                    context_window: 100_000,
+                    fixed_overhead_tokens: 0,
+                },
+                plan_enabled: false,
+                answer_schema: None,
+                answer_repair_attempts: None,
+                max_identical_failures: None,
+            },
+            &mut model,
+            &mut host,
+            &mut Policy { deny: None },
+            &mut recorder,
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(host.invocations, 1, "host must only load skill body once");
+        let obs: Vec<(&str, &str)> = out
+            .session
+            .history
+            .iter()
+            .filter_map(|m| match m {
+                Message::Observation {
+                    call_id, output, ..
+                } => Some((call_id.as_str(), output.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(obs.len(), 3);
+        assert!(obs[0].1.contains("Full skill body."));
+        assert!(obs[1].1.contains(r#""alreadyLoaded":true"#));
+        assert!(obs[2].1.contains(r#""alreadyLoaded":true"#));
+        assert!(obs[2].1.contains(&rev));
     }
 }

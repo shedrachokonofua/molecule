@@ -249,6 +249,48 @@ impl Catalog {
     }
 }
 
+/// Skills whose full `skillMd` body is currently present verbatim in `history`.
+///
+/// Maps skill name to its verified revision (if present). Skills whose body was
+/// pruned or replaced by an elided stub are omitted so callers know to reload.
+pub fn active_skills(
+    history: &[crate::react::Message],
+) -> std::collections::HashMap<String, Option<String>> {
+    use crate::react::Message;
+    let mut active = std::collections::HashMap::new();
+    let mut calls = std::collections::HashMap::new();
+    for message in history {
+        match message {
+            Message::Assistant { tool_calls, .. } => {
+                calls.clear();
+                for call in tool_calls.iter().filter(|c| c.name == "load_skill") {
+                    calls.insert(&call.id, call);
+                }
+            }
+            Message::Observation {
+                call_id,
+                output,
+                is_error: false,
+                ..
+            } => {
+                let Some(call) = calls.get(call_id) else {
+                    continue;
+                };
+                if let Ok(body) = serde_json::from_str::<Value>(output)
+                    && body["skillMd"].is_string()
+                    && let Ok(args) = serde_json::from_str::<Value>(&call.args_json)
+                    && let Some(name) = args["name"].as_str()
+                {
+                    let rev = body["revision"].as_str().map(str::to_owned);
+                    active.insert(name.to_owned(), rev);
+                }
+            }
+            _ => {}
+        }
+    }
+    active
+}
+
 /// Per-run state. No skill bodies or reasoning are retained here.
 #[derive(Default)]
 pub struct Routing {
@@ -264,7 +306,7 @@ impl Routing {
         decide: impl FnOnce(&str, &[Skill]) -> Option<usize>,
     ) -> Option<String> {
         use crate::react::Message;
-        let mut active = std::collections::HashSet::new();
+        let active = active_skills(history);
         let mut calls = std::collections::HashMap::new();
         let mut task = input;
         let mut progress = "";
@@ -295,17 +337,7 @@ impl Routing {
                         continue;
                     };
                     match call.name.as_str() {
-                        "load_skill" => {
-                            if !*is_error
-                                && let Ok(body) = serde_json::from_str::<Value>(output)
-                                && body["skillMd"].is_string()
-                                && let Ok(args) = serde_json::from_str::<Value>(&call.args_json)
-                                && let Some(name) = args["name"].as_str()
-                            {
-                                active.insert(name.to_owned());
-                            }
-                        }
-                        "search_skills" | "read_skill_file" => {}
+                        "load_skill" | "search_skills" | "read_skill_file" => {}
                         name if name.starts_with("mcp__") && name.ends_with("__mcp_skills") => {}
                         _ => {
                             if observations.len() == 3 {
@@ -343,7 +375,7 @@ impl Routing {
             .entries
             .iter()
             .filter(|(s, _)| {
-                s.name.len() <= 128 && counts[&s.name] == 1 && !active.contains(&s.name)
+                s.name.len() <= 128 && counts[&s.name] == 1 && !active.contains_key(&s.name)
             })
             .map(|(s, _)| Skill {
                 name: s.name.clone(),

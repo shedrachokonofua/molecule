@@ -486,7 +486,7 @@ fn recent_skills(history: &[Message], before: usize, window: u32) -> Vec<SkillHi
                     .and_then(|s| s.strip_prefix(SKILL_RELOAD))
                     && let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(raw)
                 {
-                    for item in items.into_iter().rev().take(4).rev() {
+                    for item in items.into_iter().rev().take(8).rev() {
                         // Accept name-only hints from older sessions too.
                         let Some(name) = item
                             .as_str()
@@ -530,14 +530,21 @@ fn recent_skills(history: &[Message], before: usize, window: u32) -> Vec<SkillHi
                 let Some(name) = args["name"].as_str().filter(|n| n.len() <= 128) else {
                     continue;
                 };
-                recent.retain(|s| s.reference.name != name);
-                if idx >= before {
-                    continue;
-                }
                 let payload = serde_json::from_str::<serde_json::Value>(
                     output.strip_prefix(SKILL_STUB).unwrap_or(output),
                 )
                 .unwrap_or_default();
+                if payload["alreadyLoaded"].as_bool() == Some(true) {
+                    if let Some(pos) = recent.iter().position(|s| s.reference.name == name) {
+                        let existing = recent.remove(pos);
+                        recent.push(existing);
+                    }
+                    continue;
+                }
+                recent.retain(|s| s.reference.name != name);
+                if idx >= before {
+                    continue;
+                }
                 let revision = payload["revision"]
                     .as_str()
                     .filter(|s| valid_revision(s))
@@ -553,7 +560,7 @@ fn recent_skills(history: &[Message], before: usize, window: u32) -> Vec<SkillHi
             _ => {}
         }
     }
-    recent.drain(..recent.len().saturating_sub(4));
+    recent.drain(..recent.len().saturating_sub(8));
     // At most 10% of estimated context bytes, with an absolute ceiling.
     let mut remaining = ((window as usize / 10) * 4).min(32768);
     for skill in recent.iter_mut().rev() {
@@ -1116,6 +1123,44 @@ mod tests {
         };
         assert!(
             note.contains(&revision) && note.contains("team/testing") && !note.contains("private")
+        );
+    }
+
+    #[test]
+    fn already_loaded_stub_preserves_earlier_skill_body_on_fold() {
+        let revision = crate::skills::revision(b"body");
+        let mut first_call = assistant("load-1");
+        if let Message::Assistant { tool_calls, .. } = &mut first_call {
+            tool_calls[0].name = "load_skill".into();
+            tool_calls[0].args_json = r#"{"name":"decisions"}"#.into();
+        }
+        let mut repeat_call = assistant("load-2");
+        if let Message::Assistant { tool_calls, .. } = &mut repeat_call {
+            tool_calls[0].name = "load_skill".into();
+            tool_calls[0].args_json = r#"{"name":"decisions"}"#.into();
+        }
+        let body = serde_json::json!({"revision": revision, "skillMd": "rules"}).to_string();
+        let stub =
+            serde_json::json!({"skill": "decisions", "revision": revision, "alreadyLoaded": true})
+                .to_string();
+        let mut history = vec![
+            Message::User("task".into()),
+            first_call,
+            observation("load-1", &body),
+        ];
+        for i in 0..MIN_RECENT_TURNS {
+            history.push(assistant(&format!("m{i}")));
+            history.push(observation(&format!("m{i}"), "ok"));
+        }
+        history.push(repeat_call);
+        history.push(observation("load-2", &stub));
+
+        let folded = fold_middle(&history, "summary", 2000);
+        assert!(
+            folded
+                .iter()
+                .any(|m| matches!(m, Message::Observation { call_id, output, .. } if call_id == "load-1" && output.contains("rules"))),
+            "earlier full skill body must survive folding even when a later alreadyLoaded stub sits in the recent tail"
         );
     }
 
