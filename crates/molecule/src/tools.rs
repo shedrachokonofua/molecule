@@ -154,15 +154,52 @@ pub(crate) fn sanitize_handle_id(call_id: &str) -> String {
     out
 }
 
+const UNTRUSTED_OPEN_PREFIX: &str = "<untrusted_tool_result";
+const UNTRUSTED_CLOSE_TAG: &str = "</untrusted_tool_result>";
+
+/// Splits a single outer `<untrusted_tool_result ...>...</untrusted_tool_result>`
+/// wrapper into `(open_prefix, inner, close_suffix)` so structured JSON inside
+/// fenced MCP/Code Mode tool results can still be compacted and shrunk in place
+/// while preserving the exact security fence.
+fn peel_untrusted_fence(s: &str) -> (&str, &str, &str) {
+    if !s.starts_with(UNTRUSTED_OPEN_PREFIX) || !s.ends_with(UNTRUSTED_CLOSE_TAG) {
+        return ("", s, "");
+    }
+    let Some(open_end) = s.find('>') else {
+        return ("", s, "");
+    };
+    let close_start = s.len() - UNTRUSTED_CLOSE_TAG.len();
+    if open_end >= close_start {
+        return ("", s, "");
+    }
+    let body = &s[open_end + 1..close_start];
+    if body.contains(UNTRUSTED_CLOSE_TAG) {
+        return ("", s, "");
+    }
+    let (open_prefix, rest) = if let Some(after_nl) = body.strip_prefix('\n') {
+        (&s[..open_end + 2], after_nl)
+    } else {
+        (&s[..open_end + 1], body)
+    };
+    let (inner, close_suffix) = if let Some(before_nl) = rest.strip_suffix('\n') {
+        (before_nl, &s[close_start - 1..])
+    } else {
+        (rest, &s[close_start..])
+    };
+    (open_prefix, inner, close_suffix)
+}
+
 /// Bounds a tool result for the transcript. When `offload_dir` is `Some` and
 /// `text` exceeds [`RESULT_CAP_CHARS`], the full output is written losslessly to
 /// `<offload_dir>/<call_id>.txt`.
 ///
-/// Structured JSON objects and arrays are compacted first (fitting losslessly
-/// when pretty-printing alone pushed them over the cap) and otherwise shrunk
-/// structurally in place via [`crate::json_truncate::shrink_json_value`] so the
-/// inline observation remains valid JSON of the same shape plus the offload
-/// handle. Unstructured text keeps head + tail plus the file handle.
+/// Structured JSON objects and arrays (including payloads wrapped in a single
+/// `<untrusted_tool_result ...>...</untrusted_tool_result>` fence) are compacted
+/// first (fitting losslessly when pretty-printing alone pushed them over the
+/// cap) and otherwise shrunk structurally in place via
+/// [`crate::json_truncate::shrink_json_value`] so the inline observation remains
+/// valid JSON of the same shape plus the offload handle. Unstructured text keeps
+/// head + tail plus the file handle.
 pub fn cap_result_with_offload(text: &str, call_id: &str, offload_dir: Option<&Path>) -> String {
     let total = text.chars().count();
     if total <= RESULT_CAP_CHARS {
@@ -177,15 +214,18 @@ pub fn cap_result_with_offload(text: &str, call_id: &str, offload_dir: Option<&P
     });
 
     let trimmed = text.trim();
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+    let (open_fence, inner_raw, close_fence) = peel_untrusted_fence(trimmed);
+    let inner = inner_raw.trim();
+    if (inner.starts_with('{') || inner.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(inner)
         && (val.is_object() || val.is_array())
     {
+        let fence_chars = open_fence.chars().count() + close_fence.chars().count();
         if let Ok(compact) = serde_json::to_string(&val)
-            && compact.chars().count() <= RESULT_CAP_CHARS
+            && compact.chars().count() + fence_chars <= RESULT_CAP_CHARS
         {
             // Removing pretty-print whitespace alone fit losslessly under the cap.
-            return compact;
+            return format!("{open_fence}{compact}{close_fence}");
         }
         let note = match &saved_path {
             Some(path) => format!(
@@ -200,10 +240,10 @@ pub fn cap_result_with_offload(text: &str, call_id: &str, offload_dir: Option<&P
             text.len()
         );
         let budget = RESULT_CAP_CHARS
-            .saturating_sub(footer.chars().count())
+            .saturating_sub(fence_chars + footer.chars().count())
             .max(2);
         let (shrunk_json, _) = crate::json_truncate::shrink_json_value(val, budget);
-        return format!("{shrunk_json}{footer}");
+        return format!("{open_fence}{shrunk_json}{footer}{close_fence}");
     }
 
     let head_end = text
@@ -2711,6 +2751,50 @@ mod builtin_dispatch_tests {
         );
         assert_eq!(
             std::fs::read_to_string(offload.join("json_42.txt")).unwrap(),
+            raw
+        );
+    }
+
+    #[test]
+    fn test_cap_result_with_offload_structurally_shrinks_fenced_untrusted_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let offload = dir.path().join("outputs");
+        let payload = serde_json::json!({
+            "feed": "recent",
+            "cards": (0..220).map(|i| serde_json::json!({
+                "key": format!("card-{i}"),
+                "body": "y".repeat(180)
+            })).collect::<Vec<_>>()
+        });
+        let raw = format!(
+            "<untrusted_tool_result source=\"mcp__home__feed_recent\">\n{}\n</untrusted_tool_result>",
+            serde_json::to_string(&payload).unwrap()
+        );
+        assert!(raw.chars().count() > RESULT_CAP_CHARS);
+        let capped = cap_result_with_offload(&raw, "fenced-1", Some(&offload));
+        assert!(capped.chars().count() <= RESULT_CAP_CHARS);
+        assert!(capped.starts_with("<untrusted_tool_result source=\"mcp__home__feed_recent\">\n"));
+        assert!(capped.ends_with("\n</untrusted_tool_result>"));
+        let (_, inner, _) = peel_untrusted_fence(&capped);
+        let (json_part, footer) = inner
+            .split_once("\n\n[... JSON structurally truncated")
+            .expect("fenced JSON must use structural truncation");
+        assert!(footer.contains("fenced-1.txt"), "{footer}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(json_part).expect("fenced inline JSON must remain valid");
+        assert_eq!(parsed["feed"], "recent");
+        assert!(
+            parsed["cards"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains(crate::json_truncate::TRUNCATION_MARKER)
+        );
+        assert_eq!(
+            std::fs::read_to_string(offload.join("fenced-1.txt")).unwrap(),
             raw
         );
     }

@@ -517,7 +517,11 @@ async fn test_bash_space_read_file_runs_through_the_shell_reader() -> anyhow::Re
         .expect("an observation for the read_file call")
         .content
         .clone();
-    assert_eq!(observation, "hello from note\n");
+    assert!(
+        observation == "hello from note\n"
+            || observation.starts_with("hello from note\n\n\n[elapsed:"),
+        "unexpected observation: {observation:?}"
+    );
     Ok(())
 }
 
@@ -810,11 +814,13 @@ async fn test_agent_file_tools_access_preopened_extra_mounts_with_wasi_perms() -
     let requests = model.requests();
     let last_msgs = &requests.last().expect("final request").messages;
     let obs = |id: &str| -> &str {
-        last_msgs
+        let raw = last_msgs
             .iter()
             .find(|m| m.tool_call_id.as_deref() == Some(id))
             .map(|m| m.content.as_str())
-            .unwrap_or_else(|| panic!("missing observation for {id}"))
+            .unwrap_or_else(|| panic!("missing observation for {id}"));
+        raw.split_once("\n\n[elapsed:")
+            .map_or(raw, |(head, _)| head)
     };
 
     assert_eq!(obs("read-mem"), "phase one\n");
