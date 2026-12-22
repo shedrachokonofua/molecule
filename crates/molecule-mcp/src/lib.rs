@@ -19,15 +19,16 @@ pub use client::{
     CallInterceptor, CodeModeContext, CommandMcpTools, ElicitationCallback, GrantedTool,
     MCP_BATCH_GLOBAL_CONCURRENCY, MCP_BATCH_PER_SERVER_CONCURRENCY, MCP_CALL_TIMEOUT,
     MCP_CLIENT_IDLE, MCP_DIRECT_MAX, MCP_DIRECT_SERVER_MAX, MCP_LIST_TIMEOUT, MCP_PREFIX,
-    MCP_SEARCH_DESC_MAX_CHARS, MCP_SEARCH_MAX, MCP_SEARCH_MAX_LIMIT, McpCredential,
-    McpServerConfig, McpToolProvider, MetaToolNames, ProgressCallback, ProgressEvent, ServerSource,
-    SharedMcpTools, StaticServerSource, search_tools, search_tools_with_limit, split_mcp_name,
-    unwrap_call_tool,
+    MCP_SEARCH_DESC_MAX_CHARS, MCP_SEARCH_MAX, MCP_SEARCH_MAX_LIMIT, MCP_TOOLS_SEARCH_TIMEOUT,
+    McpCredential, McpServerConfig, McpToolProvider, MetaToolNames, ProgressCallback,
+    ProgressEvent, ServerSource, SharedMcpTools, StaticServerSource, search_tools,
+    search_tools_with_limit, split_mcp_name, unwrap_call_tool,
 };
 pub use ext::{
     EVENTS_EXTENSION_ID, EventChannel, EventsListResult, EventsPollResult, MAX_BUFFERED_EVENTS,
     McpEvent, McpEventHub, PendingElicitation, PendingMrtr, TASKS_EXTENSION_ID,
-    build_elicitation_response, glob_matches, materialize_mcp_skill, rmcp_result_to_tool_output,
+    TOOLS_SEARCH_EXTENSION_ID, ToolSearchHit, ToolsSearchResult, build_elicitation_response,
+    glob_matches, materialize_mcp_skill, rmcp_result_to_tool_output,
 };
 pub use schema::{
     format_compact_inventory_sig, format_param_docs, format_ts_signature, schema_to_ts,

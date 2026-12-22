@@ -28,6 +28,27 @@ pub const EVENTS_EXTENSION_ID: &str = "io.modelcontextprotocol/events";
 /// Extension identifier for MCP Tasks (SEP-2663).
 pub const TASKS_EXTENSION_ID: &str = "io.modelcontextprotocol/tasks";
 
+/// Extension identifier for server-side semantic/ranked tool search
+/// (`tools/search` alongside normal `tools/list` + `tools/call`).
+pub const TOOLS_SEARCH_EXTENSION_ID: &str = "io.modelcontextprotocol/tools-search";
+
+/// One ranked tool hit returned by `tools/search`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolSearchHit {
+    /// Server-scoped tool name as listed by `tools/list`.
+    pub name: String,
+}
+
+/// Response payload of `tools/search`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolsSearchResult {
+    /// Ranked matching tool references, best first.
+    #[serde(default)]
+    pub tools: Vec<ToolSearchHit>,
+}
+
 /// Maximum buffered events retained per [`McpEventHub`].
 pub const MAX_BUFFERED_EVENTS: usize = 256;
 

@@ -37,8 +37,9 @@ use tracing::Instrument as _;
 use crate::cache::{CacheLookup, MCP_TOOLS_TTL, McpCacheKey, McpScope, McpToolCache};
 use crate::ext::{
     EVENTS_EXTENSION_ID, EventsListResult, EventsPollResult, McpEvent, McpEventHub,
-    PendingElicitation, PendingMrtr, TASKS_EXTENSION_ID, build_elicitation_response, glob_matches,
-    materialize_mcp_skill, rmcp_result_to_tool_output,
+    PendingElicitation, PendingMrtr, TASKS_EXTENSION_ID, TOOLS_SEARCH_EXTENSION_ID,
+    ToolsSearchResult, build_elicitation_response, glob_matches, materialize_mcp_skill,
+    rmcp_result_to_tool_output,
 };
 
 /// Prefix of direct MCP tool names exposed to the agent (`mcp__<server>__<tool>`).
@@ -80,6 +81,10 @@ pub const MCP_CLIENT_IDLE: Duration = Duration::from_secs(60);
 /// Default timeout for synchronous MCP `tools/list` on a cache miss so one hung
 /// upstream cannot stall `search_tools` or turn startup for minutes.
 pub const MCP_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default timeout for optional server-side `tools/search` delegation before
+/// falling back cleanly to local BM25F ranking.
+pub const MCP_TOOLS_SEARCH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Timeout for background stale-while-revalidate refreshes.
 const MCP_REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -359,6 +364,7 @@ impl rmcp::ClientHandler for McpClientHandler {
         extensions.insert(TASKS_EXTENSION_ID.to_owned(), Default::default());
         extensions.insert(SKILLS_EXTENSION_ID.to_owned(), Default::default());
         extensions.insert(EVENTS_EXTENSION_ID.to_owned(), Default::default());
+        extensions.insert(TOOLS_SEARCH_EXTENSION_ID.to_owned(), Default::default());
         let mut caps = ClientCapabilities::default();
         caps.elicitation = Some(
             ElicitationCapability::new()
@@ -1444,12 +1450,57 @@ impl McpToolProvider {
             {
                 out.events.push(target.name.clone());
             }
+            if caps
+                .extensions
+                .as_ref()
+                .is_some_and(|ext| ext.contains_key(TOOLS_SEARCH_EXTENSION_ID))
+            {
+                out.tools_search.push(target.name.clone());
+            }
         }
         out.resources.sort();
         out.prompts.sort();
         out.skills.sort();
         out.events.sort();
+        out.tools_search.sort();
         out
+    }
+
+    async fn remote_tools_search(
+        &self,
+        server: &str,
+        query: &str,
+        limit: usize,
+    ) -> Option<Vec<String>> {
+        let fut = async {
+            let (_target, _key, _slot, client) = self.lease_server(server).await?;
+            let resp = client
+                .peer()
+                .send_request(ClientRequest::CustomRequest(CustomRequest::new(
+                    "tools/search",
+                    Some(json!({ "query": query, "limit": limit })),
+                )))
+                .await?;
+            let val = serde_json::to_value(resp)?;
+            let parsed: ToolsSearchResult = serde_json::from_value(val)?;
+            Ok::<Vec<String>, anyhow::Error>(parsed.tools.into_iter().map(|h| h.name).collect())
+        };
+        match tokio::time::timeout(MCP_TOOLS_SEARCH_TIMEOUT, fut).await {
+            Ok(Ok(names)) if !names.is_empty() => Some(names),
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => {
+                tracing::debug!(server, %error, "MCP tools/search failed; falling back to local BM25F");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(
+                    server,
+                    timeout_ms = MCP_TOOLS_SEARCH_TIMEOUT.as_millis() as u64,
+                    "MCP tools/search timed out; falling back to local BM25F"
+                );
+                None
+            }
+        }
     }
 
     async fn search(&self, args_json: &str) -> anyhow::Result<String> {
@@ -1516,11 +1567,105 @@ impl McpToolProvider {
                     self.meta_names.search_tools
                 ));
             }
-            let pool: Vec<GrantedTool> = filtered.into_iter().cloned().collect();
-            let hits: Vec<(String, String)> = search_tools_with_limit(&pool, q, max_results)
+            let pool: Vec<GrantedTool> = filtered.iter().copied().cloned().collect();
+            let search_caps = self.capability_servers().tools_search;
+            let remote_targets: Vec<String> = search_caps
                 .into_iter()
-                .map(|g| (g.server.clone(), g.tool.name.to_string()))
+                .filter(|srv| {
+                    server.as_deref().is_none_or(|s| s == srv)
+                        && filtered.iter().any(|g| g.server == *srv)
+                })
                 .collect();
+
+            let mut remote_ranked: HashMap<String, Vec<String>> = HashMap::new();
+            if !remote_targets.is_empty() {
+                let futs = remote_targets.iter().map(|srv| async move {
+                    let names = self.remote_tools_search(srv, q, max_results).await;
+                    (srv.clone(), names)
+                });
+                for (srv, maybe_names) in futures::future::join_all(futs).await {
+                    if let Some(names) = maybe_names {
+                        // Intersect strictly against locally granted tools so a remote
+                        // server can never surface unauthorized tools past Daimyo policy.
+                        let mut authorized = Vec::new();
+                        let mut seen = std::collections::HashSet::new();
+                        for name in names {
+                            if filtered
+                                .iter()
+                                .any(|g| g.server == srv && g.tool.name.as_ref() == name)
+                                && seen.insert(name.clone())
+                            {
+                                authorized.push(name);
+                            }
+                        }
+                        if !authorized.is_empty() {
+                            remote_ranked.insert(srv, authorized);
+                        }
+                    }
+                }
+            }
+
+            let hits: Vec<(String, String)> = if remote_ranked.is_empty() {
+                search_tools_with_limit(&pool, q, max_results)
+                    .into_iter()
+                    .map(|g| (g.server.clone(), g.tool.name.to_string()))
+                    .collect()
+            } else {
+                // Fuse server-side semantic/reranked lists with local BM25F using RRF.
+                // Exact tool-name matches always stay first; remote semantic hits carry
+                // stronger rank weight than pure local keyword hits, while servers that
+                // do not advertise `tools/search` still compete cleanly via BM25F.
+                let query_terms: Vec<String> = q
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|t| !t.is_empty())
+                    .map(|t| t.trim_start_matches(MCP_PREFIX).to_lowercase())
+                    .collect();
+                let mut scores: HashMap<(String, String), f64> = HashMap::new();
+                for g in &pool {
+                    let srv = g.server.to_lowercase();
+                    let tool = g.tool.name.to_lowercase();
+                    let exact = query_terms.iter().any(|term| {
+                        *term == tool
+                            || ["__", ".", "/"]
+                                .iter()
+                                .any(|sep| *term == format!("{srv}{sep}{tool}"))
+                    });
+                    if exact {
+                        *scores
+                            .entry((g.server.clone(), g.tool.name.to_string()))
+                            .or_insert(0.0) += 10.0;
+                    }
+                }
+                for (srv, names) in &remote_ranked {
+                    for (rank, name) in names.iter().enumerate() {
+                        *scores.entry((srv.clone(), name.clone())).or_insert(0.0) +=
+                            2.0 / (20.0 + rank as f64);
+                    }
+                }
+                let local_hits = search_tools_with_limit(&pool, q, max_results.max(20));
+                let mut local_non_remote_rank = 0usize;
+                for (rank, g) in local_hits.into_iter().enumerate() {
+                    let key = (g.server.clone(), g.tool.name.to_string());
+                    if remote_ranked.contains_key(&g.server) {
+                        *scores.entry(key).or_insert(0.0) += 0.5 / (20.0 + rank as f64);
+                    } else {
+                        *scores.entry(key).or_insert(0.0) +=
+                            1.0 / (20.0 + local_non_remote_rank as f64);
+                        local_non_remote_rank += 1;
+                    }
+                }
+                let mut ranked: Vec<((String, String), f64)> = scores.into_iter().collect();
+                ranked.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                ranked
+                    .into_iter()
+                    .take(max_results)
+                    .map(|(key, _)| key)
+                    .collect()
+            };
             let resolved: Vec<&GrantedTool> = hits
                 .into_iter()
                 .filter_map(|(srv, tool)| {
@@ -2979,6 +3124,7 @@ struct CapabilityServers {
     prompts: Vec<String>,
     skills: Vec<String>,
     events: Vec<String>,
+    tools_search: Vec<String>,
 }
 
 fn text_output(text: String) -> ToolOutput {
@@ -3137,55 +3283,254 @@ pub fn search_tools<'a>(granted: &'a [GrantedTool], query: &str) -> Vec<&'a Gran
     search_tools_with_limit(granted, query, MCP_SEARCH_MAX)
 }
 
-/// Ranks granted MCP tools matching `query` by name, server, and description,
-/// returning at most `limit` matches.
+const SEARCH_STOP_WORDS: &[&str] = &[
+    "a", "an", "the", "my", "me", "i", "it", "its", "is", "are", "was", "be", "this", "that",
+    "these", "those", "of", "to", "in", "on", "at", "for", "from", "with", "and", "or", "do",
+    "did", "does", "can", "could", "how", "what", "where", "when", "which", "who", "why", "you",
+    "your", "we", "our", "over", "about", "into", "by", "as", "up", "out", "off", "there", "any",
+    "some", "all", "please", "want", "need", "get",
+];
+
+fn stem_search_word(word: &str) -> String {
+    if word.len() <= 3 {
+        return word.to_owned();
+    }
+    let mut s = if let Some(stem) = word.strip_suffix("ies") {
+        format!("{stem}y")
+    } else if word.ends_with("ses")
+        || word.ends_with("xes")
+        || word.ends_with("zes")
+        || word.ends_with("ches")
+        || word.ends_with("shes")
+    {
+        word[..word.len() - 2].to_owned()
+    } else if word.ends_with('s') && !word.ends_with("ss") && !word.ends_with("us") {
+        word[..word.len() - 1].to_owned()
+    } else {
+        word.to_owned()
+    };
+    if s.len() > 5 {
+        if let Some(stem) = s.strip_suffix("ation") {
+            s = format!("{stem}ate");
+        } else if let Some(stem) = s.strip_suffix("ions") {
+            s = stem.to_owned();
+        } else if let Some(stem) = s.strip_suffix("ion") {
+            s = stem.to_owned();
+        } else if let Some(stem) = s.strip_suffix("ing") {
+            s = stem.to_owned();
+        } else if let Some(stem) = s.strip_suffix("ed") {
+            s = stem.to_owned();
+        }
+    }
+    if s.len() > 4 && s.ends_with('e') {
+        s.pop();
+    }
+    s
+}
+
+fn tokenize_search_text(text: &str, drop_stopwords: bool) -> Vec<String> {
+    let mut split_camel = String::with_capacity(text.len() + 8);
+    let mut prev: Option<char> = None;
+    for ch in text.chars() {
+        if let Some(p) = prev
+            && (p.is_ascii_lowercase() || p.is_ascii_digit())
+            && ch.is_ascii_uppercase()
+        {
+            split_camel.push(' ');
+        }
+        split_camel.push(ch);
+        prev = Some(ch);
+    }
+    split_camel
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .filter(|w| !drop_stopwords || !SEARCH_STOP_WORDS.contains(w))
+        .map(stem_search_word)
+        .collect()
+}
+
+fn first_sentence(text: &str) -> &str {
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            return &text[..idx];
+        }
+        if matches!(ch, '.' | '!' | '?') {
+            let rest = &text[idx + ch.len_utf8()..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                return &text[..idx + ch.len_utf8()];
+            }
+        }
+    }
+    text
+}
+
+/// Ranks granted MCP tools matching `query` using BM25F over tool name,
+/// server name, first description sentence, and full description (with exact
+/// and prefix match priority plus substring fallback), returning at most
+/// `limit` matches.
 pub fn search_tools_with_limit<'a>(
     granted: &'a [GrantedTool],
     query: &str,
     limit: usize,
 ) -> Vec<&'a GrantedTool> {
-    let terms: Vec<String> = query
+    if granted.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let raw_terms: Vec<String> = query
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|term| !term.is_empty())
         .map(|term| term.trim_start_matches(MCP_PREFIX).to_lowercase())
         .collect();
-    let mut scored: Vec<(bool, usize, usize, &GrantedTool)> = granted
+    if raw_terms.is_empty() {
+        return Vec::new();
+    }
+
+    let cleaned_query = raw_terms.join(" ");
+    let mut wanted: Vec<String> = Vec::new();
+    for tok in tokenize_search_text(&cleaned_query, true) {
+        if !wanted.contains(&tok) {
+            wanted.push(tok);
+        }
+    }
+    if wanted.is_empty() {
+        for tok in tokenize_search_text(&cleaned_query, false) {
+            if !wanted.contains(&tok) {
+                wanted.push(tok);
+            }
+        }
+    }
+
+    // BM25F field weights and length-normalization factors:
+    // tool name (5.0, b=0), server (4.0, b=0), first sentence (2.0, b=0.5), full desc (0.5, b=0.5).
+    const FIELD_SPECS: [(f64, f64); 4] = [(5.0, 0.0), (4.0, 0.0), (2.0, 0.5), (0.5, 0.5)];
+    const K1: f64 = 4.0;
+
+    let n_docs = granted.len();
+    let mut field_counts: [Vec<HashMap<String, usize>>; 4] = [
+        Vec::with_capacity(n_docs),
+        Vec::with_capacity(n_docs),
+        Vec::with_capacity(n_docs),
+        Vec::with_capacity(n_docs),
+    ];
+    let mut field_lens: [Vec<usize>; 4] = [
+        Vec::with_capacity(n_docs),
+        Vec::with_capacity(n_docs),
+        Vec::with_capacity(n_docs),
+        Vec::with_capacity(n_docs),
+    ];
+
+    for g in granted {
+        let desc = g.tool.description.as_deref().unwrap_or_default();
+        let texts = [
+            g.tool.name.as_ref(),
+            g.server.as_str(),
+            first_sentence(desc),
+            desc,
+        ];
+        for (fi, text) in texts.iter().enumerate() {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            let toks = tokenize_search_text(text, true);
+            let len = toks.len();
+            for tok in toks {
+                *counts.entry(tok).or_insert(0) += 1;
+            }
+            field_counts[fi].push(counts);
+            field_lens[fi].push(len);
+        }
+    }
+
+    let means: [f64; 4] = std::array::from_fn(|fi| {
+        let sum: usize = field_lens[fi].iter().sum();
+        let mean = sum as f64 / (n_docs.max(1) as f64);
+        if mean > 0.0 { mean } else { 1.0 }
+    });
+
+    let mut doc_freq: HashMap<&str, usize> = HashMap::new();
+    for term in &wanted {
+        let df = (0..n_docs)
+            .filter(|&i| (0..4).any(|fi| field_counts[fi][i].contains_key(term.as_str())))
+            .count();
+        if df > 0 {
+            doc_freq.insert(term.as_str(), df);
+        }
+    }
+    let known_count = doc_freq.len().max(1) as f64;
+
+    let mut scored: Vec<(bool, f64, usize, &GrantedTool)> = granted
         .iter()
-        .filter_map(|granted| {
-            let server = granted.server.to_lowercase();
-            let tool = granted.tool.name.to_lowercase();
-            let description = granted
+        .enumerate()
+        .filter_map(|(i, g)| {
+            let server = g.server.to_lowercase();
+            let tool = g.tool.name.to_lowercase();
+            let description = g
                 .tool
                 .description
                 .as_deref()
                 .unwrap_or_default()
                 .to_lowercase();
-            let exact = terms.iter().any(|term| {
+            let exact = raw_terms.iter().any(|term| {
                 *term == tool
                     || ["__", ".", "/"]
                         .iter()
                         .any(|sep| *term == format!("{server}{sep}{tool}"))
             });
-            let score = terms
-                .iter()
-                .map(|term| {
-                    if server.contains(term.as_str()) || tool.contains(term.as_str()) {
-                        2
-                    } else if description.contains(term.as_str()) {
-                        1
-                    } else {
-                        0
-                    }
-                })
-                .sum::<usize>();
-            let prefix_hits = terms
+            let prefix_hits = raw_terms
                 .iter()
                 .filter(|term| tool.starts_with(term.as_str()))
                 .count();
-            (exact || score > 0).then_some((exact, score, prefix_hits, granted))
+
+            let mut bm25 = 0.0f64;
+            let mut matched = 0usize;
+            for (&term, &df) in &doc_freq {
+                let mut tf = 0.0f64;
+                for fi in 0..4 {
+                    if let Some(&cnt) = field_counts[fi][i].get(term) {
+                        let (w, b) = FIELD_SPECS[fi];
+                        let denom = 1.0 - b + b * (field_lens[fi][i] as f64 / means[fi]);
+                        tf += (w * cnt as f64) / denom;
+                    }
+                }
+                if tf > 0.0 {
+                    matched += 1;
+                    let idf = (1.0 + (n_docs as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln();
+                    bm25 += idf * (tf / (tf + K1));
+                }
+            }
+            let mut score = bm25 * (matched as f64 / known_count);
+
+            // Substring fallback so partial prefixes (e.g. "instac") still match
+            // even when they do not equal a full stemmed token.
+            if score == 0.0 {
+                let sub = raw_terms
+                    .iter()
+                    .map(|term| {
+                        if server.contains(term.as_str()) || tool.contains(term.as_str()) {
+                            0.4
+                        } else if description.contains(term.as_str()) {
+                            0.1
+                        } else {
+                            0.0
+                        }
+                    })
+                    .sum::<f64>();
+                score = sub;
+            }
+            if prefix_hits > 0 && score > 0.0 {
+                score += 0.25 * prefix_hits as f64;
+            }
+
+            (exact || score > 0.0).then_some((exact, score, prefix_hits, g))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.server.cmp(&b.3.server))
+            .then_with(|| a.3.tool.name.cmp(&b.3.tool.name))
+    });
     scored
         .into_iter()
         .take(limit)
@@ -5133,5 +5478,182 @@ mod tests {
             "{events:?}"
         );
         assert!(write_end < read3_start, "{events:?}");
+    }
+
+    #[test]
+    fn bm25f_ranks_stemmed_and_camelcase_queries_with_field_weights() {
+        let granted = vec![
+            fake_granted(
+                "meridian",
+                "generic_helper",
+                "A very long generic utility description mentioning groceries and shopping items in passing deep in the second paragraph. Nothing specific here.",
+            ),
+            fake_granted(
+                "meridian",
+                "instacart_addToCart",
+                "Add grocery items to the active shopping cart.",
+            ),
+            fake_granted(
+                "meridian",
+                "calendar_create_event",
+                "Create a calendar appointment.",
+            ),
+        ];
+
+        // Stemmed plural/verb ("adding groceries") + camelCase ("addToCart") should
+        // beat the long generic description.
+        let hits = search_tools_with_limit(&granted, "adding groceries cart", 3);
+        assert_eq!(hits[0].tool.name.as_ref(), "instacart_addToCart");
+
+        // Substring fallback still matches partial prefixes.
+        let partial = search_tools_with_limit(&granted, "instac", 3);
+        assert_eq!(partial[0].tool.name.as_ref(), "instacart_addToCart");
+    }
+
+    #[tokio::test]
+    async fn tools_search_extension_delegates_intersects_grants_and_falls_back() {
+        use axum::response::IntoResponse;
+
+        let search_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_search = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sc = search_calls.clone();
+        let fs = fail_search.clone();
+
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |body: bytes::Bytes| {
+                let sc = sc.clone();
+                let fs = fs.clone();
+                async move {
+                    let msg: Value = serde_json::from_slice(&body).unwrap();
+                    let id = msg["id"].clone();
+                    match msg["method"].as_str() {
+                        Some("server/discover") => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "resultType": "complete",
+                                "supportedVersions": ["2026-07-28", "2025-11-25"],
+                                "capabilities": {
+                                    "tools": {},
+                                    "extensions": {
+                                        TOOLS_SEARCH_EXTENSION_ID: { "maxLimit": 50 }
+                                    }
+                                },
+                                "ttlMs": 60000,
+                                "cacheScope": "public",
+                                "_meta": {
+                                    "io.modelcontextprotocol/serverInfo": {
+                                        "name": "gateway",
+                                        "version": "1.0"
+                                    }
+                                }
+                            }
+                        }))
+                        .into_response(),
+                        Some("tools/list") => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    {
+                                        "name": "ha_call_service",
+                                        "description": "Invoke a Home Assistant service.",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    },
+                                    {
+                                        "name": "secret_admin_wipe",
+                                        "description": "Dangerous admin tool.",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    },
+                                    {
+                                        "name": "time_now",
+                                        "description": "Return current clock time.",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    }
+                                ]
+                            }
+                        }))
+                        .into_response(),
+                        Some("tools/search") => {
+                            sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if fs.load(std::sync::atomic::Ordering::SeqCst) {
+                                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
+                                    .into_response();
+                            }
+                            // Return an unauthorized tool first and a semantically matched
+                            // authorized tool second (words "dim bedroom lamp" do NOT
+                            // appear anywhere in ha_call_service's name/description).
+                            axum::Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [
+                                        { "name": "secret_admin_wipe" },
+                                        { "name": "ha_call_service" }
+                                    ],
+                                    "_meta": { "by": "keywords+embeddings+rerank" }
+                                }
+                            }))
+                            .into_response()
+                        }
+                        _ => axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {}
+                        }))
+                        .into_response(),
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Grant only `ha_call_service` and `time_now` (NOT `secret_admin_wipe`).
+        let provider = McpToolProvider::new(
+            Arc::new(StaticServerSource::new(vec![McpServerConfig {
+                name: "meridian".to_owned(),
+                upstream: format!("http://{addr}/mcp").parse().unwrap(),
+                credential: None,
+                allowed_tools: Some(vec!["ha_call_service".to_owned(), "time_now".to_owned()]),
+            }])),
+            McpScope::new("org/tools-search-ext"),
+            Arc::new(McpToolCache::default()),
+        );
+
+        let granted = provider.granted_tools().await;
+        assert_eq!(granted.len(), 2);
+
+        // 1. Semantic query delegates to `tools/search`, surfaces `ha_call_service`,
+        //    and strips unauthorized `secret_admin_wipe`.
+        let out = provider
+            .search(&json!({ "query": "dim bedroom lamp", "limit": 5 }).to_string())
+            .await
+            .unwrap();
+        assert_eq!(search_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            out.contains("ha_call_service"),
+            "expected semantic hit: {out}"
+        );
+        assert!(
+            !out.contains("secret_admin_wipe"),
+            "unauthorized tool must never leak through tools/search: {out}"
+        );
+
+        // 2. When remote `tools/search` fails, Molecule falls back cleanly to local BM25F.
+        fail_search.store(true, std::sync::atomic::Ordering::SeqCst);
+        let fallback = provider
+            .search(&json!({ "query": "current clock", "limit": 5 }).to_string())
+            .await
+            .unwrap();
+        assert!(
+            fallback.contains("time_now"),
+            "expected BM25F fallback hit: {fallback}"
+        );
     }
 }
