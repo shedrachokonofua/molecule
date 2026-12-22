@@ -428,13 +428,16 @@ fn host(model: ScriptedModel, remote: Option<Arc<LocalRemoteWorkspace>>) -> Host
 
 /// The observation the model saw for `call_id`.
 fn observation(model: &ScriptedModel, call_id: &str) -> String {
-    model
+    let raw = model
         .requests()
         .iter()
         .flat_map(|r| r.messages.iter())
         .find(|m| m.tool_call_id.as_deref() == Some(call_id))
         .map(|m| m.content.clone())
-        .unwrap_or_else(|| panic!("no observation for {call_id}"))
+        .unwrap_or_else(|| panic!("no observation for {call_id}"));
+    raw.split_once("\n\n[elapsed:")
+        .map_or(raw.as_str(), |(head, _)| head)
+        .to_owned()
 }
 
 #[tokio::test]
