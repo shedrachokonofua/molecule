@@ -702,8 +702,10 @@ pub fn run_resumed(
     now_ms: &mut dyn FnMut() -> u64,
 ) -> Outcome {
     let pinned = stored.pinned_mcp_instructions.clone();
+    let pinned_skills_catalog = stored.pinned_skills_catalog.clone();
     let mut outcome = run_resumed_inner(input, stored, config, io, now_ms);
     outcome.session.pinned_mcp_instructions = pinned;
+    outcome.session.pinned_skills_catalog = pinned_skills_catalog;
     outcome
 }
 
@@ -725,6 +727,7 @@ fn run_resumed_inner(
     let initial_read_ledger = stored.read_ledger;
     let initial_seen_agents_md = stored.seen_agents_md;
     let pinned_mcp_instructions = stored.pinned_mcp_instructions;
+    let pinned_skills_catalog = stored.pinned_skills_catalog;
     let initial_fold_passes = stored.fold_passes;
     tools.restore_session_state(&initial_read_ledger, &initial_seen_agents_md);
     let mut history = stored.history;
@@ -1239,6 +1242,7 @@ fn run_resumed_inner(
             read_ledger: read_ledger.clone(),
             seen_agents_md: seen_agents_md.clone(),
             pinned_mcp_instructions: pinned_mcp_instructions.clone(),
+            pinned_skills_catalog: pinned_skills_catalog.clone(),
         });
         if canceled {
             return finish_pending_with_extras(
@@ -1728,6 +1732,7 @@ fn finish_pending_with_extras(
             read_ledger,
             seen_agents_md,
             pinned_mcp_instructions: BTreeMap::new(),
+            pinned_skills_catalog: None,
         },
         history,
     }
@@ -7431,5 +7436,70 @@ mod loop_tests {
         )
         .unwrap();
         assert_eq!(compact_state.stub_cooldown_until_tokens, 0);
+    }
+
+    #[test]
+    fn test_run_resumed_preserves_pinned_skills_catalog_in_checkpoint_and_outcome() {
+        #[derive(Default)]
+        struct CheckpointSink {
+            checkpoints: Vec<SessionState>,
+        }
+        impl EventSink for CheckpointSink {
+            fn delta(&mut self, _: Delta) {}
+            fn plan(&mut self, _: &str) {}
+            fn checkpoint(&mut self, state: &SessionState) {
+                self.checkpoints.push(state.clone());
+            }
+        }
+        let pinned = Some("Available skills:\n- team/alpha: Alpha".to_string());
+        let stored = SessionState {
+            history: vec![Message::User("first".to_string())],
+            pinned_skills_catalog: pinned.clone(),
+            ..SessionState::default()
+        };
+        let mut model = ScriptedModel {
+            turns: VecDeque::from([turn_call("noop", "{}"), final_turn("done")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let mut tools = Tools {
+            known: vec!["noop"],
+            fail_with: None,
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = CheckpointSink::default();
+        let mut control = NoControl;
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let out = run_resumed(
+            "second",
+            stored,
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(out.session.pinned_skills_catalog, pinned);
+        assert!(
+            !sink.checkpoints.is_empty(),
+            "expected at least one checkpoint"
+        );
+        assert!(
+            sink.checkpoints
+                .iter()
+                .all(|cp| cp.pinned_skills_catalog == pinned),
+            "every checkpoint must preserve pinned_skills_catalog"
+        );
     }
 }
