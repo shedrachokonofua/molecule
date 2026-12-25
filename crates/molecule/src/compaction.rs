@@ -777,6 +777,10 @@ pub const STUB_TARGET: f64 = 0.50;
 /// stub pass may mutate the prompt prefix (prevents rolling per-turn busts when
 /// non-stubbable history already sits near or above [`STUB_AT`]).
 pub const STUB_HYSTERESIS: f64 = 0.10;
+/// Minimum raw observation bytes a `Pressure::Stub` pass must actually shed
+/// (excluding assistant `reasoning_blocks_json`) before mutating the cached
+/// prompt prefix and invalidating subsequent thinking signatures.
+pub const MIN_STUB_SHED_BYTES: usize = 1;
 /// Share of the context window that triggers folding the middle into a summary.
 pub const FOLD_AT: f64 = 0.85;
 /// Share of the context window the verbatim recent window may occupy.
@@ -813,6 +817,19 @@ const BYTES_PER_TOKEN: f64 = 4.0;
 /// Rough token count of a history: about four bytes per token, rounded up.
 pub fn estimate_tokens(history: &[Message]) -> u64 {
     estimate_bytes_as_tokens(history.iter().map(message_bytes).sum())
+}
+
+/// Total raw content bytes across `Message::Observation` entries (excluding
+/// assistant `reasoning_blocks_json`, so dropping thinking signatures alone
+/// never counts as context savings during `Pressure::Stub`).
+pub(crate) fn observation_bytes(history: &[Message]) -> usize {
+    history
+        .iter()
+        .map(|message| match message {
+            Message::Observation { .. } => message_bytes(message),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Estimates the current request from the last provider input count and the
