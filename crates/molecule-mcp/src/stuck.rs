@@ -287,11 +287,7 @@ impl ToolProvider for GuardedCodeModeTools {
         }
         if !allowed.is_empty() {
             let batch = self.inner.invoke_batch_for_job(allowed.clone(), job).await;
-            for ((idx, call), res) in allowed_idx
-                .into_iter()
-                .zip(allowed.into_iter())
-                .zip(batch.into_iter())
-            {
+            for ((idx, call), res) in allowed_idx.into_iter().zip(allowed).zip(batch) {
                 if let Err(reason) = self.breaker.record(&call.name, &call.args_json, &res) {
                     results[idx] = Some(Err(reason));
                 } else {
@@ -431,9 +427,11 @@ mod tests {
 
     use super::*;
 
+    type StubHandler = Box<dyn Fn(usize, &str, &str) -> Result<ToolOutput, String> + Send + Sync>;
+
     struct StubProvider {
         calls: AtomicUsize,
-        mode: Mutex<Box<dyn Fn(usize, &str, &str) -> Result<ToolOutput, String> + Send + Sync>>,
+        mode: Mutex<StubHandler>,
     }
 
     impl StubProvider {
