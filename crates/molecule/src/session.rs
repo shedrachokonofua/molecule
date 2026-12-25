@@ -12,6 +12,10 @@ use crate::react::Message;
 /// The only state version this build reads and writes.
 pub const VERSION: u32 = 1;
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// What survives between runs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SessionState {
@@ -24,6 +28,11 @@ pub struct SessionState {
     /// How many compaction passes have run over this conversation.
     pub stub_passes: u32,
     pub fold_passes: u32,
+    /// Token threshold below which `Pressure::Stub` skips mutating the
+    /// prompt prefix, persisted across resumed turns so hysteresis survives
+    /// turn boundaries.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub stub_cooldown_until_tokens: u64,
     /// Ids of tool calls issued but not yet answered when the run ended.
     pub pending_call_ids: Vec<String>,
     /// File path -> content hash recorded by `ReadLedger` so resumed turns
@@ -145,6 +154,7 @@ mod tests {
             plan: Some("1. read".to_string()),
             stub_passes: 1,
             fold_passes: 0,
+            stub_cooldown_until_tokens: 0,
             pending_call_ids: vec!["c1".to_string()],
             read_ledger: BTreeMap::new(),
             seen_agents_md: Vec::new(),
@@ -156,6 +166,30 @@ mod tests {
     fn test_state_round_trips_through_the_blob() {
         let state = sample();
         assert_eq!(SessionState::decode(&state.encode()), Ok(state));
+    }
+
+    #[test]
+    fn test_stub_cooldown_round_trips_and_defaults_for_legacy_blobs() {
+        let mut state = sample();
+        state.stub_cooldown_until_tokens = 225_000;
+        let encoded = state.encode();
+        assert_eq!(SessionState::decode(&encoded), Ok(state));
+
+        let mut legacy: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        legacy["state"]
+            .as_object_mut()
+            .unwrap()
+            .remove("stub_cooldown_until_tokens");
+        let decoded = SessionState::decode(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(decoded.stub_cooldown_until_tokens, 0);
+
+        let zero_encoded = sample().encode();
+        let zero_json: serde_json::Value = serde_json::from_slice(&zero_encoded).unwrap();
+        assert!(
+            zero_json["state"]
+                .get("stub_cooldown_until_tokens")
+                .is_none()
+        );
     }
 
     #[test]

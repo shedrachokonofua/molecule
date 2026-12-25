@@ -738,8 +738,12 @@ fn run_resumed_inner(
     let mut stuck = StuckTracker::with_failure_limit(config.max_identical_failures);
     let mut plan: Option<String> = stored.plan;
     let mut retries_left = config.answer_repair_attempts.unwrap_or(2);
-    let mut compaction =
-        Compaction::from_session(&stored.summary, stored.stub_passes, stored.fold_passes);
+    let mut compaction = Compaction::from_session(
+        &stored.summary,
+        stored.stub_passes,
+        stored.fold_passes,
+        stored.stub_cooldown_until_tokens,
+    );
     let mut canceled = false;
     let mut inbox: Vec<Control> = Vec::new();
     let mut steers: Vec<String> = Vec::new();
@@ -1230,6 +1234,7 @@ fn run_resumed_inner(
             plan: plan.clone(),
             stub_passes: compaction.stub_passes,
             fold_passes: compaction.fold_passes,
+            stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
             pending_call_ids: pending.clone(),
             read_ledger: read_ledger.clone(),
             seen_agents_md: seen_agents_md.clone(),
@@ -1364,13 +1369,18 @@ struct Compaction {
 }
 
 impl Compaction {
-    fn from_session(summary: &str, stub_passes: u32, fold_passes: u32) -> Self {
+    fn from_session(
+        summary: &str,
+        stub_passes: u32,
+        fold_passes: u32,
+        stub_cooldown_until_tokens: u64,
+    ) -> Self {
         Self {
             stub_passes,
             fold_passes,
             summary: crate::compaction::enforce_summary_bound(summary),
             last_usage: None,
-            stub_cooldown_until_tokens: 0,
+            stub_cooldown_until_tokens,
         }
     }
 
@@ -1542,7 +1552,12 @@ fn compact_if_needed(
     let reset_at = (f64::from(window) * crate::compaction::STUB_TARGET) as u64;
     match crate::compaction::pressure(used, u64::from(window)) {
         crate::compaction::Pressure::None => {
-            if used <= reset_at {
+            // Only clear persisted stub cooldown when backed by authoritative
+            // provider usage. On step 1 of a resumed turn `last_usage` is None
+            // and the 4 B/tok heuristic can undercount JSON/code by ~2x, which
+            // would otherwise erase the cooldown and force a mid-turn bust on
+            // step 2 (observed live on TraceId=38999f8a1ac7500954573ae15ffbfe66).
+            if used <= reset_at && compaction.last_usage.is_some() {
                 compaction.stub_cooldown_until_tokens = 0;
             }
             Ok(None)
@@ -1552,31 +1567,50 @@ fn compact_if_needed(
                 return Ok(None);
             }
             let before_idx = crate::compaction::recent_turns_floor(history);
-            let stubbed = crate::compaction::stub_before_index_until(
-                history,
-                before_idx,
-                None,
-                window,
-                offload_dir,
-            );
-            if stubbed != *history {
-                *history = stubbed;
-                compaction.stub_passes += 1;
-                let after = crate::compaction::estimate_context_tokens(
-                    history,
-                    compaction
-                        .last_usage
-                        .as_ref()
-                        .map(|(tokens, history)| (*tokens, history.as_slice())),
-                    bounds.fixed_overhead_tokens,
-                );
-                // Enforce hysteresis after every stub pass: if non-stubbable
-                // history keeps context near or above `STUB_AT`, require at
-                // least `STUB_HYSTERESIS` of additional window growth before
-                // mutating the prefix again (killing rolling per-turn busts).
-                let hysteresis =
-                    ((f64::from(window) * crate::compaction::STUB_HYSTERESIS) as u64).max(1);
-                compaction.stub_cooldown_until_tokens = after.saturating_add(hysteresis);
+            let hysteresis =
+                ((f64::from(window) * crate::compaction::STUB_HYSTERESIS) as u64).max(1);
+            let min_shed_bytes = crate::compaction::MIN_STUB_SHED_BYTES;
+            let before_obs_bytes = crate::compaction::observation_bytes(history);
+            // Dry-run without offload writes so tiny-savings passes never
+            // mutate the cached prefix, strip thinking signatures, or write
+            // stray offload files.
+            let candidate =
+                crate::compaction::stub_before_index_until(history, before_idx, None, window, None);
+            if candidate != *history {
+                let candidate_shed = before_obs_bytes
+                    .saturating_sub(crate::compaction::observation_bytes(&candidate));
+                if candidate_shed < min_shed_bytes {
+                    compaction.stub_cooldown_until_tokens = used.saturating_add(hysteresis);
+                    return Ok(None);
+                }
+                let stubbed = if offload_dir.is_some() {
+                    crate::compaction::stub_before_index_until(
+                        history,
+                        before_idx,
+                        None,
+                        window,
+                        offload_dir,
+                    )
+                } else {
+                    candidate
+                };
+                if stubbed != *history {
+                    *history = stubbed;
+                    compaction.stub_passes += 1;
+                    let after = crate::compaction::estimate_context_tokens(
+                        history,
+                        compaction
+                            .last_usage
+                            .as_ref()
+                            .map(|(tokens, history)| (*tokens, history.as_slice())),
+                        bounds.fixed_overhead_tokens,
+                    );
+                    // Enforce hysteresis after every stub pass: if non-stubbable
+                    // history keeps context near or above `STUB_AT`, require at
+                    // least `STUB_HYSTERESIS` of additional window growth before
+                    // mutating the prefix again (killing rolling per-turn busts).
+                    compaction.stub_cooldown_until_tokens = after.saturating_add(hysteresis);
+                }
             }
             Ok(None)
         }
@@ -1689,6 +1723,7 @@ fn finish_pending_with_extras(
             plan,
             stub_passes: compaction.stub_passes,
             fold_passes: compaction.fold_passes,
+            stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
             pending_call_ids: pending,
             read_ledger,
             seen_agents_md,
@@ -7216,5 +7251,185 @@ mod loop_tests {
         assert!(obs[1].1.contains(r#""alreadyLoaded":true"#));
         assert!(obs[2].1.contains(r#""alreadyLoaded":true"#));
         assert!(obs[2].1.contains(&rev));
+    }
+
+    #[test]
+    fn test_stub_skips_thinking_only_clear_and_persists_cooldown_across_resume() {
+        // Reproduces TraceId=38999f8a1ac7500954573ae15ffbfe66:
+        // - `context_window = 272_000` (`STUB_AT` = 190_400 tokens).
+        // - Dense JSON/code yields provider `input_tokens = 198_118` while the
+        //   4 B/tok byte heuristic on step 1 of a resumed turn is < `STUB_TARGET`.
+        // - Persisted `stub_cooldown_until_tokens` must survive step 1 and skip
+        //   stubbing on step 2 across repeated resumed turns.
+        struct UsageModel {
+            usage: u64,
+            turns: VecDeque<Turn>,
+        }
+        impl ModelClient for UsageModel {
+            fn respond(
+                &mut self,
+                _history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, ModelError> {
+                Ok(self.turns.pop_front().unwrap_or_else(|| final_turn("done")))
+            }
+            fn last_input_tokens(&self) -> Option<u64> {
+                Some(self.usage)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let offload = dir.path().join("outputs");
+        let signed_sig = r#"[{"type":"thinking","thinking":"t","signature":"sig-keep"}]"#;
+        let mut history = vec![Message::User("task".to_string())];
+        for i in 0..4 {
+            let id = format!("bash-{i}");
+            history.push(Message::Assistant {
+                text: String::new(),
+                reasoning: Some("t".to_string()),
+                reasoning_blocks_json: Some(signed_sig.to_string()),
+                tool_calls: vec![ToolCall {
+                    id: id.clone(),
+                    name: "bash".to_string(),
+                    args_json: "{}".to_string(),
+                }],
+            });
+            history.push(Message::Observation {
+                call_id: id,
+                output: "no_workspace".to_string(),
+                blocks: Vec::new(),
+                is_error: true,
+            });
+        }
+        let original_history = history.clone();
+
+        let config = RunConfig {
+            bounds: Bounds {
+                max_turns: 10,
+                deadline_ms: u64::MAX,
+                context_window: 272_000,
+                fixed_overhead_tokens: 10_000,
+            },
+            plan_enabled: false,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+
+        // 1. Step 1 -> Step 2 with provider usage above STUB_AT (198_118 >= 190_400)
+        //    and only signed thinking blocks (0 stubbable observation bytes) must
+        //    NOT mutate history, strip signatures, write offload files, or increment
+        //    stub_passes, and must arm persisted cooldown.
+        let mut model = UsageModel {
+            usage: 198_118,
+            turns: VecDeque::from([turn_call("bash", "{}"), final_turn("no_workspace")]),
+        };
+        let mut tools = Tools {
+            known: vec!["bash"],
+            fail_with: Some("remote shell did not start".to_string()),
+        };
+        let mut policy = Policy { deny: None };
+        let mut sink = Recorder::default();
+        let mut control = NoControl;
+        let out = run_resumed(
+            "retry",
+            SessionState {
+                history: original_history.clone(),
+                ..SessionState::default()
+            },
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut tools,
+                policy: &mut policy,
+                sink: &mut sink,
+                control: &mut control,
+            },
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(out.session.stub_passes, 0);
+        assert!(
+            out.session.stub_cooldown_until_tokens >= 198_118 + 27_200,
+            "thinking-only stub pass must arm persisted cooldown (got {})",
+            out.session.stub_cooldown_until_tokens
+        );
+        assert_eq!(
+            &out.session.history[..original_history.len()],
+            original_history.as_slice(),
+            "signed thinking blocks must remain immutable when no observations can be stubbed"
+        );
+        assert!(
+            !offload.exists(),
+            "must not write offload files on skipped pass"
+        );
+
+        // 2. Resuming with persisted cooldown when step 1 heuristic is far below
+        //    STUB_TARGET must NOT clear cooldown before authoritative usage arrives.
+        let mut compact_state = Compaction::from_session("", 1, 0, 225_318);
+        let mut bulky = original_history.clone();
+        bulky.insert(
+            1,
+            Message::Assistant {
+                text: String::new(),
+                reasoning: None,
+                reasoning_blocks_json: None,
+                tool_calls: vec![ToolCall {
+                    id: "big-0".to_string(),
+                    name: "read_file".to_string(),
+                    args_json: "{}".to_string(),
+                }],
+            },
+        );
+        bulky.insert(
+            2,
+            Message::Observation {
+                call_id: "big-0".to_string(),
+                output: "x".repeat(40_000),
+                blocks: Vec::new(),
+                is_error: false,
+            },
+        );
+        let bulky_before = bulky.clone();
+        // Step 1: last_usage is None -> heuristic < STUB_TARGET must keep cooldown.
+        compact_if_needed(
+            &mut bulky,
+            config.bounds,
+            &mut model,
+            &mut tools,
+            &mut compact_state,
+            Some(&offload),
+            &mut |_| None,
+        )
+        .unwrap();
+        assert_eq!(compact_state.stub_cooldown_until_tokens, 225_318);
+        // Step 2: authoritative usage arrives below cooldown -> still skips stubbing.
+        compact_state.last_usage = Some((198_118, bulky.clone()));
+        compact_if_needed(
+            &mut bulky,
+            config.bounds,
+            &mut model,
+            &mut tools,
+            &mut compact_state,
+            Some(&offload),
+            &mut |_| None,
+        )
+        .unwrap();
+        assert_eq!(bulky, bulky_before);
+        assert_eq!(compact_state.stub_passes, 1);
+        // Authoritative usage below STUB_TARGET clears cooldown cleanly.
+        compact_state.last_usage = Some((120_000, bulky.clone()));
+        compact_if_needed(
+            &mut bulky,
+            config.bounds,
+            &mut model,
+            &mut tools,
+            &mut compact_state,
+            Some(&offload),
+            &mut |_| None,
+        )
+        .unwrap();
+        assert_eq!(compact_state.stub_cooldown_until_tokens, 0);
     }
 }
