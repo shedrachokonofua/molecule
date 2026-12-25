@@ -121,6 +121,43 @@ fn format_mcp_instructions(pinned: &std::collections::BTreeMap<String, String>) 
     out
 }
 
+/// Returns the skill catalog block to place in the system prompt, pinning the
+/// first non-empty rendered catalog across resumed turns so additions,
+/// removals, or description edits never bust the cached system prompt prefix.
+///
+/// An initially empty catalog is left unpinned so a transient discovery gap
+/// does not permanently disable skill tools for the session; once pinned, the
+/// rendered block stays byte-identical even if the live catalog later shrinks
+/// or becomes empty.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn resolve_skills_catalog(pinned: &mut Option<String>, live_catalog: &str) -> String {
+    if let Some(existing) = pinned.as_deref() {
+        return existing.to_string();
+    }
+    if !live_catalog.is_empty() {
+        *pinned = Some(live_catalog.to_string());
+    }
+    live_catalog.to_string()
+}
+
+/// Dispatches `load_skill`, `read_skill_file`, and `search_skills` against the
+/// live authorized skill catalog whenever skill tools are advertised for the
+/// session (even if the live catalog has shrunk to empty), returning `None` for
+/// unrelated tool calls or sessions where skill tools are disabled.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn invoke_skill_tool(
+    live_skills: &::molecule::skills::Catalog,
+    skill_tools_enabled: bool,
+    name: &str,
+    args_json: &str,
+    remote: impl FnOnce(&str, String) -> Result<String, String>,
+) -> Option<Result<String, String>> {
+    if !skill_tools_enabled || !matches!(name, "load_skill" | "read_skill_file" | "search_skills") {
+        return None;
+    }
+    Some(live_skills.invoke(name, args_json, remote))
+}
+
 /// Splits the base system prompt and optional `/skills` catalog into distinct
 /// `Role::System` message blocks.
 #[cfg(test)]
@@ -335,6 +372,203 @@ mod tests {
         assert_eq!(blocks[1], formatted);
         assert_eq!(blocks[2], "skills");
     }
+
+    #[test]
+    fn skills_catalog_pins_across_resume_when_registry_adds_removes_or_edits() {
+        let mut session = ::molecule::session::SessionState::default();
+
+        // Turn 1: initial catalog with 2 skills gets pinned.
+        let mut live_t1 = ::molecule::skills::Catalog::default();
+        live_t1.extend_remote(
+            "mcp__gw__mcp_skills",
+            &[
+                serde_json::json!({"server": "team", "name": "alpha", "description": "Alpha v1", "uri": "skill://alpha", "revision": "r1"}),
+                serde_json::json!({"server": "team", "name": "beta", "description": "Beta v1", "uri": "skill://beta", "revision": "r1"}),
+            ],
+        );
+        let prompt_t1 =
+            super::resolve_skills_catalog(&mut session.pinned_skills_catalog, &live_t1.prompt());
+        assert!(prompt_t1.contains("- team/alpha: Alpha v1"));
+        assert!(prompt_t1.contains("- team/beta: Beta v1"));
+        let blocks_t1 = super::split_system_prompt_with_mcp("base", "mcp", &prompt_t1);
+
+        // Persist and decode like a resumed turn.
+        let mut resumed = ::molecule::session::SessionState::decode(&session.encode()).unwrap();
+
+        // Turn 2: alpha revoked, beta description edited, gamma + delta added (simulating 23 -> 25 drift).
+        let mut live_t2 = ::molecule::skills::Catalog::default();
+        live_t2.extend_remote(
+            "mcp__gw__mcp_skills",
+            &[
+                serde_json::json!({"server": "team", "name": "beta", "description": "Beta v2 edited", "uri": "skill://beta", "revision": "r2"}),
+                serde_json::json!({"server": "team", "name": "gamma", "description": "Gamma new", "uri": "skill://gamma", "revision": "r1"}),
+                serde_json::json!({"server": "team", "name": "delta", "description": "Delta new", "uri": "skill://delta", "revision": "r1"}),
+            ],
+        );
+        let prompt_t2 =
+            super::resolve_skills_catalog(&mut resumed.pinned_skills_catalog, &live_t2.prompt());
+        let blocks_t2 = super::split_system_prompt_with_mcp("base", "mcp", &prompt_t2);
+        assert_eq!(
+            blocks_t2, blocks_t1,
+            "resumed system prompt blocks must stay byte-identical"
+        );
+
+        // Turn 3: all skills revoked (empty live catalog) still keeps pinned prompt stable.
+        let live_t3 = ::molecule::skills::Catalog::default();
+        let prompt_t3 =
+            super::resolve_skills_catalog(&mut resumed.pinned_skills_catalog, &live_t3.prompt());
+        assert_eq!(prompt_t3, prompt_t1);
+    }
+
+    #[test]
+    fn skills_catalog_does_not_pin_empty_initial_catalog() {
+        let mut pinned = None;
+        assert_eq!(super::resolve_skills_catalog(&mut pinned, ""), "");
+        assert_eq!(pinned, None);
+
+        let populated = "Available skills:\n- team/alpha: Alpha";
+        assert_eq!(
+            super::resolve_skills_catalog(&mut pinned, populated),
+            populated
+        );
+        assert_eq!(pinned.as_deref(), Some(populated));
+        assert_eq!(
+            super::resolve_skills_catalog(&mut pinned, "Available skills:\n- team/beta: Beta"),
+            populated
+        );
+    }
+
+    #[test]
+    fn skill_tools_enforce_live_authorization_even_with_pinned_prompt() {
+        let mut session = ::molecule::session::SessionState::default();
+        let mut live_t1 = ::molecule::skills::Catalog::default();
+        live_t1.extend_remote(
+            "mcp__gw__mcp_skills",
+            &[
+                serde_json::json!({"server": "team", "name": "revoked", "description": "Old", "uri": "skill://revoked", "revision": "r1"}),
+                serde_json::json!({"server": "team", "name": "kept", "description": "Kept", "uri": "skill://kept", "revision": "r1"}),
+            ],
+        );
+        let pinned_prompt =
+            super::resolve_skills_catalog(&mut session.pinned_skills_catalog, &live_t1.prompt());
+        assert!(pinned_prompt.contains("team/revoked"));
+        let skill_tools_enabled = !pinned_prompt.is_empty();
+
+        // Turn 2: `team/revoked` removed, `team/granted` added.
+        let mut live_t2 = ::molecule::skills::Catalog::default();
+        live_t2.extend_remote(
+            "mcp__gw__mcp_skills",
+            &[
+                serde_json::json!({"server": "team", "name": "kept", "description": "Kept", "uri": "skill://kept", "revision": "r2"}),
+                serde_json::json!({"server": "team", "name": "granted", "description": "New", "uri": "skill://granted", "revision": "r1"}),
+            ],
+        );
+        let mut remote_calls = 0usize;
+        // Revoked skill is rejected without calling remote host.
+        let revoked = super::invoke_skill_tool(
+            &live_t2,
+            skill_tools_enabled,
+            "load_skill",
+            r#"{"name":"team/revoked"}"#,
+            |_, _| {
+                remote_calls += 1;
+                Ok("should not run".into())
+            },
+        )
+        .expect("skill tool must be intercepted");
+        assert_eq!(revoked.unwrap_err(), "unknown skill");
+        assert_eq!(remote_calls, 0);
+
+        let revoked_file = super::invoke_skill_tool(
+            &live_t2,
+            skill_tools_enabled,
+            "read_skill_file",
+            r#"{"name":"team/revoked","path":"refs/a.md"}"#,
+            |_, _| {
+                remote_calls += 1;
+                Ok("should not run".into())
+            },
+        )
+        .expect("read_skill_file must be intercepted");
+        assert_eq!(revoked_file.unwrap_err(), "unknown skill");
+        assert_eq!(remote_calls, 0);
+
+        // Newly granted skill is discoverable via search_skills and loadable with live revision.
+        let search = super::invoke_skill_tool(
+            &live_t2,
+            skill_tools_enabled,
+            "search_skills",
+            r#"{"query":"granted"}"#,
+            |_, _| unreachable!(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(search.contains("team/granted"));
+        assert!(!search.contains("team/revoked"));
+
+        let loaded = super::invoke_skill_tool(
+            &live_t2,
+            skill_tools_enabled,
+            "load_skill",
+            r#"{"name":"team/granted"}"#,
+            |tool, args| {
+                remote_calls += 1;
+                assert_eq!(tool, "mcp__gw__mcp_skills");
+                assert!(args.contains("skill://granted"));
+                assert!(args.contains(r#""revision":"r1""#));
+                Ok("granted body".into())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(loaded, "granted body");
+        assert_eq!(remote_calls, 1);
+
+        // Even when ALL skills are revoked (live catalog empty), skill tools stay intercepted
+        // rather than falling through to host embedder tools.
+        let empty = ::molecule::skills::Catalog::default();
+        let all_revoked = super::invoke_skill_tool(
+            &empty,
+            skill_tools_enabled,
+            "load_skill",
+            r#"{"name":"team/kept"}"#,
+            |_, _| unreachable!(),
+        )
+        .expect("must still intercept when live catalog is empty");
+        assert_eq!(all_revoked.unwrap_err(), "unknown skill");
+        let empty_search = super::invoke_skill_tool(
+            &empty,
+            skill_tools_enabled,
+            "search_skills",
+            r#"{"query":""}"#,
+            |_, _| unreachable!(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(empty_search, "[]");
+
+        // Unrelated tools or sessions without skill tools are not intercepted.
+        assert!(
+            super::invoke_skill_tool(
+                &live_t2,
+                skill_tools_enabled,
+                "read_file",
+                "{}",
+                |_, _| unreachable!()
+            )
+            .is_none()
+        );
+        assert!(
+            super::invoke_skill_tool(
+                &live_t2,
+                false,
+                "load_skill",
+                r#"{"name":"team/granted"}"#,
+                |_, _| unreachable!()
+            )
+            .is_none()
+        );
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -406,8 +640,18 @@ mod component {
                     spec.annotations_json = Some(annotations.to_string());
                 }
             }
-            let catalog = skills.prompt();
-            if !catalog.is_empty() {
+            let mut stored = match &req.session {
+                Some(bytes) => {
+                    SessionState::decode(bytes).map_err(|e| format!("request session: {e}"))?
+                }
+                None => SessionState::default(),
+            };
+            stored.externalize_inline_images(&WitBlobs);
+            let live_catalog = skills.prompt();
+            let catalog =
+                super::resolve_skills_catalog(&mut stored.pinned_skills_catalog, &live_catalog);
+            let skill_tools_enabled = !catalog.is_empty();
+            if skill_tools_enabled {
                 for (name, description, properties, required) in [
                     (
                         "load_skill",
@@ -434,13 +678,6 @@ mod component {
                     embedder_specs.push(model_types::ToolSpec{name:name.into(),title:None,description:description.into(),parameters_json:serde_json::json!({"type":"object","properties":properties,"required":required}).to_string(),output_schema_json:None,annotations_json:None});
                 }
             }
-            let mut stored = match &req.session {
-                Some(bytes) => {
-                    SessionState::decode(bytes).map_err(|e| format!("request session: {e}"))?
-                }
-                None => SessionState::default(),
-            };
-            stored.externalize_inline_images(&WitBlobs);
             let prev_pinned = stored.pinned_mcp_instructions.clone();
             let live_instructions: Vec<(String, String)> = tool_call::instructions()
                 .into_iter()
@@ -530,6 +767,7 @@ mod component {
                 routing: (!skills.is_empty() && self::molecule::agent::skill_routing::enabled())
                     .then(::molecule::skills::Routing::default),
                 skills,
+                skill_tools_enabled,
                 embedder,
                 spawn_depth_remaining: req.config.limits.spawn_depth_remaining,
                 shell_enabled,
@@ -1436,6 +1674,7 @@ mod component {
     struct WitTools {
         routing: Option<::molecule::skills::Routing>,
         skills: ::molecule::skills::Catalog,
+        skill_tools_enabled: bool,
         builtins: ::molecule::tools::Builtins,
         embedder: Vec<String>,
         spawn_depth_remaining: u32,
@@ -1507,21 +1746,20 @@ mod component {
         }
 
         fn invoke_rich(&mut self, call: &ToolCall) -> react::ToolResultData {
-            if matches!(
-                call.name.as_str(),
-                "load_skill" | "read_skill_file" | "search_skills"
-            ) && !self.skills.is_empty()
-            {
-                let result = self
-                    .skills
-                    .invoke(&call.name, &call.args_json, |name, args| {
-                        let out = tool_call::invoke(name, &args)?;
-                        if out.is_error {
-                            Err(out.text)
-                        } else {
-                            Ok(out.text)
-                        }
-                    });
+            if let Some(result) = super::invoke_skill_tool(
+                &self.skills,
+                self.skill_tools_enabled,
+                &call.name,
+                &call.args_json,
+                |name, args| {
+                    let out = tool_call::invoke(name, &args)?;
+                    if out.is_error {
+                        Err(out.text)
+                    } else {
+                        Ok(out.text)
+                    }
+                },
+            ) {
                 return react::ToolResultData {
                     is_error: result.is_err(),
                     text: result.unwrap_or_else(|e| e),

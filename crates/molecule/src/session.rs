@@ -48,6 +48,12 @@ pub struct SessionState {
     /// mid-session while revoked servers are pruned on resume.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pinned_mcp_instructions: BTreeMap<String, String>,
+    /// Rendered skill catalog block pinned on the first non-empty discovery so
+    /// skill additions, removals, or description edits across resumed turns do
+    /// not mutate the cached system prompt prefix. Tool execution (`load_skill`,
+    /// `read_skill_file`, `search_skills`) still checks the live catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_skills_catalog: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,7 +165,28 @@ mod tests {
             read_ledger: BTreeMap::new(),
             seen_agents_md: Vec::new(),
             pinned_mcp_instructions: BTreeMap::new(),
+            pinned_skills_catalog: None,
         }
+    }
+
+    #[test]
+    fn test_pinned_skills_catalog_round_trips_and_defaults_for_legacy_blobs() {
+        let mut state = sample();
+        state.pinned_skills_catalog = Some("Available skills:\n- alpha: desc".to_string());
+        let encoded = state.encode();
+        assert_eq!(SessionState::decode(&encoded), Ok(state));
+
+        let mut legacy: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        legacy["state"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pinned_skills_catalog");
+        let decoded = SessionState::decode(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(decoded.pinned_skills_catalog, None);
+
+        let none_encoded = sample().encode();
+        let none_json: serde_json::Value = serde_json::from_slice(&none_encoded).unwrap();
+        assert!(none_json["state"].get("pinned_skills_catalog").is_none());
     }
 
     #[test]
