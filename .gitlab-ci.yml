@@ -21,15 +21,15 @@ include:
     inputs:
       mold: true
   - project: so/ci-templates
-    ref: 37ab360415887f8fac6a69c8a7e262017e1e634b
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
     file: /templates-v2/workflow/template.yml
     inputs:
       mode: mr-default-tag
   - project: so/ci-templates
-    ref: 37ab360415887f8fac6a69c8a7e262017e1e634b
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
     file: /templates-v2/ci-image/template.yml
     inputs:
-      module_sha: 37ab360415887f8fac6a69c8a7e262017e1e634b
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
       job_name: build:ci
       stage: prepare
       context: .
