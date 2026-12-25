@@ -8,6 +8,7 @@ pub mod cache;
 pub mod client;
 pub mod ext;
 pub mod schema;
+pub mod stuck;
 
 pub use rmcp;
 
@@ -33,4 +34,9 @@ pub use ext::{
 pub use schema::{
     format_compact_inventory_sig, format_param_docs, format_ts_signature, schema_to_ts,
     suggest_similar_names, validate_tool_args,
+};
+pub use stuck::{
+    BreakerConfig, CodeModeBreaker, DEFAULT_CODE_MODE_MAX_TOOL_CALLS,
+    DEFAULT_IDENTICAL_ERROR_LIMIT, DEFAULT_IDENTICAL_OK_LIMIT, DEFAULT_PING_PONG_CYCLES,
+    DEFAULT_SAME_TOOL_ERROR_LIMIT, DEFAULT_STUCK_WINDOW, GuardedCodeModeTools, normalize_error_sig,
 };

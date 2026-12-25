@@ -2395,9 +2395,11 @@ impl McpToolProvider {
         for name in ["js", "bun", "node", "tool"] {
             command_capabilities.insert(name.to_owned(), caps);
         }
-        let provider = tools_provider.unwrap_or_else(|| {
+        let raw_provider = tools_provider.unwrap_or_else(|| {
             Arc::new(CommandMcpTools(Arc::clone(self))) as Arc<dyn ToolProvider>
         });
+        let provider = Arc::new(crate::stuck::GuardedCodeModeTools::new(raw_provider))
+            as Arc<dyn ToolProvider>;
         let effective_job = job_identity.or_else(|| {
             self.job_identity
                 .lock()
