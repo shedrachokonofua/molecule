@@ -1,7 +1,7 @@
 # Molecule CI pipeline.
 #
 # Stages:
-#   prepare — single-pod content-addressed CI base image (`ci-image@1`)
+#   prepare — single-pod content-addressed CI base image (`ci-image@2`)
 #             carrying rust:1.99.0-trixie + rustfmt/clippy/wasm targets for
 #             Cicada's sandbox (`ci:<full commit sha>`).
 #   test    — rust fmt, clippy, workspace tests, and WASI component builds.
@@ -17,44 +17,60 @@ stages:
 image: rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6
 
 include:
-  - component: $CI_SERVER_FQDN/so/ci-templates/rust-cache@8fdbc599b3f48329ea5aa3d4db0bbea3ab70b94a
-    inputs:
-      mold: true
-  - component: $CI_SERVER_FQDN/so/ci-templates/workflow@1
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/workflow/template.yml
     inputs:
       mode: mr-default-tag
-  - component: $CI_SERVER_FQDN/so/ci-templates/ci-image@1
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/ci-image/template.yml
     inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
       job_name: build:ci
       stage: prepare
       context: .
       dockerfile: deploy/ci/Dockerfile
       input_paths: "deploy/ci rust-toolchain.toml"
 
+# TODO: Bump rust-toolchain.toml from 1.99.0 to 1.100.1 (and update
+# crates/molecule-host/tests/spine.rs + deploy/ci/Dockerfile). Kept inline on
+# build-stack-heavy because spine.rs pins the top-level image and exact job
+# names/scripts, and templates-v2/rust-workspace has no extra rustup targets
+# input for wasm32-wasip1/wasm32-wasip2 (nor component install for custom
+# toolchain_image).
 fmt:
+  tags: [build-stack-heavy]
   needs:
     - job: build:ci
+      optional: true
+    - job: build:ci:mr
       optional: true
   script:
     - cargo fmt --all -- --check
 
 clippy:
-  extends: .aether-rust-cache
+  tags: [build-stack-heavy]
   needs:
     - job: build:ci
+      optional: true
+    - job: build:ci:mr
       optional: true
   script:
     - cargo clippy --workspace --all-targets -- -D warnings
 
 test:
-  extends: .aether-rust-cache
+  tags: [build-stack-heavy]
   needs:
     - job: build:ci
+      optional: true
+    - job: build:ci:mr
       optional: true
   script:
     - cargo test --workspace
 
 components:
+  tags: [build-stack-heavy]
   # Building StarlingMonkey + CPython + WASI-SDK components plus running the
   # full component test suite can exceed the 1h default on busy runners.
   timeout: 2h
@@ -62,6 +78,8 @@ components:
   image: rust:1.99.0-trixie@sha256:81015672d6939b0265f09adf96d5de125482bb1330106076956b0518e74edc90
   needs:
     - job: build:ci
+      optional: true
+    - job: build:ci:mr
       optional: true
   variables:
     # Cargo's default of 3 retries was exhausted by transient index.crates.io failures.
