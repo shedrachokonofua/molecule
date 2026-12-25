@@ -11,12 +11,12 @@ homepage.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 molecule-host = { path = "../molecule-host" }
-parking_lot = "0.12"
+parking_lot = "0.13"
 same-file = "1"
 tokio = { workspace = true, features = ["sync"] }
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
-wash-runtime = { git = "https://github.com/wasmCloud/wasmCloud", rev = "548bb21b65ac8cc03776f73656c4bf7be2f96992", default-features = false }
+wash-runtime = { git = "https://github.com/wasmCloud/wasmCloud", rev = "f0eeed07b136d0bf1c9165e07c6350e17b968055", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
