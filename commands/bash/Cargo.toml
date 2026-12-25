@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 molecule = { path = "../../crates/molecule" }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
-wit-bindgen = "=0.57.1"
+wit-bindgen = "=0.64.1"
 wasi = "0.14"
 
 [lib]
