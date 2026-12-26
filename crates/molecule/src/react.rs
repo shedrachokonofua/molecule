@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use crate::control::{Control, ControlSource, NoControl};
 use crate::deltas::{Delta, DeltaCoalescer, DeltaKind};
-use crate::session::SessionState;
+use crate::session::{ASSIGNMENT_STATE_PREFIX, AssignmentState, SessionState, truncate_chars};
 use crate::tools::{self, MAX_PARALLEL_READ_ONLY};
 
 /// Message id stamped on model deltas for the turn in progress.
@@ -22,7 +22,7 @@ pub const MODEL_MSG: &str = "model";
 /// Identical consecutive calls before a one-time nudge is injected.
 pub const NUDGE_AFTER_IDENTICAL_CALLS: usize = 5;
 
-pub const STUCK_NUDGE: &str = "You have made the same call several times in a row without progress. Try a different approach.";
+pub const STUCK_NUDGE: &str = "Identify the last verified change or new evidence. If waiting, identify the live job and use its wait mechanism. Otherwise explain what failed, change approach, or report the concrete blocker. Do not repeat completed work.";
 /// The observation for a call a stop left unrun. It keeps the call paired with a
 /// result, so the transcript stays valid for the model on the next run.
 pub const NOT_RUN: &str = "not run: the turn stopped before this call";
@@ -703,9 +703,11 @@ pub fn run_resumed(
 ) -> Outcome {
     let pinned = stored.pinned_mcp_instructions.clone();
     let pinned_skills_catalog = stored.pinned_skills_catalog.clone();
-    let mut outcome = run_resumed_inner(input, stored, config, io, now_ms);
+    let mut assignment = None;
+    let mut outcome = run_resumed_inner(input, stored, config, io, now_ms, &mut assignment);
     outcome.session.pinned_mcp_instructions = pinned;
     outcome.session.pinned_skills_catalog = pinned_skills_catalog;
+    outcome.session.assignment = assignment;
     outcome
 }
 
@@ -715,6 +717,7 @@ fn run_resumed_inner(
     config: &RunConfig<'_>,
     io: RunIo<'_>,
     now_ms: &mut dyn FnMut() -> u64,
+    assignment_out: &mut Option<AssignmentState>,
 ) -> Outcome {
     let RunIo {
         model,
@@ -739,7 +742,12 @@ fn run_resumed_inner(
         )));
     }
     let mut stuck = StuckTracker::with_failure_limit(config.max_identical_failures);
-    let mut plan: Option<String> = stored.plan;
+    let (mut plan, active_assignment) =
+        AssignmentState::resolve_for_run(stored.plan, stored.assignment, input);
+    *assignment_out = Some(active_assignment);
+    let assignment = assignment_out
+        .as_mut()
+        .expect("assignment initialized at run start");
     let mut retries_left = config.answer_repair_attempts.unwrap_or(2);
     let mut compaction = Compaction::from_session(
         &stored.summary,
@@ -790,7 +798,8 @@ fn run_resumed_inner(
                 seen_agents_md,
             );
         }
-        if let Some(status) = drain_control(control, &mut history, &mut inbox) {
+        if let Some(status) = drain_control_with_steers(control, &mut inbox, &mut steers) {
+            apply_steers(&mut steers, &mut history, assignment);
             let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
             return finish_with_extras(
                 status,
@@ -802,6 +811,7 @@ fn run_resumed_inner(
                 seen_agents_md,
             );
         }
+        apply_steers(&mut steers, &mut history, assignment);
         // Run once per outer step, before budgeting context. Recovery retries
         // and schema repairs must not trigger additional routing requests.
         if !in_repair && let Some(name) = tools.suggest_skill(input, &history, turns_used) {
@@ -817,6 +827,7 @@ fn run_resumed_inner(
                 policy,
                 sink,
                 plan: &mut plan,
+                assignment,
                 control,
                 inbox: &mut inbox,
                 steers: &mut steers,
@@ -849,7 +860,7 @@ fn run_resumed_inner(
                     });
                 }
             }
-            history.extend(steers.drain(..).map(Message::User));
+            apply_steers(&mut steers, &mut history, assignment);
             if canceled {
                 let (ledger, seen) = session_extras(tools, compaction.fold_passes);
                 return finish_with_extras(
@@ -864,9 +875,14 @@ fn run_resumed_inner(
             }
         }
         ensure_plan_in_history(&mut history, plan.as_deref());
+        if compaction.fold_passes > 0 {
+            ensure_assignment_state_in_history(&mut history, Some(assignment));
+        }
         let bounds = config.bounds;
         let offload_dir = tools.offload_dir().map(std::path::Path::to_path_buf);
-        match compact_if_needed(
+        let folds_before = compaction.fold_passes;
+        let mut fold_steers: Vec<String> = Vec::new();
+        let compact_result = compact_if_needed(
             &mut history,
             bounds,
             model,
@@ -877,10 +893,18 @@ fn run_resumed_inner(
                 if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
                     Some(Status::Deadline)
                 } else {
-                    drain_control(control, history, &mut inbox)
+                    let mut batch = Vec::new();
+                    let status = drain_control_with_steers(control, &mut inbox, &mut batch);
+                    history.extend(batch.iter().cloned().map(Message::User));
+                    fold_steers.extend(batch);
+                    status
                 }
             },
-        ) {
+        );
+        for steer in fold_steers {
+            assignment.record_redirect(&steer);
+        }
+        match compact_result {
             Ok(Some(status)) => {
                 let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
                 return finish_with_extras(
@@ -907,8 +931,21 @@ fn run_resumed_inner(
                 );
             }
         }
-        ensure_schema_in_history(&mut history, config.answer_schema);
-        ensure_plan_in_history(&mut history, plan.as_deref());
+        if compaction.fold_passes > folds_before {
+            restore_after_compaction(
+                &mut history,
+                config.answer_schema,
+                Some(assignment),
+                plan.as_deref(),
+                true,
+            );
+        } else {
+            ensure_schema_in_history(&mut history, config.answer_schema);
+            ensure_plan_in_history(&mut history, plan.as_deref());
+            if compaction.fold_passes > 0 {
+                ensure_assignment_state_in_history(&mut history, Some(assignment));
+            }
+        }
         if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
             let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
             return finish_with_extras(
@@ -921,7 +958,8 @@ fn run_resumed_inner(
                 seen_agents_md,
             );
         }
-        if let Some(status) = drain_control(control, &mut history, &mut inbox) {
+        if let Some(status) = drain_control_with_steers(control, &mut inbox, &mut steers) {
+            apply_steers(&mut steers, &mut history, assignment);
             let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
             return finish_with_extras(
                 status,
@@ -933,11 +971,13 @@ fn run_resumed_inner(
                 seen_agents_md,
             );
         }
+        apply_steers(&mut steers, &mut history, assignment);
 
         let mut image_budget = crate::compaction::DEFAULT_IMAGE_BUDGET;
         let mut image_chunk = crate::compaction::DEFAULT_IMAGE_EVICT_CHUNK;
         let mut recovery_attempt = 0u8;
         let mut text_block;
+        let mut turn_steers: Vec<String> = Vec::new();
         let turn = loop {
             let mut coalescer = DeltaCoalescer::default();
             text_block = None;
@@ -966,7 +1006,9 @@ fn run_resumed_inner(
             for delta in coalescer.flush_all() {
                 sink.delta(delta);
             }
+            let cancel_status = drain_control_with_steers(control, &mut inbox, &mut turn_steers);
             if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
+                apply_steers(&mut turn_steers, &mut history, assignment);
                 let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
                 return finish_with_extras(
                     Status::Deadline,
@@ -978,7 +1020,8 @@ fn run_resumed_inner(
                     seen_agents_md,
                 );
             }
-            if let Some(status) = drain_control(control, &mut history, &mut inbox) {
+            if let Some(status) = cancel_status {
+                apply_steers(&mut turn_steers, &mut history, assignment);
                 let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
                 return finish_with_extras(
                     status,
@@ -993,6 +1036,9 @@ fn run_resumed_inner(
             match res {
                 Ok(turn) => break turn,
                 Err(e) if recovery_attempt < 2 && e.is_overflow() => {
+                    // Steers received during the failed call must enter history
+                    // before the recovery retry runs.
+                    apply_steers(&mut turn_steers, &mut history, assignment);
                     recovery_attempt += 1;
                     if recovery_attempt == 1 {
                         let cut = history.len().saturating_sub(2).max(1);
@@ -1013,6 +1059,10 @@ fn run_resumed_inner(
                         if next != history {
                             history = next;
                             compaction.stub_passes += 1;
+                            history.push(Message::Nudge(progress_assessment_nudge(
+                                Some(assignment),
+                                plan.as_deref(),
+                            )));
                         }
                         image_budget = 2;
                         image_chunk = 2;
@@ -1030,7 +1080,9 @@ fn run_resumed_inner(
                             } else {
                                 0
                             };
-                        match fold_history(
+                        let folds_before = compaction.fold_passes;
+                        let mut fold_steers: Vec<String> = Vec::new();
+                        let fold_result = fold_history(
                             &mut history,
                             forced_window,
                             bounds.context_window,
@@ -1041,10 +1093,19 @@ fn run_resumed_inner(
                                 if past_deadline(now_ms(), start, config.bounds.deadline_ms) {
                                     Some(Status::Deadline)
                                 } else {
-                                    drain_control(control, history, &mut inbox)
+                                    let mut batch = Vec::new();
+                                    let status =
+                                        drain_control_with_steers(control, &mut inbox, &mut batch);
+                                    history.extend(batch.iter().cloned().map(Message::User));
+                                    fold_steers.extend(batch);
+                                    status
                                 }
                             },
-                        ) {
+                        );
+                        for steer in fold_steers {
+                            assignment.record_redirect(&steer);
+                        }
+                        match fold_result {
                             Ok(Some(status)) => {
                                 let (read_ledger, seen_agents_md) =
                                     session_extras(tools, compaction.fold_passes);
@@ -1059,7 +1120,13 @@ fn run_resumed_inner(
                                 );
                             }
                             Ok(None) => {
-                                ensure_schema_in_history(&mut history, config.answer_schema);
+                                restore_after_compaction(
+                                    &mut history,
+                                    config.answer_schema,
+                                    Some(assignment),
+                                    plan.as_deref(),
+                                    compaction.fold_passes > folds_before,
+                                );
                             }
                             Err(fold_err) => {
                                 let (read_ledger, seen_agents_md) =
@@ -1080,6 +1147,7 @@ fn run_resumed_inner(
                     }
                 }
                 Err(e) => {
+                    apply_steers(&mut turn_steers, &mut history, assignment);
                     let (read_ledger, seen_agents_md) =
                         session_extras(tools, compaction.fold_passes);
                     return finish_with_extras(
@@ -1104,6 +1172,20 @@ fn run_resumed_inner(
         }
 
         if turn.tool_calls.is_empty() {
+            // Any steer polled during this inference must be seen by a
+            // subsequent inference (or `wrap_up` if `max_turns` is exhausted)
+            // before returning a successful final answer.
+            if !turn_steers.is_empty() {
+                history.push(Message::Assistant {
+                    text: turn.text,
+                    reasoning: turn.reasoning,
+                    reasoning_blocks_json: turn.reasoning_blocks_json,
+                    tool_calls: Vec::new(),
+                });
+                apply_steers(&mut turn_steers, &mut history, assignment);
+                in_repair = false;
+                continue;
+            }
             match check_answer(&turn.text, config.answer_schema) {
                 Ok(()) => {
                     let (read_ledger, seen_agents_md) =
@@ -1145,9 +1227,11 @@ fn run_resumed_inner(
                 }
             }
         }
+        steers.extend(turn_steers);
         if in_repair && turns_used >= config.bounds.max_turns {
             if retries_left > 0 {
                 retries_left -= 1;
+                apply_steers(&mut steers, &mut history, assignment);
                 history.push(Message::Nudge(format!(
                     "{SCHEMA_RETRY}\nDo not call tools; reply directly with JSON matching the schema."
                 )));
@@ -1174,6 +1258,7 @@ fn run_resumed_inner(
                 policy,
                 sink,
                 plan: &mut plan,
+                assignment,
                 control,
                 inbox: &mut inbox,
                 steers: &mut steers,
@@ -1229,7 +1314,7 @@ fn run_resumed_inner(
                 output.push_str(&meter);
             }
         }
-        history.extend(steers.drain(..).map(Message::User));
+        apply_steers(&mut steers, &mut history, assignment);
         let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
         sink.checkpoint(&SessionState {
             history: history.clone(),
@@ -1243,6 +1328,7 @@ fn run_resumed_inner(
             seen_agents_md: seen_agents_md.clone(),
             pinned_mcp_instructions: pinned_mcp_instructions.clone(),
             pinned_skills_catalog: pinned_skills_catalog.clone(),
+            assignment: Some(assignment.clone()),
         });
         if canceled {
             return finish_pending_with_extras(
@@ -1278,10 +1364,14 @@ fn run_resumed_inner(
             );
         }
         if nudge {
-            history.push(Message::Nudge(STUCK_NUDGE.to_string()));
+            history.push(Message::Nudge(progress_assessment_nudge(
+                Some(assignment),
+                plan.as_deref(),
+            )));
         }
     }
 
+    apply_steers(&mut steers, &mut history, assignment);
     let answer = if !past_deadline(now_ms(), start, config.bounds.deadline_ms) {
         model.wrap_up(&history).unwrap_or_default()
     } else {
@@ -1333,6 +1423,64 @@ fn ensure_plan_in_history(history: &mut Vec<Message>, plan: Option<&str>) {
             history.push(Message::Nudge(note));
         }
     }
+}
+
+fn ensure_assignment_state_in_history(
+    history: &mut Vec<Message>,
+    assignment: Option<&AssignmentState>,
+) {
+    if let Some(note) = assignment.and_then(AssignmentState::render) {
+        let latest = history.iter().rev().find_map(|message| match message {
+            Message::Nudge(text) if text.starts_with(ASSIGNMENT_STATE_PREFIX) => Some(text),
+            _ => None,
+        });
+        if latest != Some(&note) {
+            history.push(Message::Nudge(note));
+        }
+    }
+}
+
+fn restore_after_compaction(
+    history: &mut Vec<Message>,
+    schema: Option<&Value>,
+    assignment: Option<&AssignmentState>,
+    plan: Option<&str>,
+    include_progress_nudge: bool,
+) {
+    ensure_schema_in_history(history, schema);
+    ensure_assignment_state_in_history(history, assignment);
+    ensure_plan_in_history(history, plan);
+    if include_progress_nudge {
+        history.push(Message::Nudge(progress_assessment_nudge(assignment, plan)));
+    }
+}
+
+fn progress_assessment_nudge(assignment: Option<&AssignmentState>, plan: Option<&str>) -> String {
+    let mut out = STUCK_NUDGE.to_string();
+    if let Some(a) = assignment {
+        if !a.objective.is_empty() {
+            out.push_str("\nObjective: ");
+            out.push_str(&truncate_chars(&a.objective, 512));
+        }
+        if !a.remaining.is_empty() {
+            out.push_str("\nRemaining:");
+            for item in &a.remaining {
+                out.push_str("\n- ");
+                out.push_str(item);
+            }
+        }
+        if let Some(blocker) = &a.blocker {
+            out.push_str("\nBlocker: ");
+            out.push_str(blocker);
+        }
+    }
+    if assignment.is_none_or(|a| a.remaining.is_empty())
+        && let Some(plan) = plan
+    {
+        out.push_str("\nCurrent plan:\n");
+        out.push_str(&truncate_chars(plan, 512));
+    }
+    out
 }
 
 fn past_deadline(now: u64, start: u64, deadline_ms: u64) -> bool {
@@ -1624,23 +1772,48 @@ fn compact_if_needed(
     }
 }
 
-/// Applies the control messages waiting now. A steer becomes a user message; a
-/// cancel ends the run. An approval is kept in `inbox` until the `ask` it answers
-/// asks for it: the embedder may decide before the loop reaches the call.
-fn drain_control(
+/// Applies the control messages waiting now, returning steers separately so
+/// callers can place them in chronological order relative to assistant turns.
+fn drain_control_with_steers(
     control: &mut dyn ControlSource,
-    history: &mut Vec<Message>,
     inbox: &mut Vec<Control>,
+    steers: &mut Vec<String>,
 ) -> Option<Status> {
     let mut canceled = false;
     for msg in control.poll() {
         match msg {
-            Control::Steer(text) => history.push(Message::User(text)),
+            Control::Steer(text) => steers.push(text),
             Control::Cancel(_) => canceled = true,
             approval @ Control::Approval { .. } => inbox.push(approval),
         }
     }
     canceled.then_some(Status::Canceled)
+}
+
+fn apply_steers(
+    steers: &mut Vec<String>,
+    history: &mut Vec<Message>,
+    assignment: &mut AssignmentState,
+) {
+    for text in steers.drain(..) {
+        assignment.record_redirect(&text);
+        history.push(Message::User(text));
+    }
+}
+
+/// Applies the control messages waiting now. A steer becomes a user message; a
+/// cancel ends the run. An approval is kept in `inbox` until the `ask` it answers
+/// asks for it: the embedder may decide before the loop reaches the call.
+#[cfg(test)]
+fn drain_control(
+    control: &mut dyn ControlSource,
+    history: &mut Vec<Message>,
+    inbox: &mut Vec<Control>,
+) -> Option<Status> {
+    let mut steers = Vec::new();
+    let status = drain_control_with_steers(control, inbox, &mut steers);
+    history.extend(steers.into_iter().map(Message::User));
+    status
 }
 
 fn finish_with_extras(
@@ -1733,6 +1906,7 @@ fn finish_pending_with_extras(
             seen_agents_md,
             pinned_mcp_instructions: BTreeMap::new(),
             pinned_skills_catalog: None,
+            assignment: None,
         },
         history,
     }
@@ -1880,6 +2054,7 @@ struct Gate<'a> {
     policy: &'a mut dyn PolicyGate,
     sink: &'a mut dyn EventSink,
     plan: &'a mut Option<String>,
+    assignment: &'a mut AssignmentState,
     control: &'a mut dyn ControlSource,
     inbox: &'a mut Vec<Control>,
     steers: &'a mut Vec<String>,
@@ -1899,6 +2074,7 @@ fn run_one(
         let text = plan_text(&call.args_json);
         gate.sink.plan(&text);
         *gate.plan = Some(text.clone());
+        gate.assignment.sync_from_plan(&text);
         return ToolResultData {
             text: tools::cap_result(&text),
             blocks: Vec::new(),
@@ -7500,6 +7676,540 @@ mod loop_tests {
                 .iter()
                 .all(|cp| cp.pinned_skills_catalog == pinned),
             "every checkpoint must preserve pinned_skills_catalog"
+        );
+    }
+
+    #[test]
+    fn steer_during_final_tool_free_response_prevents_stale_completion_and_triggers_rerun() {
+        struct SteerDuringFinalModel {
+            queue: std::rc::Rc<std::cell::RefCell<Vec<Control>>>,
+            turns: VecDeque<Turn>,
+            seen: Vec<Vec<Message>>,
+        }
+        impl ModelClient for SteerDuringFinalModel {
+            fn respond(
+                &mut self,
+                history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, ModelError> {
+                self.seen.push(history.to_vec());
+                if self.seen.len() == 1 {
+                    self.queue
+                        .borrow_mut()
+                        .push(Control::Steer("also verify edge case".to_string()));
+                }
+                self.turns
+                    .pop_front()
+                    .ok_or_else(|| ModelError::other("script exhausted"))
+            }
+        }
+        struct QueueControl(std::rc::Rc<std::cell::RefCell<Vec<Control>>>);
+        impl ControlSource for QueueControl {
+            fn poll(&mut self) -> Vec<Control> {
+                std::mem::take(&mut *self.0.borrow_mut())
+            }
+        }
+
+        let queue = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut model = SteerDuringFinalModel {
+            queue: std::rc::Rc::clone(&queue),
+            turns: VecDeque::from([
+                final_turn("stale initial answer"),
+                final_turn("updated answer after steer"),
+            ]),
+            seen: Vec::new(),
+        };
+        let mut control = QueueControl(queue);
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: false,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let mut clock = 0u64;
+        let out = run_with_control(
+            "initial task",
+            &config,
+            RunIo {
+                model: &mut model,
+                tools: &mut Tools {
+                    known: vec![],
+                    fail_with: None,
+                },
+                policy: &mut Policy { deny: None },
+                sink: &mut Recorder::default(),
+                control: &mut control,
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        assert_eq!(out.answer, "updated answer after steer");
+        assert_eq!(
+            model.seen.len(),
+            2,
+            "steer must trigger a follow-up inference"
+        );
+        let second = &model.seen[1];
+        assert_eq!(
+            &second[second.len() - 2..],
+            &[
+                Message::Assistant {
+                    text: "stale initial answer".to_string(),
+                    reasoning: None,
+                    reasoning_blocks_json: None,
+                    tool_calls: Vec::new(),
+                },
+                Message::User("also verify edge case".to_string()),
+            ],
+            "stale response must precede the redirected steer chronologically"
+        );
+        assert_eq!(
+            out.session
+                .assignment
+                .as_ref()
+                .map(|a| a.redirects.as_slice()),
+            Some(&["also verify edge case".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn steer_during_final_tool_free_response_respects_max_turns_and_cancel() {
+        struct SteerModel {
+            queue: std::rc::Rc<std::cell::RefCell<Vec<Control>>>,
+            emit: Vec<Control>,
+            wrap_up_seen: Vec<Message>,
+        }
+        impl ModelClient for SteerModel {
+            fn respond(
+                &mut self,
+                _history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, ModelError> {
+                self.queue.borrow_mut().append(&mut self.emit);
+                Ok(final_turn("stale"))
+            }
+            fn wrap_up(&mut self, history: &[Message]) -> Result<String, String> {
+                self.wrap_up_seen = history.to_vec();
+                Ok("wrapped with steer".to_string())
+            }
+        }
+        struct QueueControl(std::rc::Rc<std::cell::RefCell<Vec<Control>>>);
+        impl ControlSource for QueueControl {
+            fn poll(&mut self) -> Vec<Control> {
+                std::mem::take(&mut *self.0.borrow_mut())
+            }
+        }
+
+        // 1. max_turns = 1: steer prevents stale Completed, stops at MaxTurns, wrap_up sees steer.
+        let q1 = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut m1 = SteerModel {
+            queue: std::rc::Rc::clone(&q1),
+            emit: vec![Control::Steer("last second redirect".to_string())],
+            wrap_up_seen: Vec::new(),
+        };
+        let out1 = run_with_control(
+            "task",
+            &RunConfig {
+                bounds: bounds(1),
+                plan_enabled: false,
+                answer_schema: None,
+                answer_repair_attempts: None,
+                max_identical_failures: None,
+            },
+            RunIo {
+                model: &mut m1,
+                tools: &mut Tools {
+                    known: vec![],
+                    fail_with: None,
+                },
+                policy: &mut Policy { deny: None },
+                sink: &mut Recorder::default(),
+                control: &mut QueueControl(q1),
+            },
+            &mut || 0,
+        );
+        assert_eq!(out1.status, Status::MaxTurns);
+        assert_eq!(out1.answer, "wrapped with steer");
+        assert_eq!(
+            m1.wrap_up_seen.last(),
+            Some(&Message::User("last second redirect".to_string()))
+        );
+
+        // 2. Cancel + Steer together: Cancel keeps priority while steer is preserved in history.
+        let q2 = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut m2 = SteerModel {
+            queue: std::rc::Rc::clone(&q2),
+            emit: vec![
+                Control::Steer("keep me".to_string()),
+                Control::Cancel("abort".to_string()),
+            ],
+            wrap_up_seen: Vec::new(),
+        };
+        let out2 = run_with_control(
+            "task",
+            &RunConfig {
+                bounds: bounds(5),
+                plan_enabled: false,
+                answer_schema: None,
+                answer_repair_attempts: None,
+                max_identical_failures: None,
+            },
+            RunIo {
+                model: &mut m2,
+                tools: &mut Tools {
+                    known: vec![],
+                    fail_with: None,
+                },
+                policy: &mut Policy { deny: None },
+                sink: &mut Recorder::default(),
+                control: &mut QueueControl(q2),
+            },
+            &mut || 0,
+        );
+        assert_eq!(out2.status, Status::Canceled);
+        assert_eq!(
+            out2.history.last(),
+            Some(&Message::User("keep me".to_string()))
+        );
+    }
+
+    #[test]
+    fn progress_assessment_nudge_replaces_repetition_nudge_with_objective_and_plan() {
+        let plan =
+            "- [x] inspected file\n- [ ] change approach\nBlocked: tool keeps returning empty";
+        let mut turns = VecDeque::from([turn_call(
+            "update_plan",
+            &serde_json::json!({"plan": plan}).to_string(),
+        )]);
+        for _ in 0..NUDGE_AFTER_IDENTICAL_CALLS {
+            turns.push_back(turn_call("read_file", r#"{"path":"a"}"#));
+        }
+        turns.push_back(final_turn("done"));
+
+        let mut model = ScriptedModel {
+            turns,
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let config = RunConfig {
+            bounds: bounds(12),
+            plan_enabled: true,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let out = run(
+            "fix the flaky test",
+            &config,
+            &mut model,
+            &mut Tools {
+                known: vec!["read_file"],
+                fail_with: None,
+            },
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+
+        assert_eq!(out.status, Status::Completed);
+        let nudge = out
+            .history
+            .iter()
+            .find_map(|m| match m {
+                Message::Nudge(text) if text.starts_with(STUCK_NUDGE) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("expected progress-assessment nudge after repeated calls");
+        assert!(nudge.contains("Identify the last verified change or new evidence."));
+        assert!(nudge.contains("If waiting, identify the live job and use its wait mechanism."));
+        assert!(nudge.contains("Do not repeat completed work."));
+        assert!(nudge.contains("Objective: fix the flaky test"));
+        assert!(nudge.contains("Remaining:\n- change approach"));
+        assert!(nudge.contains("Blocker: tool keeps returning empty"));
+    }
+
+    #[test]
+    fn assignment_state_and_plan_survive_normal_fold_and_forced_overflow_recovery() {
+        let plan = "- [x] verified baseline\n- [ ] finish patch\nBlocked: awaiting overflow retry";
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"]
+        });
+
+        // 1. Normal Pressure::Fold restores assignment state, redirects, plan, and progress nudge.
+        let queue = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        struct FoldModel {
+            calls: usize,
+            seen: Vec<Vec<Message>>,
+            queue: std::rc::Rc<std::cell::RefCell<Vec<Control>>>,
+            plan: String,
+        }
+        impl ModelClient for FoldModel {
+            fn respond(
+                &mut self,
+                history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, ModelError> {
+                self.seen.push(history.to_vec());
+                self.calls += 1;
+                match self.calls {
+                    1 => Ok(turn_call(
+                        "update_plan",
+                        &serde_json::json!({"plan": self.plan}).to_string(),
+                    )),
+                    2 => {
+                        self.queue
+                            .borrow_mut()
+                            .push(Control::Steer("preserve redirect requirement".into()));
+                        Ok(turn_call("read_file", r#"{"i":2}"#))
+                    }
+                    3..=8 => Ok(turn_call("read_file", &format!("{{\"i\":{}}}", self.calls))),
+                    _ => Ok(final_turn(r#"{"ok":true}"#)),
+                }
+            }
+            fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
+                Ok("summarized earlier turns".to_string())
+            }
+        }
+        struct QueueControl(std::rc::Rc<std::cell::RefCell<Vec<Control>>>);
+        impl ControlSource for QueueControl {
+            fn poll(&mut self) -> Vec<Control> {
+                std::mem::take(&mut *self.0.borrow_mut())
+            }
+        }
+        let mut fold_model = FoldModel {
+            calls: 0,
+            seen: Vec::new(),
+            queue: std::rc::Rc::clone(&queue),
+            plan: plan.to_string(),
+        };
+        let mut clock = 0u64;
+        let fold_out = run_with_control(
+            "ship durable objective",
+            &RunConfig {
+                bounds: Bounds {
+                    context_window: 20_000,
+                    ..bounds(20)
+                },
+                plan_enabled: true,
+                answer_schema: Some(&schema),
+                answer_repair_attempts: None,
+                max_identical_failures: None,
+            },
+            RunIo {
+                model: &mut fold_model,
+                tools: &mut BulkyTools,
+                policy: &mut Policy { deny: None },
+                sink: &mut Recorder::default(),
+                control: &mut QueueControl(queue),
+            },
+            &mut || {
+                clock += 1;
+                clock
+            },
+        );
+        assert_eq!(fold_out.status, Status::Completed);
+        assert!(fold_out.session.fold_passes >= 1);
+        let after_fold = fold_model.seen.last().unwrap();
+        assert!(after_fold.iter().any(|m| matches!(
+            m,
+            Message::Nudge(n)
+                if n.starts_with(ASSIGNMENT_STATE_PREFIX)
+                    && n.contains("Objective: ship durable objective")
+                    && n.contains("- preserve redirect requirement")
+                    && n.contains("- verified baseline")
+                    && n.contains("- finish patch")
+                    && n.contains("Blocker: awaiting overflow retry")
+        )));
+        assert!(after_fold.iter().any(|m| matches!(
+            m,
+            Message::Nudge(n) if n == &format!("Current plan:\n{plan}")
+        )));
+        assert!(after_fold.iter().any(|m| matches!(
+            m,
+            Message::Nudge(n)
+                if n.starts_with(STUCK_NUDGE) && n.contains("Objective: ship durable objective")
+        )));
+
+        // 2. Forced-overflow recovery (recovery_attempt == 2) restores assignment state + plan + schema.
+        struct ForcedOverflowModel {
+            calls: usize,
+            seen_after_fold: Option<Vec<Message>>,
+            plan: String,
+        }
+        impl ModelClient for ForcedOverflowModel {
+            fn respond(
+                &mut self,
+                history: &[Message],
+                _plan: Option<&str>,
+                _pieces: &mut dyn FnMut(StreamPiece),
+            ) -> Result<Turn, ModelError> {
+                self.calls += 1;
+                match self.calls {
+                    1 => Ok(turn_call(
+                        "update_plan",
+                        &serde_json::json!({"plan": self.plan}).to_string(),
+                    )),
+                    2..=4 => Ok(turn_call("read", &format!("{{\"step\":{}}}", self.calls))),
+                    5 | 6 => Err(ModelError::new(
+                        ModelErrorKind::Overflow,
+                        "context_length_exceeded",
+                    )),
+                    _ => {
+                        self.seen_after_fold = Some(history.to_vec());
+                        Ok(final_turn(r#"{"ok":true}"#))
+                    }
+                }
+            }
+            fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
+                Ok("overflow summary".to_string())
+            }
+        }
+        struct FourKbTool;
+        impl ToolHost for FourKbTool {
+            fn specs(&self) -> Vec<String> {
+                vec!["read".into()]
+            }
+            fn is_read_only(&self, _: &str) -> bool {
+                false
+            }
+            fn invoke(&mut self, _: &ToolCall) -> Result<String, String> {
+                Ok("z".repeat(4_000))
+            }
+        }
+        let mut overflow_model = ForcedOverflowModel {
+            calls: 0,
+            seen_after_fold: None,
+            plan: plan.to_string(),
+        };
+        let overflow_out = run(
+            "recover from forced overflow",
+            &RunConfig {
+                bounds: Bounds {
+                    context_window: 60_000,
+                    ..bounds(10)
+                },
+                plan_enabled: true,
+                answer_schema: Some(&schema),
+                answer_repair_attempts: None,
+                max_identical_failures: None,
+            },
+            &mut overflow_model,
+            &mut FourKbTool,
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(overflow_out.status, Status::Completed);
+        assert!(overflow_out.session.fold_passes >= 1);
+        let retry_history = overflow_model.seen_after_fold.unwrap();
+        assert!(retry_history.iter().any(|m| matches!(
+            m,
+            Message::Nudge(n) if n.starts_with(crate::compaction::SCHEMA_NUDGE_PREFIX)
+        )));
+        assert!(retry_history.iter().any(|m| matches!(
+            m,
+            Message::Nudge(n)
+                if n.starts_with(ASSIGNMENT_STATE_PREFIX)
+                    && n.contains("Objective: recover from forced overflow")
+                    && n.contains("- verified baseline")
+                    && n.contains("- finish patch")
+                    && n.contains("Blocker: awaiting overflow retry")
+        )));
+        assert!(retry_history.iter().any(|m| matches!(
+            m,
+            Message::Nudge(n) if n == &format!("Current plan:\n{plan}")
+        )));
+        assert!(retry_history.iter().any(|m| matches!(
+            m,
+            Message::Nudge(n)
+                if n.starts_with(STUCK_NUDGE)
+                    && n.contains("Objective: recover from forced overflow")
+        )));
+    }
+
+    #[test]
+    fn new_assignment_on_resumed_session_clears_stale_plan_and_progress() {
+        let mut model1 = ScriptedModel {
+            turns: VecDeque::from([
+                turn_call(
+                    "update_plan",
+                    &serde_json::json!({
+                        "plan": "- [x] old step done\n- [ ] old step left\nBlocked: old blocker"
+                    })
+                    .to_string(),
+                ),
+                final_turn("first finished"),
+            ]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let config = RunConfig {
+            bounds: bounds(5),
+            plan_enabled: true,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let first = run(
+            "first assignment",
+            &config,
+            &mut model1,
+            &mut Tools {
+                known: vec![],
+                fail_with: None,
+            },
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(first.status, Status::Completed);
+        assert!(first.session.plan.is_some());
+        assert_eq!(
+            first
+                .session
+                .assignment
+                .as_ref()
+                .map(|a| a.verified_progress.as_slice()),
+            Some(&["old step done".to_string()][..])
+        );
+
+        let mut model2 = ScriptedModel {
+            turns: VecDeque::from([final_turn("second finished")]),
+            seen: Vec::new(),
+            seen_plans: Vec::new(),
+        };
+        let second = run_resumed(
+            "second assignment",
+            first.session,
+            &config,
+            RunIo {
+                model: &mut model2,
+                tools: &mut Tools {
+                    known: vec![],
+                    fail_with: None,
+                },
+                policy: &mut Policy { deny: None },
+                sink: &mut Recorder::default(),
+                control: &mut NoControl,
+            },
+            &mut || 0,
+        );
+        assert_eq!(second.status, Status::Completed);
+        assert_eq!(model2.seen_plans[0], None, "stale plan must not leak");
+        assert_eq!(second.session.plan, None);
+        assert_eq!(
+            second.session.assignment,
+            Some(AssignmentState::new("second assignment"))
         );
     }
 }
