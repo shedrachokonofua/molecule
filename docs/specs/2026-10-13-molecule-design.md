@@ -166,19 +166,20 @@ For agents written in Rust and compiled to `wasm32-wasip2`:
   common habit from training, and the paper's main bash-only failure) returns
   an error observation listing the available tools; in bash-only mode the
   usual file tools (`read_file`, `grep`, …) run as their shell equivalents.
-  Tool errors are observations, never exceptions. Results are capped (24k
-  characters, with a note saying so); up to 8 read-only calls in one turn run
+  Tool errors are observations, never exceptions. Results over 10k characters are
+  offloaded when writable. Up to 8 read-only calls in one turn run
   in parallel.
 - **Edit safety**: `write_file`/`edit_file` refuse a file not read in this run
   or changed on disk since it was read (content hash). After an edit, a fast
   read-only check (syntax/lint, when a checker command exists for the file
   type) is appended to the result.
-- **Context management, staged**: at 60% of the model window, replace stale
-  bulky tool outputs in the middle of the history with stubs; at 85%, fold the
-  oldest middle turns into a running summary (a tool-free model call). The
-  system prompt, the task and a recent window (30% of the window, at least the
-  last two turns) stay verbatim. No recall store: models almost never use it
-  and it adds no accuracy.
+- **Context management, staged** uses a soft window of 160k tokens by default,
+  capped by the physical context window. At 70%, stub older tool outputs when
+  doing so saves at least 24,000 bytes. At 85%, fold the middle into a running
+  summary of at most 16,384 bytes. If summarization and a tool-free retry fail,
+  drop the oldest fifth of the middle through a complete tool-result batch.
+  Preserve the system prompt, task and recent window (30% of the soft window,
+  at least the last two turns).
 - **Planning**: an `update_plan` tool, on by default; the current plan is
   injected each turn, not kept in history. It keeps weak models going long
   enough to edit (+11.6 points on SWE-Bench for the weakest model studied) and

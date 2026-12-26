@@ -1,4 +1,4 @@
-//! Context compaction. Two thresholds of the context window drive it:
+//! Context compaction. Two thresholds of the compaction window drive it:
 //!
 //! - at [`STUB_AT`] the bulky tool outputs in the middle of the history are
 //!   replaced by stubs;
@@ -19,12 +19,21 @@ pub const DEFAULT_IMAGE_EVICT_CHUNK: usize = 5;
 /// Marker replacing an evicted image block in the model request view.
 pub const IMAGE_EVICTED_TEXT: &str = "[image evicted to preserve context budget]";
 
+/// Default soft window for proactive compaction, capped by the physical window.
+pub const DEFAULT_COMPACTION_WINDOW: u32 = 160_000;
+
 /// Maximum tokens allowed in a running summary.
 pub const MAX_SUMMARY_TOKENS: u64 = 4_096;
 /// Maximum bytes allowed in a running summary (approx 4 bytes per token).
 pub const MAX_SUMMARY_BYTES: usize = (MAX_SUMMARY_TOKENS * 4) as usize;
-/// Output token cap when requesting a summary completion.
-pub const SUMMARY_MAX_TOKENS: u32 = 4_096;
+/// Includes reasoning tokens, which do not enter the stored summary.
+pub const SUMMARY_REQUEST_MAX_TOKENS: u32 = 16_384;
+
+/// Leave at least half of small physical windows for the summary input.
+pub fn summary_request_max_tokens(window: u32) -> u32 {
+    SUMMARY_REQUEST_MAX_TOKENS.min(window / 2)
+}
+
 /// Estimated token overhead reserved for the summarizer prompt and instructions.
 pub const SUMMARY_PROMPT_OVERHEAD_TOKENS: u64 = 256;
 /// Trailing user prompt appended to the unchanged conversation prefix during
@@ -231,7 +240,7 @@ pub fn stub_middle_with_offload(
     offload_dir: Option<&Path>,
 ) -> Vec<Message> {
     let start = recent_start(history, window);
-    stub_before_index_until(history, start, None, window, offload_dir)
+    stub_before_index_until(history, start, None, window, offload_dir, false)
 }
 
 /// Stubs/offloads bulky observations before `before_idx`.
@@ -240,7 +249,7 @@ pub(crate) fn stub_before_index(
     before_idx: usize,
     offload_dir: Option<&Path>,
 ) -> Vec<Message> {
-    stub_before_index_until(history, before_idx, None, 0, offload_dir)
+    stub_before_index_until(history, before_idx, None, 0, offload_dir, false)
 }
 
 /// Hysteresis stubbing helper: stubs oldest bulky observations before
@@ -264,6 +273,7 @@ pub fn stub_to_target(
         Some(tokens_to_shed),
         window,
         offload_dir,
+        false,
     )
 }
 
@@ -272,15 +282,17 @@ fn stub_one_observation(
     output: &str,
     is_error: bool,
     offload_dir: Option<&Path>,
+    dry_run: bool,
 ) -> Message {
     let replacement = if output.starts_with(ELIDED_PREFIX) {
         output.to_string()
     } else if let Some(dir) = offload_dir {
         let fname = format!("elided-{}.txt", crate::tools::sanitize_handle_id(call_id));
         let path = dir.join(fname);
-        let saved = std::fs::create_dir_all(dir)
-            .and_then(|_| std::fs::write(&path, output))
-            .is_ok();
+        let saved = dry_run
+            || std::fs::create_dir_all(dir)
+                .and_then(|_| std::fs::write(&path, output))
+                .is_ok();
         if saved {
             let note = format!(
                 "{ELIDED_PREFIX}; full {} bytes saved to {}]",
@@ -332,6 +344,7 @@ pub(crate) fn stub_before_index_until(
     tokens_to_shed: Option<u64>,
     window: u32,
     offload_dir: Option<&Path>,
+    dry_run: bool,
 ) -> Vec<Message> {
     let skills = recent_skills(history, before_idx, window);
     let mut loads = std::collections::HashMap::new();
@@ -417,7 +430,7 @@ pub(crate) fn stub_before_index_until(
                             is_error: false,
                         }
                     } else {
-                        stub_one_observation(call_id, output, *is_error, offload_dir)
+                        stub_one_observation(call_id, output, *is_error, offload_dir, dry_run)
                     };
                     first_mutated.get_or_insert(i);
                     let new_bytes = message_bytes(&stubbed);
@@ -626,14 +639,32 @@ fn recent_skills(history: &[Message], before: usize, window: u32) -> Vec<SkillHi
     recent
 }
 
+/// Round the oldest fifth of a complete middle slice up through the last
+/// assistant's entire batch of results. Never start the retained tail on a tool.
+pub(crate) fn emergency_drop_count(middle: &[Message]) -> usize {
+    let mut cut = middle.len().div_ceil(5);
+    while matches!(middle.get(cut), Some(Message::Observation { .. })) {
+        cut += 1;
+    }
+    cut
+}
+
 /// Replaces the middle of the history with one summary note. The task (and any
 /// pinned schema nudge at index 1) plus the recent window stay verbatim.
 pub fn fold_middle(history: &[Message], summary: &str, window: u32) -> Vec<Message> {
     if history.is_empty() {
         return Vec::new();
     }
+    fold_before(history, summary, window, recent_start(history, window))
+}
+
+pub(crate) fn fold_before(
+    history: &[Message],
+    summary: &str,
+    window: u32,
+    start: usize,
+) -> Vec<Message> {
     let pinned = pinned_prefix_len(history);
-    let start = recent_start(history, window).max(pinned);
     let mut folded = Vec::with_capacity(history.len());
     folded.extend(history[..pinned].iter().cloned());
     if start > pinned {
@@ -683,7 +714,7 @@ pub fn summary_budget(window: u32, _carried_summary: &str) -> u64 {
     let recent_share = (f64::from(window) * RECENT_FRACTION) as u64;
     let overhead = estimate_bytes_as_tokens(MAX_SUMMARY_BYTES)
         + SUMMARY_PROMPT_OVERHEAD_TOKENS
-        + u64::from(SUMMARY_MAX_TOKENS);
+        + u64::from(summary_request_max_tokens(window));
     let available = u64::from(window).saturating_sub(overhead);
     recent_share.min(available)
 }
@@ -769,7 +800,7 @@ fn split_text(text: &str, max_bytes: usize) -> Vec<String> {
     parts
 }
 
-/// Share of the context window that triggers stubbing of bulky tool outputs.
+/// Share of the compaction window that triggers stubbing of bulky tool outputs.
 pub const STUB_AT: f64 = 0.70;
 /// Context share at or below which stub hysteresis cooldown resets cleanly.
 pub const STUB_TARGET: f64 = 0.50;
@@ -780,10 +811,10 @@ pub const STUB_HYSTERESIS: f64 = 0.10;
 /// Minimum raw observation bytes a `Pressure::Stub` pass must actually shed
 /// (excluding assistant `reasoning_blocks_json`) before mutating the cached
 /// prompt prefix and invalidating subsequent thinking signatures.
-pub const MIN_STUB_SHED_BYTES: usize = 1;
-/// Share of the context window that triggers folding the middle into a summary.
+pub const MIN_STUB_SHED_BYTES: usize = 24_000;
+/// Share of the compaction window that triggers folding the middle into a summary.
 pub const FOLD_AT: f64 = 0.85;
-/// Share of the context window the verbatim recent window may occupy.
+/// Share of the compaction window the verbatim recent window may occupy.
 pub const RECENT_FRACTION: f64 = 0.30;
 /// The verbatim recent window always holds at least this many turns.
 pub const MIN_RECENT_TURNS: usize = 2;
@@ -936,6 +967,28 @@ mod tests {
     }
 
     #[test]
+    fn emergency_truncation_rounds_up_through_parallel_results() {
+        let mut middle = vec![
+            assistant_calls(&["a", "b"]),
+            observation("a", "ok"),
+            observation("b", "ok"),
+        ];
+        for n in 0..20 {
+            let id = n.to_string();
+            middle.extend([assistant(&id), observation(&id, "ok")]);
+            let cut = emergency_drop_count(&middle);
+            let fifth = middle.len().div_ceil(5);
+            assert!(cut >= fifth);
+            assert!(
+                middle[fifth..cut]
+                    .iter()
+                    .all(|m| matches!(m, Message::Observation { .. }))
+            );
+            assert!(matches!(middle[cut], Message::Assistant { .. }));
+        }
+    }
+
+    #[test]
     fn context_estimate_uses_usage_and_tracks_history_changes() {
         let original = vec![
             Message::User("a".repeat(400)),
@@ -1054,7 +1107,7 @@ mod tests {
             budget
                 + estimate_bytes_as_tokens(MAX_SUMMARY_BYTES)
                 + SUMMARY_PROMPT_OVERHEAD_TOKENS
-                + u64::from(SUMMARY_MAX_TOKENS)
+                + u64::from(summary_request_max_tokens(window))
                 <= u64::from(window)
         );
     }
@@ -1638,7 +1691,7 @@ mod tests {
     fn test_enforce_summary_bound_16k_truncates_on_line_boundary() {
         assert_eq!(MAX_SUMMARY_TOKENS, 4_096);
         assert_eq!(MAX_SUMMARY_BYTES, 16_384);
-        assert_eq!(SUMMARY_MAX_TOKENS, 4_096);
+        assert_eq!(summary_request_max_tokens(160_000), 16_384);
 
         let line = "decision: keep exact identifier foo_bar_1234567890\n";
         let big = line.repeat((MAX_SUMMARY_BYTES / line.len()) + 5);

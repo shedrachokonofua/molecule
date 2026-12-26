@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Results longer than this many characters are cut and a note is appended.
-pub const RESULT_CAP_CHARS: usize = 24_000;
+pub const RESULT_CAP_CHARS: usize = 10_000;
 
 /// Read-only calls run in parallel up to this many per turn.
 pub const MAX_PARALLEL_READ_ONLY: usize = 8;
@@ -132,8 +132,8 @@ pub fn is_builtin_read_only(name: &str) -> bool {
 }
 
 /// Head and tail sizes kept inline when offloading a long tool output.
-const OFFLOAD_HEAD_CHARS: usize = 12_000;
-const OFFLOAD_TAIL_CHARS: usize = 10_000;
+const OFFLOAD_HEAD_CHARS: usize = 4_000;
+const OFFLOAD_TAIL_CHARS: usize = 4_000;
 
 /// Sanitizes a tool call id into a safe single filename component.
 pub(crate) fn sanitize_handle_id(call_id: &str) -> String {
@@ -2690,8 +2690,9 @@ mod builtin_dispatch_tests {
             "x".repeat(RESULT_CAP_CHARS + 5_000)
         );
         let capped = cap_result_with_offload(&big, "call/123", Some(&offload));
-        assert!(capped.starts_with(head_marker));
-        assert!(capped.ends_with(tail_marker));
+        assert!(capped.chars().count() <= 10_000);
+        assert!(capped.starts_with(&big[..4_000]));
+        assert!(capped.ends_with(&big[big.len() - 4_000..]));
         assert!(
             capped.contains("call_123.txt"),
             "must include offload path handle"
@@ -2704,7 +2705,7 @@ mod builtin_dispatch_tests {
 
     #[test]
     fn test_cap_result_with_offload_compacts_pretty_json_losslessly() {
-        let rows: Vec<serde_json::Value> = (0..450)
+        let rows: Vec<serde_json::Value> = (0..200)
             .map(|i| serde_json::json!({"id": i, "ok": true, "ns": "prod"}))
             .collect();
         let pretty = serde_json::to_string_pretty(&rows).unwrap();
@@ -2713,7 +2714,7 @@ mod builtin_dispatch_tests {
         assert!(capped.chars().count() <= RESULT_CAP_CHARS);
         assert!(!capped.contains("TRUNCATED"));
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&capped).unwrap();
-        assert_eq!(parsed.len(), 450);
+        assert_eq!(parsed, rows);
     }
 
     #[test]
