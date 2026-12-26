@@ -40,14 +40,75 @@ interface remote {
         timeout-ms: option<u64>,
     }
 
+    variant exec-outcome {
+        exited(s32),
+        signaled(s32),
+        timed-out,
+        not-started(string),
+        lost(string),
+    }
+
     record exec-output {
-        /// `none` when the process was killed (timeout or signal).
-        exit-code: option<s32>,
+        outcome: exec-outcome,
         stdout: list<u8>,
         stderr: list<u8>,
-        /// Output beyond the host's per-stream bound was dropped.
-        truncated: bool,
-        timed-out: bool,
+        /// Bytes dropped from the front of stdout (tail kept).
+        stdout-dropped-bytes: u64,
+        /// Bytes dropped from the front of stderr (tail kept).
+        stderr-dropped-bytes: u64,
+        /// Milliseconds spent queued waiting for placement before start.
+        queue-ms: u64,
+        /// Milliseconds spent restoring/preparing workspace mounts before start.
+        restore-ms: u64,
+        /// Milliseconds spent executing after start.
+        exec-ms: u64,
+        /// True when the requested timeout was clamped to the host maximum.
+        timeout-clamped: bool,
+        /// Effective timeout applied to execution, in milliseconds.
+        effective-timeout-ms: option<u64>,
+    }
+
+    enum remote-job-state {
+        running,
+        stopping,
+        finished,
+    }
+
+    record job-start-request {
+        /// Caller-supplied id (idempotent by id).
+        id: string,
+        /// A bash script.
+        command: string,
+        /// Root-relative working directory; empty is the root.
+        cwd: string,
+        env: list<tuple<string, string>>,
+        stdin: list<u8>,
+        /// Requested bound. The host clamps it to its own maximum and to
+        /// the run's deadline.
+        timeout-ms: option<u64>,
+        /// True for background jobs that outlive the turn.
+        background: bool,
+        /// Short display label.
+        label: string,
+    }
+
+    record job-start-reply {
+        id: string,
+        state: remote-job-state,
+        queue-ms: u64,
+        restore-ms: u64,
+        timeout-clamped: bool,
+        effective-timeout-ms: option<u64>,
+    }
+
+    record job-read-reply {
+        id: string,
+        bytes: list<u8>,
+        next-cursor: u64,
+        state: remote-job-state,
+        outcome: option<exec-outcome>,
+        exec-ms: u64,
+        dropped-bytes: u64,
     }
 
     record grep-match {
@@ -62,6 +123,12 @@ interface remote {
     describe: func() -> option<info>;
     /// Run one bash script.
     exec: func(call-id: string, req: exec-request) -> result<exec-output, string>;
+    /// Start a supervised remote command job (idempotent by `req.id`).
+    start-job: func(call-id: string, req: job-start-request) -> result<job-start-reply, string>;
+    /// Read bytes from a started job's ordered log starting at `cursor`.
+    read-job: func(call-id: string, id: string, cursor: u64, wait-ms: u64, max-bytes: u64) -> result<job-read-reply, string>;
+    /// Stop a started job (SIGTERM, then SIGKILL).
+    stop-job: func(call-id: string, id: string) -> result<job-read-reply, string>;
     /// Read a whole file, refusing one larger than `max-bytes`.
     read-file: func(call-id: string, path: string, max-bytes: u64) -> result<list<u8>, fs-error>;
     /// Create or overwrite a file, creating parent directories. With

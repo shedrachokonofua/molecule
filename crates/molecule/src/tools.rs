@@ -227,13 +227,20 @@ pub fn cap_result_with_offload(text: &str, call_id: &str, offload_dir: Option<&P
             // Removing pretty-print whitespace alone fit losslessly under the cap.
             return format!("{open_fence}{compact}{close_fence}");
         }
+        let prior_truncated = text.contains(crate::remote::REMOTE_TRUNCATION_MARKER)
+            || text.contains("[output truncated by the remote workspace]");
+        let saved_label = if prior_truncated {
+            "captured output (earlier bytes were dropped upstream)"
+        } else {
+            "full output"
+        };
         let note = match &saved_path {
             Some(path) => format!(
-                "full output ({} bytes) saved to {}; use read_file with path, offset and limit to inspect omitted entries",
+                "{saved_label} ({} bytes) saved to {}; use read_file with path, offset and limit to inspect omitted entries",
                 text.len(),
                 path.display()
             ),
-            None => "full output not saved".to_string(),
+            None => format!("{saved_label} not saved"),
         };
         let footer = format!(
             "\n\n[... JSON structurally truncated from {} bytes; {note} ...]",
@@ -259,13 +266,20 @@ pub fn cap_result_with_offload(text: &str, call_id: &str, offload_dir: Option<&P
     let lines = text.lines().count();
     let head_line = text[..head_end].bytes().filter(|b| *b == b'\n').count() + 1;
     let tail_line = text[..tail_start].bytes().filter(|b| *b == b'\n').count() + 1;
+    let prior_truncated = text.contains(crate::remote::REMOTE_TRUNCATION_MARKER)
+        || text.contains("[output truncated by the remote workspace]");
+    let saved_label = if prior_truncated {
+        "captured output (earlier bytes were dropped upstream)"
+    } else {
+        "full output"
+    };
     let note = match saved_path {
         Some(path) => format!(
-            "full output ({} bytes, {lines} lines) saved to {}; preview reaches line {head_line} and resumes at line {tail_line}; use read_file with path, offset and limit to page it, and column to continue a split line",
+            "{saved_label} ({} bytes, {lines} lines) saved to {}; preview reaches line {head_line} and resumes at line {tail_line}; use read_file with path, offset and limit to page it, and column to continue a split line",
             text.len(),
             path.display()
         ),
-        None => "full output not saved".to_string(),
+        None => format!("{saved_label} not saved"),
     };
     format!(
         "{}\n\n[... {elided} chars elided; {note} ...]\n\n{}",
@@ -2141,12 +2155,8 @@ impl Builtins {
             .get("run_in_background")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        if self.files.remote().is_some() {
-            if background {
-                return Err(
-                    "bash: run_in_background is not supported with a remote workspace".to_string(),
-                );
-            }
+        let is_remote = self.files.remote().is_some();
+        if is_remote && !background {
             let timeout_ms = args.get("timeout").and_then(serde_json::Value::as_u64);
             return self.run_remote_bash(command, timeout_ms);
         }
@@ -2156,13 +2166,16 @@ impl Builtins {
         let Some(jobs) = self.jobs.clone() else {
             return Err("bash: run_in_background is not supported by this runtime".to_string());
         };
-        let cwd = self
-            .shell
-            .as_ref()
-            .map(|session| session.working_dir())
-            .unwrap_or_else(|| self.files.root().to_path_buf())
-            .to_string_lossy()
-            .into_owned();
+        let cwd = if is_remote {
+            String::new()
+        } else {
+            self.shell
+                .as_ref()
+                .map(|session| session.working_dir())
+                .unwrap_or_else(|| self.files.root().to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        };
         let label = args
             .get("description")
             .and_then(serde_json::Value::as_str)
@@ -2200,11 +2213,14 @@ impl Builtins {
                 ready_log,
             })
         };
-        let env = self
-            .shell
-            .as_ref()
-            .map(|session| session.exported_env())
-            .unwrap_or_default();
+        let env = if is_remote {
+            Vec::new()
+        } else {
+            self.shell
+                .as_ref()
+                .map(|session| session.exported_env())
+                .unwrap_or_default()
+        };
         let native_id = self
             .runtime
             .block_on(jobs.start(&crate::bash::BackgroundScript {
@@ -2696,9 +2712,27 @@ mod builtin_dispatch_tests {
             capped.contains("call_123.txt"),
             "must include offload path handle"
         );
+        assert!(capped.contains("full output"));
         assert_eq!(
             std::fs::read_to_string(offload.join("call_123.txt")).unwrap(),
             big
+        );
+    }
+
+    #[test]
+    fn test_cap_result_with_offload_honest_when_remote_dropped_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let offload = dir.path().join("outputs");
+        let big = format!(
+            "{}\n[output truncated: 4096 {}]",
+            "y".repeat(RESULT_CAP_CHARS + 5_000),
+            crate::remote::REMOTE_TRUNCATION_MARKER
+        );
+        let capped = cap_result_with_offload(&big, "call/remote", Some(&offload));
+        assert!(!capped.contains("full output"), "{capped}");
+        assert!(
+            capped.contains("captured output (earlier bytes were dropped upstream)"),
+            "{capped}"
         );
     }
 

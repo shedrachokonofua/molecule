@@ -1514,12 +1514,15 @@ impl McpToolProvider {
             server: Option<String>,
             #[serde(default)]
             limit: Option<usize>,
+            #[serde(default, rename = "includeSchema")]
+            include_schema: bool,
         }
         let Search {
             query,
             names,
             server,
             limit,
+            include_schema,
         } = serde_json::from_str(args_json).map_err(|error| {
             anyhow::anyhow!(
                 "{} takes {{\"query\": \"...\"}} or {{\"names\": [\"...\"]}}: {error}",
@@ -1754,9 +1757,11 @@ impl McpToolProvider {
                         Value::Array(param_docs.into_iter().map(Value::String).collect()),
                     );
                 }
-                obj.insert("parameters".to_owned(), input_val);
-                if let Some(out_schema) = out_val {
-                    obj.insert("outputSchema".to_owned(), out_schema);
+                if include_schema {
+                    obj.insert("parameters".to_owned(), input_val);
+                    if let Some(out_schema) = out_val {
+                        obj.insert("outputSchema".to_owned(), out_schema);
+                    }
                 }
                 if let Some(ann) = &granted.tool.annotations
                     && let Ok(v) = serde_json::to_value(ann)
@@ -3742,6 +3747,10 @@ fn mcp_search_spec(names: &MetaToolNames, deferred: &[&GrantedTool]) -> ToolSpec
                 "limit": {
                     "type": "integer",
                     "description": format!("Maximum tools to return (default {MCP_SEARCH_MAX}, max {MCP_SEARCH_MAX_LIMIT}).")
+                },
+                "includeSchema": {
+                    "type": "boolean",
+                    "description": "Include raw JSON parameters/outputSchema in addition to TypeScript signature and paramDocs (default false)."
                 }
             }
         })
@@ -5399,7 +5408,22 @@ mod tests {
                 .unwrap()
                 .contains("id: number")
         );
+        assert!(lookup_val["tools"][0].get("parameters").is_none());
+        assert!(lookup_val["tools"][0].get("outputSchema").is_none());
         assert_eq!(lookup_val["notFound"], json!(["missing_one"]));
+
+        let with_schema = provider
+            .invoke(
+                provider.meta_names.search_tools.clone(),
+                json!({ "names": ["read_item"], "includeSchema": true }).to_string(),
+            )
+            .await
+            .unwrap();
+        let with_schema_val: Value = serde_json::from_str(&with_schema).unwrap();
+        assert!(
+            with_schema_val[0].get("parameters").is_some(),
+            "{with_schema_val}"
+        );
 
         // Phase 5: local validation catches missing/bad args and misspelled tool names with 0 network calls.
         let bad_args = provider

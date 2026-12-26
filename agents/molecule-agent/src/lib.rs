@@ -198,8 +198,9 @@ fn sort_by_name<T>(items: &mut [T], name_of: impl Fn(&T) -> &str) {
 /// Kept apart from the local descriptions so each can change on its own.
 #[cfg(any(test, target_arch = "wasm32"))]
 mod remote_specs {
-    /// `bash` parameters in remote mode: no background jobs, an optional timeout.
-    pub const BASH_PARAMETERS: &str = r#"{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"timeout":{"type":"integer","minimum":1,"description":"Milliseconds before the command is killed; the host caps it"}},"required":["command"]}"#;
+    /// `bash` parameters in remote mode: supports `run_in_background` and an
+    /// optional timeout (visibly capped at 600000 ms / 600s by the host).
+    pub const BASH_PARAMETERS: &str = r#"{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":600000,"description":"Milliseconds before the command is killed once started (default and max 600000 ms / 600s; larger values are clamped and noted)"},"run_in_background":{"type":"boolean","description":"Start the command as a durable session job and return its id immediately; inspect or stop it with the `jobs` tool"}},"required":["command"]}"#;
 
     /// The remote-mode description of built-in `name`, or `None` to keep the
     /// local one.
@@ -209,7 +210,7 @@ mod remote_specs {
         match name {
             "bash" => {
                 let mut text = String::from(
-                    "Run a bash script in the workspace, which is a native Linux environment (not a sandboxed wasm shell): installed toolchains and binaries are available. Each call is a fresh bash process starting at the workspace root, so `cd` and exported variables do not carry over between calls; chain dependent steps with `&&`. Output is returned when the command exits. Background jobs (run_in_background) are not available; set `timeout` (milliseconds) to bound a long command.",
+                    "Run a bash script in the workspace, which is a native Linux environment (not a sandboxed wasm shell): installed toolchains and binaries are available. Each call is a fresh bash process starting at the workspace root, so `cd` and exported variables do not carry over between calls; chain dependent steps with `&&`. Foreground commands are bounded by `timeout` (milliseconds, default and max 600000 ms / 600s; larger values are clamped and reported) once execution starts. For long-running builds or servers, set `run_in_background: true` to return a durable job id immediately and inspect or stop it with the `jobs` tool.",
                 );
                 let environment = environment.trim();
                 if !environment.is_empty() {
@@ -253,12 +254,13 @@ mod tests {
         assert!(text.contains("native Linux environment"));
         assert!(text.contains("Environment: rust 1.99 via flake"));
         assert!(text.contains("cargo, rg"));
-        assert!(text.contains("not available"));
+        assert!(text.contains("run_in_background"));
+        assert!(text.contains("600000 ms / 600s"));
         assert!(super::remote_specs::description("update_plan", "", &[]).is_none());
         let params: serde_json::Value =
             serde_json::from_str(super::remote_specs::BASH_PARAMETERS).unwrap();
-        assert!(params["properties"].get("run_in_background").is_none());
-        assert!(params["properties"].get("timeout").is_some());
+        assert!(params["properties"].get("run_in_background").is_some());
+        assert_eq!(params["properties"]["timeout"]["maximum"], 600_000);
     }
 
     #[test]
@@ -613,11 +615,8 @@ mod component {
             };
 
             let shell_enabled = req.config.shell_enabled;
-            // A remote workspace runs every shell and file tool remotely and
-            // has no session background jobs.
             let remote = self::molecule::workspace::remote::describe();
-            let has_jobs =
-                shell_enabled && remote.is_none() && self::molecule::agent::jobs::enabled();
+            let has_jobs = shell_enabled && self::molecule::agent::jobs::enabled();
             // One `molecule:tools/call.list` per run: it is a host round trip
             // (for MCP, one per server), so both the model's tool specs and the
             // embedder name set below derive from this single result.
@@ -1291,6 +1290,32 @@ mod component {
         }
     }
 
+    fn sdk_exec_outcome(
+        outcome: self::molecule::workspace::remote::ExecOutcome,
+    ) -> ::molecule::remote::RemoteExecOutcome {
+        use self::molecule::workspace::remote::ExecOutcome;
+        use ::molecule::remote::RemoteExecOutcome;
+        match outcome {
+            ExecOutcome::Exited(code) => RemoteExecOutcome::Exited(code),
+            ExecOutcome::Signaled(sig) => RemoteExecOutcome::Signaled(sig),
+            ExecOutcome::TimedOut => RemoteExecOutcome::TimedOut,
+            ExecOutcome::NotStarted(reason) => RemoteExecOutcome::NotStarted(reason),
+            ExecOutcome::Lost(reason) => RemoteExecOutcome::Lost(reason),
+        }
+    }
+
+    fn sdk_job_state(
+        state: self::molecule::workspace::remote::RemoteJobState,
+    ) -> ::molecule::remote::RemoteJobState {
+        use self::molecule::workspace::remote::RemoteJobState as WitState;
+        use ::molecule::remote::RemoteJobState;
+        match state {
+            WitState::Running => RemoteJobState::Running,
+            WitState::Stopping => RemoteJobState::Stopping,
+            WitState::Finished => RemoteJobState::Finished,
+        }
+    }
+
     impl ::molecule::remote::RemoteHost for WitRemote {
         fn info(&self) -> &::molecule::remote::RemoteInfo {
             &self.info
@@ -1313,11 +1338,84 @@ mod component {
                 },
             )?;
             Ok(::molecule::remote::RemoteExecOutput {
-                exit_code: out.exit_code,
+                outcome: sdk_exec_outcome(out.outcome),
                 stdout: out.stdout,
                 stderr: out.stderr,
-                truncated: out.truncated,
-                timed_out: out.timed_out,
+                stdout_dropped_bytes: out.stdout_dropped_bytes,
+                stderr_dropped_bytes: out.stderr_dropped_bytes,
+                queue_ms: out.queue_ms,
+                restore_ms: out.restore_ms,
+                exec_ms: out.exec_ms,
+                timeout_clamped: out.timeout_clamped,
+                effective_timeout_ms: out.effective_timeout_ms,
+            })
+        }
+
+        fn start_job(
+            &self,
+            call_id: &str,
+            req: ::molecule::remote::RemoteJobStart,
+        ) -> Result<::molecule::remote::RemoteJobStarted, String> {
+            use self::molecule::workspace::remote as wit;
+            let reply = wit::start_job(
+                call_id,
+                &wit::JobStartRequest {
+                    id: req.id,
+                    command: req.command,
+                    cwd: req.cwd,
+                    env: req.env,
+                    stdin: req.stdin,
+                    timeout_ms: req.timeout_ms,
+                    background: req.background,
+                    label: req.label,
+                },
+            )?;
+            Ok(::molecule::remote::RemoteJobStarted {
+                id: reply.id,
+                state: sdk_job_state(reply.state),
+                queue_ms: reply.queue_ms,
+                restore_ms: reply.restore_ms,
+                timeout_clamped: reply.timeout_clamped,
+                effective_timeout_ms: reply.effective_timeout_ms,
+            })
+        }
+
+        fn read_job(
+            &self,
+            call_id: &str,
+            id: &str,
+            cursor: u64,
+            wait_ms: u64,
+            max_bytes: u64,
+        ) -> Result<::molecule::remote::RemoteJobRead, String> {
+            let reply = self::molecule::workspace::remote::read_job(
+                call_id, id, cursor, wait_ms, max_bytes,
+            )?;
+            Ok(::molecule::remote::RemoteJobRead {
+                id: reply.id,
+                bytes: reply.bytes,
+                next_cursor: reply.next_cursor,
+                state: sdk_job_state(reply.state),
+                outcome: reply.outcome.map(sdk_exec_outcome),
+                exec_ms: reply.exec_ms,
+                dropped_bytes: reply.dropped_bytes,
+            })
+        }
+
+        fn stop_job(
+            &self,
+            call_id: &str,
+            id: &str,
+        ) -> Result<::molecule::remote::RemoteJobRead, String> {
+            let reply = self::molecule::workspace::remote::stop_job(call_id, id)?;
+            Ok(::molecule::remote::RemoteJobRead {
+                id: reply.id,
+                bytes: reply.bytes,
+                next_cursor: reply.next_cursor,
+                state: sdk_job_state(reply.state),
+                outcome: reply.outcome.map(sdk_exec_outcome),
+                exec_ms: reply.exec_ms,
+                dropped_bytes: reply.dropped_bytes,
             })
         }
 

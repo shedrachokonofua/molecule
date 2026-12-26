@@ -541,6 +541,10 @@ impl Host {
         } else {
             workspace
         };
+        let workspace = workspace.clone().with_scratch_tmp().unwrap_or_else(|error| {
+            tracing::warn!(error = %format_args!("{error:#}"), "isolated /tmp scratch unavailable");
+            workspace
+        });
         let mut run_state = RunState::from_config(&self.config, workspace.clone(), "root");
         run_state.shell_enabled = effective_shell;
         run_state.deadline_at = budget_deadline_at;

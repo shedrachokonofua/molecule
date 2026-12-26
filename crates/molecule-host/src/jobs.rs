@@ -98,6 +98,11 @@ struct Job {
 
 enum JobBody {
     Command(Arc<tokio::sync::Mutex<ChildProcess>>),
+    RemoteCommand {
+        remote: Arc<dyn crate::hooks::RemoteWorkspace>,
+        job_id: String,
+        ctx: crate::hooks::RemoteCallContext,
+    },
     Agent(Option<ChildHandle>),
     Finished,
 }
@@ -631,6 +636,66 @@ impl SessionJobs {
         Ok(native_id)
     }
 
+    /// Insert a supervised remote command job already started on `remote`
+    /// under `remote_job_id`, polling its ordered log until completion.
+    pub async fn insert_remote_command_id(
+        &self,
+        native_id: String,
+        job: CommandJob,
+        remote: Arc<dyn crate::hooks::RemoteWorkspace>,
+        remote_job_id: String,
+        ctx: crate::hooks::RemoteCallContext,
+    ) -> Result<String, String> {
+        self.ensure_open()?;
+        let origin = self
+            .origin_for_parent(job.parent_native_id.as_deref())
+            .await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(Notify::new());
+        let readiness = Readiness::new(&job.launch)?;
+        let record = Job {
+            native_id: native_id.clone(),
+            kind: JobKind::Command,
+            disposition: job.launch.disposition,
+            label: job.label,
+            parent_tool_call_id: job.launch.tool_call_id,
+            parent_native_id: job.parent_native_id,
+            command: Some(job.command),
+            cwd: Some(job.cwd),
+            state: JobState::Running,
+            exit_code: None,
+            summary: None,
+            result_json: None,
+            output: OutputLog::new(),
+            mode: job.launch.mode,
+            name: job.launch.name.clone(),
+            ready: false,
+            body: JobBody::RemoteCommand {
+                remote: Arc::clone(&remote),
+                job_id: remote_job_id.clone(),
+                ctx: ctx.clone(),
+            },
+            stop: stop.clone(),
+            wake: wake.clone(),
+            abort: None,
+            origin,
+            finished_seq: None,
+        };
+        self.inner
+            .jobs
+            .write()
+            .await
+            .insert(native_id.clone(), record);
+        self.acknowledge(&native_id).await?;
+        let jobs = self.clone();
+        let id = native_id.clone();
+        tokio::spawn(async move {
+            jobs.drive_remote_command(id, remote, remote_job_id, ctx, stop, readiness)
+                .await;
+        });
+        Ok(native_id)
+    }
+
     /// Insert an agent job whose task is prepared but waits for registration.
     pub async fn insert_agent(
         &self,
@@ -712,7 +777,7 @@ impl SessionJobs {
             };
             match &mut job.body {
                 JobBody::Agent(slot) => slot.take(),
-                JobBody::Command(_) | JobBody::Finished => None,
+                JobBody::Command(_) | JobBody::RemoteCommand { .. } | JobBody::Finished => None,
             }
         };
         let Some(mut handle) = handle else {
@@ -1041,6 +1106,108 @@ impl SessionJobs {
         }
     }
 
+    async fn drive_remote_command(
+        &self,
+        native_id: String,
+        remote: Arc<dyn crate::hooks::RemoteWorkspace>,
+        remote_job_id: String,
+        ctx: crate::hooks::RemoteCallContext,
+        stop: Arc<AtomicBool>,
+        mut readiness: Readiness,
+    ) {
+        let mut cursor = 0u64;
+        let mut transient_errors = 0u32;
+        loop {
+            if stop.load(Ordering::SeqCst) || self.session_stopping() {
+                if let Ok(stopped) = remote.stop_job(&ctx, &remote_job_id).await {
+                    if !stopped.bytes.is_empty() {
+                        let mut jobs = self.inner.jobs.write().await;
+                        if let Some(job) = jobs.get_mut(&native_id) {
+                            job.output.push(&stopped.bytes);
+                        }
+                    }
+                    if let Some(outcome) = stopped.outcome {
+                        let (state, exit_code, summary) = remote_outcome_to_job(outcome, true);
+                        self.finish_command(&native_id, state, exit_code, Some(summary))
+                            .await;
+                        return;
+                    }
+                }
+                self.finish_command(
+                    &native_id,
+                    JobState::Canceled,
+                    None,
+                    Some("stopped".to_string()),
+                )
+                .await;
+                return;
+            }
+            match remote
+                .read_job(
+                    &ctx,
+                    &remote_job_id,
+                    cursor,
+                    Duration::from_secs(15),
+                    OUTPUT_READ_LIMIT,
+                )
+                .await
+            {
+                Ok(reply) => {
+                    transient_errors = 0;
+                    cursor = reply.next_cursor;
+                    if !reply.bytes.is_empty() {
+                        let matched = readiness.observe(&reply.bytes);
+                        let ready_snapshot = {
+                            let mut jobs = self.inner.jobs.write().await;
+                            if let Some(job) = jobs.get_mut(&native_id) {
+                                job.output.push(&reply.bytes);
+                                if matched && !job.ready {
+                                    job.ready = true;
+                                    job.wake.notify_waiters();
+                                    Some(job.snapshot())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(snapshot) = ready_snapshot {
+                            readiness.clear();
+                            self.notify_changed(snapshot).await;
+                        }
+                    }
+                    if reply.state == crate::hooks::RemoteJobState::Finished {
+                        let outcome = reply.outcome.unwrap_or_else(|| {
+                            crate::hooks::RemoteExecOutcome::Lost(
+                                "remote job finished without an outcome".to_string(),
+                            )
+                        });
+                        let stopped = stop.load(Ordering::SeqCst) || self.session_stopping();
+                        let (state, exit_code, summary) = remote_outcome_to_job(outcome, stopped);
+                        self.finish_command(&native_id, state, exit_code, Some(summary))
+                            .await;
+                        return;
+                    }
+                }
+                Err(error) => {
+                    transient_errors = transient_errors.saturating_add(1);
+                    if transient_errors >= 5 {
+                        self.finish_command(
+                            &native_id,
+                            JobState::Lost,
+                            None,
+                            Some(format!("lost: {error:#}")),
+                        )
+                        .await;
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+
     async fn finish_command(
         &self,
         native_id: &str,
@@ -1094,6 +1261,15 @@ impl SessionJobs {
                 } else {
                     match &job.body {
                         JobBody::Command(child) => Some(JobCancel::Command(child.clone())),
+                        JobBody::RemoteCommand {
+                            remote,
+                            job_id,
+                            ctx,
+                        } => Some(JobCancel::RemoteCommand {
+                            remote: Arc::clone(remote),
+                            job_id: job_id.clone(),
+                            ctx: ctx.clone(),
+                        }),
                         JobBody::Agent(_) | JobBody::Finished => None,
                     }
                 }
@@ -1103,6 +1279,13 @@ impl SessionJobs {
             Some(JobCancel::Agent(handle)) => handle.abort(),
             Some(JobCancel::Command(child)) => {
                 child.lock().await.terminate().await;
+            }
+            Some(JobCancel::RemoteCommand {
+                remote,
+                job_id,
+                ctx,
+            }) => {
+                let _ = remote.stop_job(&ctx, &job_id).await;
             }
             None => {}
         }
@@ -1155,6 +1338,41 @@ impl SessionJobs {
 enum JobCancel {
     Agent(ChildAbort),
     Command(Arc<tokio::sync::Mutex<ChildProcess>>),
+    RemoteCommand {
+        remote: Arc<dyn crate::hooks::RemoteWorkspace>,
+        job_id: String,
+        ctx: crate::hooks::RemoteCallContext,
+    },
+}
+
+fn remote_outcome_to_job(
+    outcome: crate::hooks::RemoteExecOutcome,
+    stopped: bool,
+) -> (JobState, Option<i32>, String) {
+    use crate::hooks::RemoteExecOutcome;
+    if stopped {
+        return match outcome {
+            RemoteExecOutcome::Exited(code) => {
+                (JobState::Canceled, Some(code), format!("exit {code}"))
+            }
+            RemoteExecOutcome::Signaled(sig) => {
+                (JobState::Canceled, None, format!("killed by signal {sig}"))
+            }
+            other => (JobState::Canceled, None, other.as_str().to_string()),
+        };
+    }
+    match outcome {
+        RemoteExecOutcome::Exited(0) => (JobState::Succeeded, Some(0), "exit 0".to_string()),
+        RemoteExecOutcome::Exited(code) => (JobState::Failed, Some(code), format!("exit {code}")),
+        RemoteExecOutcome::Signaled(sig) => {
+            (JobState::Failed, None, format!("killed by signal {sig}"))
+        }
+        RemoteExecOutcome::TimedOut => (JobState::Failed, None, "timed out".to_string()),
+        RemoteExecOutcome::NotStarted(reason) => {
+            (JobState::Failed, None, format!("not started: {reason}"))
+        }
+        RemoteExecOutcome::Lost(reason) => (JobState::Lost, None, format!("lost: {reason}")),
+    }
 }
 
 /// Build the command spec for one whole bash script.

@@ -97,11 +97,13 @@ impl RemoteHost for DirRemote {
             .output()
             .map_err(|e| e.to_string())?;
         Ok(RemoteExecOutput {
-            exit_code: out.status.code(),
+            outcome: match out.status.code() {
+                Some(code) => molecule::remote::RemoteExecOutcome::Exited(code),
+                None => molecule::remote::RemoteExecOutcome::Signaled(0),
+            },
             stdout: out.stdout,
             stderr: out.stderr,
-            truncated: false,
-            timed_out: false,
+            ..Default::default()
         })
     }
 
@@ -442,7 +444,7 @@ fn bash_runs_natively_in_the_remote_root() {
         )
         .unwrap_err();
     assert!(
-        background.contains("not supported with a remote workspace"),
+        background.contains("not supported by this runtime"),
         "{background}"
     );
     assert!(!f.builtins.handles("jobs"));

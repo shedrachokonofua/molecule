@@ -368,25 +368,37 @@ impl crate::hooks::RemoteWorkspace for LocalRemoteWorkspace {
         match tokio::time::timeout(req.timeout, child.wait_with_output()).await {
             Ok(output) => {
                 let output = output?;
+                let outcome = match output.status.code() {
+                    Some(code) => crate::hooks::RemoteExecOutcome::Exited(code),
+                    None => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::process::ExitStatusExt as _;
+                            crate::hooks::RemoteExecOutcome::Signaled(
+                                output.status.signal().unwrap_or(0),
+                            )
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            crate::hooks::RemoteExecOutcome::Signaled(0)
+                        }
+                    }
+                };
                 let mut out = crate::hooks::RemoteExecOutput {
-                    exit_code: output.status.code(),
+                    outcome,
                     stdout: output.stdout,
                     stderr: output.stderr,
-                    truncated: false,
-                    timed_out: false,
+                    ..Default::default()
                 };
-                for stream in [&mut out.stdout, &mut out.stderr] {
-                    if stream.len() > req.max_output_bytes {
-                        stream.truncate(req.max_output_bytes);
-                        out.truncated = true;
-                    }
-                }
+                out.stdout_dropped_bytes =
+                    crate::remote::cap_tail(&mut out.stdout, req.max_output_bytes);
+                out.stderr_dropped_bytes =
+                    crate::remote::cap_tail(&mut out.stderr, req.max_output_bytes);
                 Ok(out)
             }
             // Dropping the future kills the child (`kill_on_drop`).
             Err(_) => Ok(crate::hooks::RemoteExecOutput {
-                exit_code: None,
-                timed_out: true,
+                outcome: crate::hooks::RemoteExecOutcome::TimedOut,
                 ..Default::default()
             }),
         }
