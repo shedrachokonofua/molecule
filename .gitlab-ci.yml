@@ -16,6 +16,22 @@ stages:
 # (componentize-py needs glibc 2.39).
 image: rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6
 
+variables:
+  CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
+
+# Registry and target cache keyed on Cargo.lock, so a pipeline whose
+# dependencies did not change reuses the previous compile.
+default:
+  cache:
+    key:
+      files:
+        - Cargo.lock
+      prefix: cargo
+    paths:
+      - .cargo-home/
+      - target/
+    policy: pull
+
 include:
   - project: so/ci-templates
     ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
@@ -33,14 +49,21 @@ include:
       dockerfile: deploy/ci/Dockerfile
       input_paths: "deploy/ci rust-toolchain.toml"
 
+build:ci:
+  cache: []
+
+build:ci:mr:
+  cache: []
+
 # TODO: Bump rust-toolchain.toml from 1.99.0 to 1.100.1 (and update
-# crates/molecule-host/tests/spine.rs + deploy/ci/Dockerfile). Kept inline on
-# build-stack-heavy because spine.rs pins the top-level image and exact job
-# names/scripts, and templates-v2/rust-workspace has no extra rustup targets
-# input for wasm32-wasip1/wasm32-wasip2 (nor component install for custom
+# crates/molecule-host/tests/spine.rs + deploy/ci/Dockerfile). Kept inline
+# because spine.rs pins the top-level image and exact job names/scripts, and
+# templates-v2/rust-workspace has no extra rustup targets input for
+# wasm32-wasip1/wasm32-wasip2 (nor component install for custom
 # toolchain_image).
 fmt:
-  tags: [build-stack-heavy]
+  tags: [build-stack-light]
+  cache: []
   needs:
     - job: build:ci
       optional: true
@@ -61,6 +84,16 @@ clippy:
 
 test:
   tags: [build-stack-heavy]
+  # The one cache writer: two writers of one key race.
+  cache:
+    key:
+      files:
+        - Cargo.lock
+      prefix: cargo
+    paths:
+      - .cargo-home/
+      - target/
+    policy: pull-push
   needs:
     - job: build:ci
       optional: true
