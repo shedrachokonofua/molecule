@@ -1683,6 +1683,12 @@ mod component {
     }
 
     impl ToolHost for WitTools {
+        fn reset_skill_routing(&mut self) {
+            if let Some(routing) = &mut self.routing {
+                *routing = Default::default();
+            }
+        }
+
         fn suggest_skill(
             &mut self,
             input: &str,

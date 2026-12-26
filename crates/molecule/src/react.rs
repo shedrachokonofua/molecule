@@ -279,6 +279,9 @@ pub struct Turn {
 /// Tool boundary. `invoke` returns the observation text; `Err` is an error
 /// observation, not a loop failure.
 pub trait ToolHost {
+    /// Start a fresh routing window on a new run or a committed history fold.
+    fn reset_skill_routing(&mut self) {}
+
     /// Select at most one skill for this step. Activation remains policy gated.
     fn suggest_skill(&mut self, _input: &str, _history: &[Message], _step: u32) -> Option<String> {
         None
@@ -730,6 +733,7 @@ fn run_resumed_inner(
     let pinned_skills_catalog = stored.pinned_skills_catalog;
     let initial_fold_passes = stored.fold_passes;
     tools.restore_session_state(&initial_read_ledger, &initial_seen_agents_md);
+    tools.reset_skill_routing();
     let mut history = stored.history;
     history.push(Message::User(input.to_string()));
     if let Some(schema) = config.answer_schema {
@@ -1473,6 +1477,7 @@ fn fold_history(
     compaction.fold_passes += 1;
     compaction.stub_cooldown_until_tokens = 0;
     tools.reset_seen_agents_md();
+    tools.reset_skill_routing();
     Ok(None)
 }
 
@@ -4551,6 +4556,80 @@ mod loop_tests {
         fn invoke(&mut self, _call: &ToolCall) -> Result<String, String> {
             Ok("y".repeat(tools::RESULT_CAP_CHARS))
         }
+    }
+
+    #[test]
+    fn skill_routing_starts_at_one_and_resumes_after_a_fold() {
+        #[derive(Default)]
+        struct Router {
+            routing: crate::skills::Routing,
+            catalog: crate::skills::Catalog,
+            attempts: Vec<u32>,
+            resets: Vec<u32>,
+            step: u32,
+        }
+        impl ToolHost for Router {
+            fn specs(&self) -> Vec<String> {
+                BulkyTools.specs()
+            }
+            fn is_read_only(&self, _: &str) -> bool {
+                true
+            }
+            fn invoke(&mut self, call: &ToolCall) -> Result<String, String> {
+                BulkyTools.invoke(call)
+            }
+            fn reset_skill_routing(&mut self) {
+                self.resets.push(self.step);
+                self.routing = Default::default();
+            }
+            fn suggest_skill(
+                &mut self,
+                input: &str,
+                history: &[Message],
+                step: u32,
+            ) -> Option<String> {
+                self.step = step;
+                self.routing.select(&self.catalog, input, history, |_, _| {
+                    self.attempts.push(step);
+                    None
+                })
+            }
+        }
+        let mut tools = Router::default();
+        tools.catalog.extend_remote("mcp", &[serde_json::json!({
+            "name":"debug","server":"team","description":"workflow","revision":"v1","uri":"skill://test"
+        })]);
+        let mut model = BulkyModel {
+            turns: (0..12)
+                .map(|_| turn_call("read_file", "{}"))
+                .chain([final_turn("done")])
+                .collect(),
+            summaries: 0,
+        };
+        let config = RunConfig {
+            bounds: Bounds {
+                context_window: 20_000,
+                ..bounds(20)
+            },
+            plan_enabled: false,
+            answer_schema: None,
+            answer_repair_attempts: None,
+            max_identical_failures: None,
+        };
+        let out = run(
+            "task",
+            &config,
+            &mut model,
+            &mut tools,
+            &mut Policy { deny: None },
+            &mut Recorder::default(),
+            &mut || 0,
+        );
+        assert_eq!(out.status, Status::Completed);
+        assert!(out.session.fold_passes > 0);
+        assert_eq!(tools.resets.len(), 1 + out.session.fold_passes as usize);
+        assert_eq!(tools.resets[0], 0);
+        assert_eq!(&tools.attempts[..3], &[1, 2, tools.resets[1] + 1]);
     }
 
     /// Every call returns `bytes` of output, so a test sets history size directly.

@@ -295,9 +295,16 @@ pub fn active_skills(
 #[derive(Default)]
 pub struct Routing {
     last_evidence: Option<String>,
+    seen: usize,
+    failed_tools: std::collections::HashSet<String>,
+    misses: u8,
 }
 
 impl Routing {
+    // WIT returns only an optional index. Abstentions and provider failures
+    // share one streak, including mixed pairs. Count only calls to decide.
+    const MISS_LIMIT: u8 = 2;
+
     pub fn select(
         &mut self,
         catalog: &Catalog,
@@ -306,12 +313,26 @@ impl Routing {
         decide: impl FnOnce(&str, &[Skill]) -> Option<usize>,
     ) -> Option<String> {
         use crate::react::Message;
-        let active = active_skills(history);
+        // Folds reset Routing. While paused, check only appended messages.
+        let fresh = history.get(self.seen..).unwrap_or(history);
+        self.seen = history.len();
+        if fresh.iter().any(|m| matches!(m, Message::User(_))) {
+            self.last_evidence = None;
+            self.failed_tools.clear();
+            self.misses = 0;
+        } else if self.misses >= Self::MISS_LIMIT
+            && !fresh
+                .iter()
+                .any(|m| matches!(m, Message::Observation { is_error: true, .. }))
+        {
+            return None;
+        }
+        let user = history.iter().rposition(|m| matches!(m, Message::User(_)));
         let mut calls = std::collections::HashMap::new();
         let mut task = input;
         let mut progress = "";
         let mut observations = std::collections::VecDeque::new();
-        for message in history {
+        for message in &history[user.unwrap_or(0)..] {
             match message {
                 Message::User(text) => {
                     task = text;
@@ -340,6 +361,12 @@ impl Routing {
                         "load_skill" | "search_skills" | "read_skill_file" => {}
                         name if name.starts_with("mcp__") && name.ends_with("__mcp_skills") => {}
                         _ => {
+                            // Tool observations carry only a failure bit. Use the
+                            // tool name as the class, never volatile output or IDs.
+                            if *is_error && !self.failed_tools.contains(&call.name) {
+                                self.failed_tools.insert(call.name.clone());
+                                self.misses = 0;
+                            }
                             if observations.len() == 3 {
                                 observations.pop_front();
                             }
@@ -349,6 +376,9 @@ impl Routing {
                 }
                 Message::Nudge(_) => {}
             }
+        }
+        if self.misses >= Self::MISS_LIMIT {
+            return None;
         }
         let mut context = task[..task.floor_char_boundary(2048)].to_owned();
         if !progress.is_empty() {
@@ -367,6 +397,7 @@ impl Routing {
             return None;
         }
         self.last_evidence = Some(digest);
+        let active = active_skills(history);
         let mut counts = std::collections::BTreeMap::new();
         for (s, _) in &catalog.entries {
             *counts.entry(&s.name).or_insert(0usize) += 1;
@@ -390,22 +421,93 @@ impl Routing {
         if candidates.is_empty() {
             return None;
         }
-        let index = decide(&context, &candidates)?;
-        candidates.get(index).map(|s| s.name.clone())
+        let selected = decide(&context, &candidates).and_then(|i| candidates.get(i));
+        self.misses = if selected.is_some() {
+            0
+        } else {
+            self.misses + 1
+        };
+        selected.map(|s| s.name.clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::react::{Message, ToolCall};
 
-    #[test]
-    fn new_evidence_routes_without_sending_skill_bodies_or_reasoning() {
-        use crate::react::{Message, ToolCall};
+    fn routing_catalog() -> Catalog {
         let mut catalog = Catalog::default();
         for name in ["debug", "test"] {
             catalog.extend_remote("mcp",&[json!({"name":name,"server":"team","description":"workflow","revision":"v1","uri":"skill://test"})]);
         }
+        catalog
+    }
+
+    fn observe(history: &mut Vec<Message>, name: &str, is_error: bool) {
+        let id = history.len().to_string();
+        history.push(Message::Assistant {
+            text: String::new(),
+            reasoning: None,
+            reasoning_blocks_json: None,
+            tool_calls: vec![ToolCall {
+                id: id.clone(),
+                name: name.into(),
+                args_json: "{}".into(),
+            }],
+        });
+        history.push(Message::Observation {
+            output: format!("result {id}"),
+            call_id: id,
+            blocks: vec![],
+            is_error,
+        });
+    }
+
+    #[test]
+    fn only_attempts_count_toward_backoff_and_selection_resets_it() {
+        let catalog = routing_catalog();
+        let mut routing = Routing::default();
+        let mut history = vec![Message::User("task".into())];
+        let mut attempts = vec![];
+        for step in 1..=6 {
+            if step > 2 {
+                observe(&mut history, "read_file", false);
+            }
+            routing.select(&catalog, "task", &history, |_, _| {
+                attempts.push(step);
+                (step == 3).then_some(0)
+            });
+        }
+        // Step 2 duplicates the evidence. Steps 4 and 5 both abstain.
+        assert_eq!(attempts, [1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn steer_and_first_failure_per_tool_rearm_a_failing_router() {
+        let catalog = routing_catalog();
+        let mut routing = Routing::default();
+        let mut history = vec![Message::User("task".into())];
+        let mut attempts = vec![];
+        for step in 1..=10 {
+            match step {
+                1 => {}
+                4..=6 => observe(&mut history, "bash", true),
+                7 => observe(&mut history, "grep", true),
+                10 => history.push(Message::User("task".into())),
+                _ => observe(&mut history, "read_file", false),
+            }
+            routing.select(&catalog, "task", &history, |_, _| {
+                attempts.push(step);
+                None // The guest also sees None on provider error or timeout.
+            });
+        }
+        assert_eq!(attempts, [1, 2, 4, 5, 7, 8, 10]);
+    }
+
+    #[test]
+    fn new_evidence_routes_without_sending_skill_bodies_or_reasoning() {
+        let catalog = routing_catalog();
         let mut routing = Routing::default();
         let mut history = vec![Message::User("task".into())];
         assert_eq!(
