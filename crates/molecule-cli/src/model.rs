@@ -176,7 +176,14 @@ impl HttpModelProvider {
                     "stream_options": { "include_usage": true },
                 });
                 if let Some(max_tokens) = request.max_tokens {
-                    body["max_tokens"] = serde_json::Value::from(max_tokens);
+                    // OpenAI reasoning models reject the legacy key. Compatible
+                    // gateways may still require it.
+                    let key = if self.endpoint.starts_with("https://api.openai.com/") {
+                        "max_completion_tokens"
+                    } else {
+                        "max_tokens"
+                    };
+                    body[key] = serde_json::Value::from(max_tokens);
                 }
                 if let Some(key) = &request.cache_key {
                     let clamped = clamp_prompt_cache_key(key);
@@ -223,7 +230,25 @@ impl HttpModelProvider {
                         body["tool_choice"] = serde_json::json!({ "type": "none" });
                     }
                 }
-                if let Some(budget) = thinking_budget {
+                // Newer Claude models reject manual thinking budgets, including
+                // when adaptive thinking is always on.
+                let version = self
+                    .model_name
+                    .strip_prefix("claude-")
+                    .or_else(|| self.model_name.strip_prefix("claude/"))
+                    .and_then(|name| name.split_once('-'));
+                if let Some(effort) = request
+                    .reasoning_effort
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    && let Some((_, version)) = version
+                    && (version == "5"
+                        || version.starts_with("5-")
+                        || matches!(version, "4-7" | "4-8"))
+                {
+                    body["thinking"] = serde_json::json!({ "type": "adaptive" });
+                    body["output_config"] = serde_json::json!({ "effort": effort });
+                } else if let Some(budget) = thinking_budget {
                     body["thinking"] = serde_json::json!({
                         "type": "enabled",
                         "budget_tokens": budget,
@@ -2696,6 +2721,34 @@ data: {"type":"message_stop"}
         let oai_hist = oai.build_request_body(&req_with_history);
         assert_eq!(oai_hist["tools"], serde_json::json!([]));
         assert!(oai_hist.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn compaction_budget_and_low_effort_use_provider_wire_fields() {
+        let request = ChatRequest {
+            messages: vec![make_msg(Role::User, "summarize")],
+            tools: vec![],
+            max_tokens: Some(16_384),
+            tool_choice: ToolChoice::None,
+            reasoning_effort: Some("low".into()),
+            cache_key: None,
+        };
+        let body = |api, url: &str, name: &str| {
+            HttpModelProvider::new(client().unwrap(), url, api, Some(name.into()), None)
+                .build_request_body(&request)
+        };
+        let openai = body(Api::Openai, "https://api.openai.com/v1", "gpt-5");
+        assert_eq!(openai["max_completion_tokens"], 16_384);
+        assert!(openai.get("max_tokens").is_none());
+        assert_eq!(openai["reasoning_effort"], "low");
+        let claude = body(
+            Api::Anthropic,
+            "https://example.invalid",
+            "claude-sonnet-5-6",
+        );
+        assert_eq!(claude["max_tokens"], 16_384);
+        assert_eq!(claude["output_config"]["effort"], "low");
+        assert_eq!(claude["thinking"], serde_json::json!({"type": "adaptive"}));
     }
 
     #[test]

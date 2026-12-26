@@ -724,6 +724,7 @@ mod component {
                     max_turns: req.config.limits.max_turns,
                     deadline_ms: req.config.limits.deadline_ms,
                     context_window: req.config.limits.context_window,
+                    compaction_window: None,
                     fixed_overhead_tokens,
                 },
                 plan_enabled: req.config.plan,
@@ -733,6 +734,7 @@ mod component {
             };
 
             let mut model = WitModel {
+                context_window: config.bounds.context_window,
                 system_blocks,
                 tools,
                 reasoning_effort: req.config.reasoning_effort.clone(),
@@ -858,6 +860,7 @@ mod component {
     }
 
     struct WitModel {
+        context_window: u32,
         system_blocks: Vec<String>,
         tools: Vec<model_types::ToolSpec>,
         reasoning_effort: Option<String>,
@@ -866,6 +869,42 @@ mod component {
     }
 
     impl WitModel {
+        fn compact(
+            &self,
+            messages: Vec<model_types::Message>,
+            on_prefix: bool,
+        ) -> Result<String, chat::ModelError> {
+            let request = chat::ChatRequest {
+                messages,
+                tools: if on_prefix {
+                    self.tools.clone()
+                } else {
+                    Vec::new()
+                },
+                max_tokens: Some(::molecule::compaction::summary_request_max_tokens(
+                    self.context_window,
+                )),
+                tool_choice: chat::ToolChoice::None,
+                reasoning_effort: Some("low".into()),
+                cache_key: if on_prefix {
+                    self.cache_key.clone()
+                } else {
+                    None
+                },
+            };
+            // Only a truncated completion supplies a summary candidate. The SDK
+            // validates and bounds it exactly like a complete reply.
+            match chat::compact(&request).and_then(|stream| stream.finish()) {
+                Ok(c) => Ok(c.message.content),
+                Err(chat::ModelError {
+                    kind: chat::ErrorKind::Truncated,
+                    partial_text: Some(text),
+                    ..
+                }) => Ok(text),
+                Err(err) => Err(err),
+            }
+        }
+
         fn system_messages(&self) -> Vec<model_types::Message> {
             self.system_blocks
                 .iter()
@@ -955,22 +994,7 @@ mod component {
                 tool_call_id: None,
                 is_error: false,
             });
-            let result = chat::compact(&chat::ChatRequest {
-                messages,
-                tools: self.tools.clone(),
-                max_tokens: Some(::molecule::compaction::SUMMARY_MAX_TOKENS),
-                tool_choice: chat::ToolChoice::None,
-                reasoning_effort: None,
-                cache_key: self.cache_key.clone(),
-            })
-            .map_err(to_sdk_model_error)
-            .and_then(|stream| {
-                stream
-                    .finish()
-                    .map(|c| c.message.content)
-                    .map_err(to_sdk_model_error)
-            });
-            Some(result)
+            Some(self.compact(messages, true).map_err(to_sdk_model_error))
         }
 
         fn summarize(&mut self, history: &[react::Message]) -> Result<String, String> {
@@ -1007,19 +1031,7 @@ mod component {
                 },
             ];
 
-            let stream = chat::compact(&chat::ChatRequest {
-                messages,
-                tools: Vec::new(),
-                max_tokens: Some(::molecule::compaction::SUMMARY_MAX_TOKENS),
-                tool_choice: chat::ToolChoice::None,
-                reasoning_effort: None,
-                // Omit cache_key on off-prefix SUMMARY_PROMPT fallback so it
-                // does not pollute the session's warm provider cache replica.
-                cache_key: None,
-            })
-            .map_err(model_error_text)?;
-            let completion = stream.finish().map_err(model_error_text)?;
-            Ok(completion.message.content)
+            self.compact(messages, false).map_err(model_error_text)
         }
 
         fn wrap_up(&mut self, history: &[react::Message]) -> Result<String, String> {

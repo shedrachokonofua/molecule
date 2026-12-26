@@ -34,11 +34,21 @@ pub const SCHEMA_RETRY: &str =
 pub struct Bounds {
     pub max_turns: u32,
     pub deadline_ms: u64,
-    /// The model's context window in tokens; compaction thresholds are shares of it.
+    /// Physical model context window in tokens.
     pub context_window: u32,
+    /// Optional soft window for proactive compaction (default 160,000 tokens).
+    pub compaction_window: Option<u32>,
     /// Tokens every completion carries outside the history: the system prompt,
     /// and the tool schemas. The current plan is counted separately.
     pub fixed_overhead_tokens: u64,
+}
+
+impl Bounds {
+    fn effective_compaction_window(self) -> u32 {
+        self.compaction_window
+            .unwrap_or(crate::compaction::DEFAULT_COMPACTION_WINDOW)
+            .min(self.context_window)
+    }
 }
 
 /// How a run ended.
@@ -237,7 +247,7 @@ pub trait ModelClient {
 
     /// A tool-free call that summarizes `history` into plain text. Compaction
     /// uses it to fold the middle of a long run. A model that cannot summarize
-    /// keeps the default, and a fold on it fails the run rather than skipping.
+    /// keeps the default, which triggers emergency truncation.
     fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
         Err("this model cannot summarize".to_string())
     }
@@ -730,6 +740,7 @@ fn run_resumed_inner(
         control,
     } = io;
     let start = now_ms();
+    let mut compaction = Compaction::from_session(&stored);
     let initial_read_ledger = stored.read_ledger;
     let initial_seen_agents_md = stored.seen_agents_md;
     let pinned_mcp_instructions = stored.pinned_mcp_instructions;
@@ -753,12 +764,6 @@ fn run_resumed_inner(
         .as_mut()
         .expect("assignment initialized at run start");
     let mut retries_left = config.answer_repair_attempts.unwrap_or(2);
-    let mut compaction = Compaction::from_session(
-        &stored.summary,
-        stored.stub_passes,
-        stored.fold_passes,
-        stored.stub_cooldown_until_tokens,
-    );
     let mut canceled = false;
     let mut inbox: Vec<Control> = Vec::new();
     let mut steers: Vec<String> = Vec::new();
@@ -886,7 +891,7 @@ fn run_resumed_inner(
         let offload_dir = tools.offload_dir().map(std::path::Path::to_path_buf);
         let folds_before = compaction.fold_passes;
         let mut fold_steers: Vec<String> = Vec::new();
-        let compact_result = compact_if_needed(
+        let stop_status = compact_if_needed(
             &mut history,
             bounds,
             model,
@@ -908,32 +913,17 @@ fn run_resumed_inner(
         for steer in fold_steers {
             assignment.record_redirect(&steer);
         }
-        match compact_result {
-            Ok(Some(status)) => {
-                let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
-                return finish_with_extras(
-                    status,
-                    String::new(),
-                    history,
-                    plan,
-                    &compaction,
-                    read_ledger,
-                    seen_agents_md,
-                );
-            }
-            Ok(None) => {}
-            Err(e) => {
-                let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
-                return finish_with_extras(
-                    Status::Failed,
-                    format!("compaction error: {e}"),
-                    history,
-                    plan,
-                    &compaction,
-                    read_ledger,
-                    seen_agents_md,
-                );
-            }
+        if let Some(status) = stop_status {
+            let (read_ledger, seen_agents_md) = session_extras(tools, compaction.fold_passes);
+            return finish_with_extras(
+                status,
+                String::new(),
+                history,
+                plan,
+                &compaction,
+                read_ledger,
+                seen_agents_md,
+            );
         }
         if compaction.fold_passes > folds_before {
             restore_after_compaction(
@@ -1086,7 +1076,7 @@ fn run_resumed_inner(
                             };
                         let folds_before = compaction.fold_passes;
                         let mut fold_steers: Vec<String> = Vec::new();
-                        let fold_result = fold_history(
+                        let stop_status = fold_history(
                             &mut history,
                             forced_window,
                             bounds.context_window,
@@ -1109,43 +1099,26 @@ fn run_resumed_inner(
                         for steer in fold_steers {
                             assignment.record_redirect(&steer);
                         }
-                        match fold_result {
-                            Ok(Some(status)) => {
-                                let (read_ledger, seen_agents_md) =
-                                    session_extras(tools, compaction.fold_passes);
-                                return finish_with_extras(
-                                    status,
-                                    String::new(),
-                                    history,
-                                    plan,
-                                    &compaction,
-                                    read_ledger,
-                                    seen_agents_md,
-                                );
-                            }
-                            Ok(None) => {
-                                restore_after_compaction(
-                                    &mut history,
-                                    config.answer_schema,
-                                    Some(assignment),
-                                    plan.as_deref(),
-                                    compaction.fold_passes > folds_before,
-                                );
-                            }
-                            Err(fold_err) => {
-                                let (read_ledger, seen_agents_md) =
-                                    session_extras(tools, compaction.fold_passes);
-                                return finish_with_extras(
-                                    Status::Failed,
-                                    format!("compaction error: {fold_err}"),
-                                    history,
-                                    plan,
-                                    &compaction,
-                                    read_ledger,
-                                    seen_agents_md,
-                                );
-                            }
+                        if let Some(status) = stop_status {
+                            let (read_ledger, seen_agents_md) =
+                                session_extras(tools, compaction.fold_passes);
+                            return finish_with_extras(
+                                status,
+                                String::new(),
+                                history,
+                                plan,
+                                &compaction,
+                                read_ledger,
+                                seen_agents_md,
+                            );
                         }
+                        restore_after_compaction(
+                            &mut history,
+                            config.answer_schema,
+                            Some(assignment),
+                            plan.as_deref(),
+                            compaction.fold_passes > folds_before,
+                        );
                         image_budget = 0;
                         image_chunk = 1;
                     }
@@ -1326,6 +1299,7 @@ fn run_resumed_inner(
             plan: plan.clone(),
             stub_passes: compaction.stub_passes,
             fold_passes: compaction.fold_passes,
+            emergency_truncations: compaction.emergency_truncations,
             stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
             pending_call_ids: pending.clone(),
             read_ledger: read_ledger.clone(),
@@ -1517,6 +1491,7 @@ fn format_turn_meter(
 struct Compaction {
     stub_passes: u32,
     fold_passes: u32,
+    emergency_truncations: u64,
     summary: String,
     last_usage: Option<(u64, Vec<Message>)>,
     /// Minimum estimated tokens before another `Pressure::Stub` pass may mutate
@@ -1525,24 +1500,20 @@ struct Compaction {
 }
 
 impl Compaction {
-    fn from_session(
-        summary: &str,
-        stub_passes: u32,
-        fold_passes: u32,
-        stub_cooldown_until_tokens: u64,
-    ) -> Self {
+    fn from_session(stored: &SessionState) -> Self {
         Self {
-            stub_passes,
-            fold_passes,
-            summary: crate::compaction::enforce_summary_bound(summary),
+            stub_passes: stored.stub_passes,
+            fold_passes: stored.fold_passes,
+            emergency_truncations: stored.emergency_truncations,
+            summary: crate::compaction::enforce_summary_bound(&stored.summary),
             last_usage: None,
-            stub_cooldown_until_tokens,
+            stub_cooldown_until_tokens: stored.stub_cooldown_until_tokens,
         }
     }
 
     /// The first history index the running summary does not cover. Index 0 is
     /// the task (plus index 1 when pinned to an `answer_schema` nudge); once a
-    /// fold has run, its summary note sits right after the pinned prefix.
+    /// fold has run, its summary or omission note follows the pinned prefix.
     fn first_unsummarized(&self, history: &[Message]) -> usize {
         crate::compaction::pinned_prefix_len(history).max(1) + usize::from(self.fold_passes > 0)
     }
@@ -1553,8 +1524,8 @@ impl Compaction {
 ///
 /// Tries the cache-preserving [`ModelClient::compact_on_prefix`] fast path
 /// first; if unsupported, errored, or invalid, falls back cleanly to the
-/// transactional chunked [`ModelClient::summarize`] loop. Injects any active
-/// background jobs note and clears `seen_agents_md` once the fold commits.
+/// chunked [`ModelClient::summarize`] loop. If both fail, truncate complete
+/// batches from the oldest middle. Only cancellation or a deadline stops the turn.
 fn fold_history(
     history: &mut Vec<Message>,
     fold_window: u32,
@@ -1563,70 +1534,86 @@ fn fold_history(
     tools: &mut dyn ToolHost,
     compaction: &mut Compaction,
     check_stop: &mut dyn FnMut(&mut Vec<Message>) -> Option<Status>,
-) -> Result<Option<Status>, String> {
+) -> Option<Status> {
+    use crate::compaction::{summary_budget, summary_chunks, validate_compaction_summary};
+
     let middle_start = compaction.first_unsummarized(history);
     let middle_end = crate::compaction::recent_start(history, fold_window);
     if middle_end <= middle_start {
-        return Ok(None);
-    }
-    if let Some(status) = check_stop(history) {
-        return Ok(Some(status));
+        return None;
     }
     let original_len = history.len();
+    if let Some(status) = check_stop(history) {
+        return Some(status);
+    }
 
-    let on_prefix_summary = match model.compact_on_prefix(
+    let prefix = model.compact_on_prefix(
         &history[..original_len],
         crate::compaction::ON_PREFIX_COMPACTION_PROMPT,
-    ) {
-        Some(Ok(raw)) => crate::compaction::validate_compaction_summary(&raw).ok(),
-        Some(Err(_)) | None => None,
-    };
-
-    let summary = if let Some(valid) = on_prefix_summary {
-        if let Some(status) = check_stop(history) {
-            return Ok(Some(status));
-        }
-        valid
-    } else {
-        let mut summary = compaction.summary.clone();
-        let mut budget = crate::compaction::summary_budget(fold_window, &summary);
-        if budget == 0 && budget_window > fold_window {
-            budget = crate::compaction::summary_budget(budget_window, &summary);
-        }
-        if budget == 0 {
-            return Err("context window cannot fit the summary request and output".to_string());
-        }
-        for chunk in crate::compaction::summary_chunks(&history[middle_start..middle_end], budget) {
-            if let Some(status) = check_stop(history) {
-                return Ok(Some(status));
-            }
-            let mut request = Vec::with_capacity(chunk.len() + 1);
-            request.push(Message::Nudge(format!("Summary so far: {summary}")));
+    );
+    // The tool-free path is the retry. Clients without a prefix path get
+    // one retry there instead, shared by the entire fold.
+    let mut retry = prefix.is_none();
+    let mut summary = prefix
+        .and_then(Result::ok)
+        .and_then(|raw| validate_compaction_summary(&raw).ok());
+    let budget = summary_budget(budget_window, &compaction.summary);
+    if summary.is_none() && budget > 0 {
+        for chunk in summary_chunks(&history[middle_start..middle_end], budget) {
+            let carried = summary.as_ref().unwrap_or(&compaction.summary);
+            let mut request = vec![Message::Nudge(format!("Summary so far: {carried}"))];
             request.extend(chunk);
-            let raw = model.summarize(&request)?;
-            summary = crate::compaction::validate_compaction_summary(&raw)?;
+            loop {
+                if let Some(status) = check_stop(history) {
+                    return Some(status);
+                }
+                summary = model
+                    .summarize(&request)
+                    .and_then(|raw| validate_compaction_summary(&raw))
+                    .ok();
+                if summary.is_some() || !retry {
+                    break;
+                }
+                retry = false;
+            }
+            if summary.is_none() {
+                break;
+            }
         }
-        if let Some(status) = check_stop(history) {
-            return Ok(Some(status));
-        }
-        summary
-    };
+    }
+    if let Some(status) = check_stop(history) {
+        return Some(status);
+    }
 
-    let folded_summary = match tools.active_jobs_note() {
-        Some(jobs_note) => format!("{summary}\n\n{jobs_note}"),
-        None => summary.clone(),
+    let (cut, window, mut note) = if let Some(summary) = summary {
+        compaction.summary = summary;
+        (middle_end, fold_window, compaction.summary.clone())
+    } else {
+        // Keep the last committed summary, never a partially folded chunk.
+        let dropped = crate::compaction::emergency_drop_count(&history[middle_start..middle_end]);
+        compaction.emergency_truncations += 1;
+        // Zero skill-body budget keeps reload references without restoring dropped calls.
+        (
+            middle_start + dropped,
+            0,
+            format!(
+                "{}\n[{dropped} older messages omitted after summary failure]",
+                compaction.summary
+            ),
+        )
     };
+    if let Some(jobs_note) = tools.active_jobs_note() {
+        note.push_str(&format!("\n\n{jobs_note}"));
+    }
     // Steers received during summarization are not covered by this fold.
-    let mut folded =
-        crate::compaction::fold_middle(&history[..original_len], &folded_summary, fold_window);
+    let mut folded = crate::compaction::fold_before(&history[..original_len], &note, window, cut);
     folded.extend(history.drain(original_len..));
     *history = folded;
-    compaction.summary = summary;
     compaction.fold_passes += 1;
     compaction.stub_cooldown_until_tokens = 0;
     tools.reset_seen_agents_md();
     tools.reset_skill_routing();
-    Ok(None)
+    None
 }
 
 fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
@@ -1696,8 +1683,8 @@ fn compact_if_needed(
     compaction: &mut Compaction,
     offload_dir: Option<&std::path::Path>,
     check_stop: &mut dyn FnMut(&mut Vec<Message>) -> Option<Status>,
-) -> Result<Option<Status>, String> {
-    let window = bounds.context_window;
+) -> Option<Status> {
+    let window = bounds.effective_compaction_window();
     let used = crate::compaction::estimate_context_tokens(
         history,
         compaction
@@ -1717,62 +1704,66 @@ fn compact_if_needed(
             if used <= reset_at && compaction.last_usage.is_some() {
                 compaction.stub_cooldown_until_tokens = 0;
             }
-            Ok(None)
+            None
         }
         crate::compaction::Pressure::Stub => {
             if used < compaction.stub_cooldown_until_tokens {
-                return Ok(None);
+                return None;
             }
             let before_idx = crate::compaction::recent_turns_floor(history);
             let hysteresis =
                 ((f64::from(window) * crate::compaction::STUB_HYSTERESIS) as u64).max(1);
             let min_shed_bytes = crate::compaction::MIN_STUB_SHED_BYTES;
             let before_obs_bytes = crate::compaction::observation_bytes(history);
-            // Dry-run without offload writes so tiny-savings passes never
-            // mutate the cached prefix, strip thinking signatures, or write
-            // stray offload files.
-            let candidate =
-                crate::compaction::stub_before_index_until(history, before_idx, None, window, None);
+            // Include retrieval handles in the estimate without writing files.
+            let stub = |dry_run| {
+                crate::compaction::stub_before_index_until(
+                    history,
+                    before_idx,
+                    None,
+                    window,
+                    offload_dir,
+                    dry_run,
+                )
+            };
+            let candidate = stub(true);
             if candidate != *history {
                 let candidate_shed = before_obs_bytes
                     .saturating_sub(crate::compaction::observation_bytes(&candidate));
                 if candidate_shed < min_shed_bytes {
                     compaction.stub_cooldown_until_tokens = used.saturating_add(hysteresis);
-                    return Ok(None);
+                    return None;
                 }
-                let stubbed = if offload_dir.is_some() {
-                    crate::compaction::stub_before_index_until(
-                        history,
-                        before_idx,
-                        None,
-                        window,
-                        offload_dir,
-                    )
+                *history = if offload_dir.is_some() {
+                    stub(false)
                 } else {
                     candidate
                 };
-                if stubbed != *history {
-                    *history = stubbed;
-                    compaction.stub_passes += 1;
-                    let after = crate::compaction::estimate_context_tokens(
-                        history,
-                        compaction
-                            .last_usage
-                            .as_ref()
-                            .map(|(tokens, history)| (*tokens, history.as_slice())),
-                        bounds.fixed_overhead_tokens,
-                    );
-                    // Enforce hysteresis after every stub pass: if non-stubbable
-                    // history keeps context near or above `STUB_AT`, require at
-                    // least `STUB_HYSTERESIS` of additional window growth before
-                    // mutating the prefix again (killing rolling per-turn busts).
-                    compaction.stub_cooldown_until_tokens = after.saturating_add(hysteresis);
-                }
+                compaction.stub_passes += 1;
+                let after = crate::compaction::estimate_context_tokens(
+                    history,
+                    compaction
+                        .last_usage
+                        .as_ref()
+                        .map(|(tokens, history)| (*tokens, history.as_slice())),
+                    bounds.fixed_overhead_tokens,
+                );
+                // Enforce hysteresis after every stub pass: if non-stubbable
+                // history keeps context near or above `STUB_AT`, require at
+                // least `STUB_HYSTERESIS` of additional window growth before
+                // mutating the prefix again (killing rolling per-turn busts).
+                compaction.stub_cooldown_until_tokens = after.saturating_add(hysteresis);
             }
-            Ok(None)
+            None
         }
         crate::compaction::Pressure::Fold => fold_history(
-            history, window, window, model, tools, compaction, check_stop,
+            history,
+            window,
+            bounds.context_window,
+            model,
+            tools,
+            compaction,
+            check_stop,
         ),
     }
 }
@@ -1905,6 +1896,7 @@ fn finish_pending_with_extras(
             plan,
             stub_passes: compaction.stub_passes,
             fold_passes: compaction.fold_passes,
+            emergency_truncations: compaction.emergency_truncations,
             stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
             pending_call_ids: pending,
             read_ledger,
@@ -2387,6 +2379,27 @@ mod tests {
     }
 
     #[test]
+    fn oversized_tool_error_keeps_exit_status_and_lossless_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = call("bash", "{}");
+        let original = format!("exit code 4\n{}\nfailed", "界".repeat(10_001));
+        let mut result = ToolResultData {
+            text: original.clone(),
+            is_error: true,
+            blocks: vec![],
+        };
+        normalize_and_cap_tool_result(&call, &mut result, Some(dir.path()));
+        assert!(result.is_error);
+        assert!(result.text.starts_with("exit code 4\n"));
+        assert!(result.text.ends_with("failed"));
+        assert!(result.text.chars().count() <= 10_000);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("bash-__.txt")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
     fn paginated_read_caps_oversized_lines_without_offloading() {
         let output = "x".repeat(crate::tools::RESULT_CAP_CHARS + 1);
         let paged = call("read_file", r#"{"path":"file","offset":1}"#);
@@ -2761,6 +2774,7 @@ mod loop_tests {
             max_turns,
             deadline_ms: u64::MAX,
             context_window: u32::MAX,
+            compaction_window: None,
             fixed_overhead_tokens: 0,
         }
     }
@@ -2821,7 +2835,8 @@ mod loop_tests {
         fn invoke_rich(&mut self, call: &ToolCall) -> ToolResultData {
             let count = call.args_json.parse::<usize>().unwrap();
             ToolResultData {
-                text: "output".repeat(20),
+                // One inline result can clear the byte floor without exceeding the character cap.
+                text: "界".repeat(8_100),
                 blocks: (0..count)
                     .map(|i| ContentBlock::ImageRef {
                         mime_type: "image/png".into(),
@@ -2835,6 +2850,24 @@ mod loop_tests {
     }
 
     #[test]
+    fn soft_window_clamps_to_physical_context() {
+        use crate::compaction::{Pressure, pressure};
+        let mut limits = Bounds {
+            context_window: 1_000_000,
+            ..bounds(1)
+        };
+        let window = u64::from(limits.effective_compaction_window());
+        assert_eq!(pressure(111_999, window), Pressure::None);
+        assert_eq!(pressure(112_000, window), Pressure::Stub);
+        assert_eq!(pressure(135_999, window), Pressure::Stub);
+        assert_eq!(pressure(136_000, window), Pressure::Fold);
+        limits.compaction_window = Some(200_000);
+        assert_eq!(limits.effective_compaction_window(), 200_000);
+        limits.context_window = 10_000;
+        assert_eq!(limits.effective_compaction_window(), 10_000);
+    }
+
+    #[test]
     fn reported_usage_drives_pressure_across_loop_turns() {
         let mut model = UsageModel {
             turns: VecDeque::from([
@@ -2843,13 +2876,13 @@ mod loop_tests {
                 turn_call("image", "0"),
                 final_turn("done"),
             ]),
-            usage: VecDeque::from([Some(700), None, None, None]),
+            usage: VecDeque::from([Some(112_000), None, None, None]),
             last_usage: None,
             requests: Vec::new(),
         };
         let config = RunConfig {
             bounds: Bounds {
-                context_window: 1_000,
+                context_window: 1_000_000,
                 ..bounds(5)
             },
             plan_enabled: false,
@@ -3087,38 +3120,20 @@ mod loop_tests {
         let args = serde_json::json!({ "plan": plan }).to_string();
         let mut model = ScriptedModel {
             turns: VecDeque::from([
-                Turn {
-                    text: String::new(),
-                    reasoning: None,
-                    reasoning_blocks_json: None,
-                    tool_calls: vec![ToolCall {
-                        id: "c0".to_string(),
-                        name: "bash".to_string(),
-                        args_json: r#"{"cmd":"one"}"#.to_string(),
-                    }],
-                },
-                Turn {
-                    text: String::new(),
-                    reasoning: None,
-                    reasoning_blocks_json: None,
-                    tool_calls: vec![ToolCall {
-                        id: "c1".to_string(),
-                        name: "bash".to_string(),
-                        args_json: r#"{"cmd":"two"}"#.to_string(),
-                    }],
-                },
+                turn_call("image", "0"),
+                turn_call("image", "0"),
                 turn_call("update_plan", &args),
                 final_turn("done"),
             ]),
             seen: Vec::new(),
             seen_plans: Vec::new(),
         };
-        let mut tools = SizedTools { bytes: 2_000 };
+        let mut tools = ImageTools;
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let config = RunConfig {
             bounds: Bounds {
-                context_window: 60_000,
+                context_window: 72_000,
                 ..bounds(5)
             },
             plan_enabled: true,
@@ -3422,6 +3437,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 10,
                 context_window: u32::MAX,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -3721,6 +3737,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 0,
                 context_window: u32::MAX,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -4432,6 +4449,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 100,
                 context_window: u32::MAX,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -4515,6 +4533,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 100,
                 context_window: u32::MAX,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -4665,6 +4684,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 50,
                 context_window: u32::MAX,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -4784,7 +4804,7 @@ mod loop_tests {
         };
         let config = RunConfig {
             bounds: Bounds {
-                context_window: 20_000,
+                context_window: 11_000,
                 ..bounds(20)
             },
             plan_enabled: false,
@@ -4890,7 +4910,7 @@ mod loop_tests {
             limit_tokens: u64::from(window),
             summary_requests: Vec::new(),
         };
-        let mut tools = SizedTools { bytes: 24_000 };
+        let mut tools = BulkyTools;
         let mut policy = Policy { deny: None };
         let mut sink = Recorder::default();
         let mut control = NoControl;
@@ -4899,6 +4919,7 @@ mod loop_tests {
                 max_turns: 40,
                 deadline_ms: u64::MAX,
                 context_window: window,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -4930,6 +4951,7 @@ mod loop_tests {
             "a fold whose summary request would exceed the window must be bounded, not fail the run: {}",
             out.answer
         );
+        assert!(model.summary_requests.len() > 1);
         assert!(
             model
                 .summary_requests
@@ -5020,6 +5042,7 @@ mod loop_tests {
                 max_turns: 2,
                 deadline_ms: if cancel { u64::MAX } else { 1 },
                 context_window: 20_000,
+                compaction_window: None,
                 fixed_overhead_tokens: 14_000,
             },
             plan_enabled: false,
@@ -5097,6 +5120,7 @@ mod loop_tests {
                 max_turns: 40,
                 deadline_ms: 1_000,
                 context_window: 20_000,
+                compaction_window: None,
                 fixed_overhead_tokens: 14_000,
             },
             plan_enabled: false,
@@ -5139,7 +5163,7 @@ mod loop_tests {
                 args_json: format!("{{\"n\":\"{id}\"}}"),
             }],
         };
-        let mut turns: VecDeque<Turn> = (0..4).map(|i| read(&format!("c{i}"))).collect();
+        let mut turns: VecDeque<Turn> = (0..5).map(|i| read(&format!("c{i}"))).collect();
         turns.push_back(final_turn("done"));
         let mut model = BulkyModel {
             turns,
@@ -5154,7 +5178,8 @@ mod loop_tests {
                 max_turns: 40,
                 deadline_ms: u64::MAX,
                 context_window: 20_000,
-                fixed_overhead_tokens: 6_000,
+                compaction_window: None,
+                fixed_overhead_tokens: 2_000,
             },
             plan_enabled: false,
             answer_schema: None,
@@ -5212,7 +5237,8 @@ mod loop_tests {
             bounds: Bounds {
                 max_turns: 40,
                 deadline_ms: u64::MAX,
-                context_window: 20_000,
+                context_window: 11_000,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -5283,7 +5309,8 @@ mod loop_tests {
             bounds: Bounds {
                 max_turns: 40,
                 deadline_ms: u64::MAX,
-                context_window: 100_000,
+                context_window: 50_000,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -5315,7 +5342,7 @@ mod loop_tests {
             "each new crossing of the stub threshold runs a stub pass, not only the first: {} ran",
             out.session.stub_passes
         );
-        assert_eq!(model.summaries, 0, "twelve outputs stay in the stub band");
+        assert_eq!(model.summaries, 0, "thirty outputs stay in the stub band");
         let observations: Vec<&str> = out
             .history
             .iter()
@@ -5367,6 +5394,7 @@ mod loop_tests {
             max_turns: 1,
             deadline_ms: u64::MAX,
             context_window: 12_000,
+            compaction_window: None,
             fixed_overhead_tokens: 0,
         };
 
@@ -5374,7 +5402,7 @@ mod loop_tests {
             known: vec![],
             fail_with: None,
         };
-        compact_if_needed(
+        let stop = compact_if_needed(
             &mut history,
             bounds,
             &mut model,
@@ -5382,8 +5410,8 @@ mod loop_tests {
             &mut compaction,
             None,
             &mut |_| None,
-        )
-        .expect("a fold with no middle cannot fail");
+        );
+        assert_eq!(stop, None);
 
         assert_eq!(
             model.summaries, 0,
@@ -5428,7 +5456,8 @@ mod loop_tests {
             bounds: Bounds {
                 max_turns: 20,
                 deadline_ms: u64::MAX,
-                context_window: 64_000,
+                context_window: 27_000,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -5799,6 +5828,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 60_000,
                 context_window: 200_000,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -5847,6 +5877,7 @@ mod loop_tests {
             max_turns: 1,
             deadline_ms: u64::MAX,
             context_window: 100_000,
+            compaction_window: None,
             fixed_overhead_tokens: 44_000,
         };
         let mut history = vec![Message::User("task".to_string())];
@@ -5883,7 +5914,7 @@ mod loop_tests {
                 known: vec![],
                 fail_with: None,
             };
-            compact_if_needed(
+            let stop = compact_if_needed(
                 &mut history,
                 bounds,
                 &mut NoSummarize,
@@ -5891,8 +5922,8 @@ mod loop_tests {
                 &mut compaction,
                 Some(&offload),
                 &mut |_| None,
-            )
-            .unwrap();
+            );
+            assert_eq!(stop, None);
 
             let changed = history != before;
             assert_eq!(
@@ -5932,7 +5963,7 @@ mod loop_tests {
             known: vec![],
             fail_with: None,
         };
-        compact_if_needed(
+        let stop = compact_if_needed(
             &mut stub_at_floor,
             bounds,
             &mut NoSummarize,
@@ -5940,8 +5971,8 @@ mod loop_tests {
             &mut noop_compaction,
             Some(&offload),
             &mut |_| None,
-        )
-        .unwrap();
+        );
+        assert_eq!(stop, None);
         assert_eq!(
             noop_compaction.stub_passes, 0,
             "Pressure::Stub with only MIN_RECENT_TURNS must not increment stub_passes"
@@ -6053,6 +6084,7 @@ mod loop_tests {
                     max_turns: 10_000,
                     deadline_ms: u64::MAX,
                     context_window: window,
+                    compaction_window: Some(window),
                     fixed_overhead_tokens: overhead,
                 },
                 plan_enabled: false,
@@ -6136,10 +6168,19 @@ mod loop_tests {
             let mut file_count = 0usize;
             for entry in std::fs::read_dir(&offload).unwrap().flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
+                // Ingest already saved oversized results. Their later elided
+                // files contain the preview, which points to the original.
                 let id = name.trim_start_matches("elided-").trim_end_matches(".txt");
+                let saved = std::fs::read_to_string(entry.path()).unwrap();
+                if name.starts_with("elided-")
+                    && tools.originals[id].len() > tools::RESULT_CAP_CHARS
+                {
+                    assert!(saved.contains(&format!("{id}.txt")));
+                    assert!(offload.join(format!("{id}.txt")).is_file());
+                    continue;
+                }
                 assert_eq!(
-                    std::fs::read_to_string(entry.path()).unwrap(),
-                    tools.originals[id],
+                    saved, tools.originals[id],
                     "window={window}: elided-{id}.txt lost its original content"
                 );
                 file_count += 1;
@@ -6308,7 +6349,7 @@ mod loop_tests {
         };
         let config = RunConfig {
             bounds: Bounds {
-                context_window: 100_000,
+                context_window: 112_000,
                 ..bounds(20)
             },
             plan_enabled: false,
@@ -6334,7 +6375,7 @@ mod loop_tests {
             );
         }
 
-        // (b) Above 70% (non-stubbable prefix keeps context at 72%..79%), hysteresis cooldown
+        // (b) Above 70% (non-stubbable prefix keeps context at 70%..77%), hysteresis cooldown
         //     fires ONE batch stub pass and then performs ZERO prefix mutations across the
         //     following turns until +10% growth is reached.
         let mut model = UsageModel {
@@ -6482,7 +6523,7 @@ mod loop_tests {
             model.summary_inputs
         );
 
-        // 2. Failing summarizer on overflow #2 fails explicitly without silently discarding history.
+        // 2. A failing summarizer gets one retry before emergency truncation.
         let mut failing_model = OverflowModel {
             calls: 0,
             summary_inputs: Vec::new(),
@@ -6504,9 +6545,11 @@ mod loop_tests {
                 clock
             },
         );
-        assert_eq!(out_err.status, Status::Failed);
-        assert!(out_err.answer.contains("compaction error"));
+        assert_eq!(out_err.status, Status::Completed);
+        assert_eq!(out_err.answer, "recovered");
+        assert_eq!(failing_model.summary_inputs.len(), 2);
         assert_eq!(out_err.session.summary, "prior-fact-123");
+        assert_eq!(out_err.session.emergency_truncations, 1);
     }
 
     #[test]
@@ -6796,6 +6839,7 @@ mod loop_tests {
                 max_turns: 30,
                 deadline_ms: 360_000,
                 context_window: 100_000,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -6976,6 +7020,7 @@ mod loop_tests {
                 max_turns: 5,
                 deadline_ms: 60_000,
                 context_window: 200_000,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -7162,7 +7207,7 @@ mod loop_tests {
             resets: 0,
         };
         let mut comp1 = Compaction::default();
-        fold_history(
+        let stop = fold_history(
             &mut h1,
             10_000,
             10_000,
@@ -7170,8 +7215,8 @@ mod loop_tests {
             &mut tools1,
             &mut comp1,
             &mut |_| None,
-        )
-        .expect("on-prefix fold succeeds");
+        );
+        assert_eq!(stop, None);
         assert_eq!(model1.on_prefix_calls, 1);
         assert_eq!(model1.summarize_calls, 0);
         assert_eq!(model1.on_prefix_histories[0], h1_before);
@@ -7201,7 +7246,7 @@ mod loop_tests {
             resets: 0,
         };
         let mut comp2 = Compaction::default();
-        fold_history(
+        let stop = fold_history(
             &mut h2,
             10_000,
             20_000,
@@ -7209,17 +7254,20 @@ mod loop_tests {
             &mut tools2,
             &mut comp2,
             &mut |_| None,
-        )
-        .expect("fallback fold succeeds");
+        );
+        assert_eq!(stop, None);
         assert_eq!(model2.on_prefix_calls, 1);
         assert!(model2.summarize_calls >= 1);
         assert_eq!(comp2.summary, "chunked fallback summary");
         assert_eq!(tools2.resets, 1);
 
-        // 3. On-prefix returns empty or refusal -> rejected and falls back; if fallback ALSO returns
-        //    empty/refusal, fold returns Err without corrupting history or resetting seen_agents_md.
+        // A second invalid reply drops the oldest complete batch.
         for bad_behavior in [OnPrefixBehavior::Empty, OnPrefixBehavior::Refusal] {
             let mut h3 = make_history();
+            h3.insert(
+                1,
+                Message::Nudge(crate::compaction::SCHEMA_NUDGE_PREFIX.into()),
+            );
             let h3_before = h3.clone();
             let mut model3 = OnPrefixModel {
                 behavior: bad_behavior,
@@ -7230,11 +7278,11 @@ mod loop_tests {
                 summarize_calls: 0,
             };
             let mut tools3 = JobTrackingTools {
-                active_note: None,
+                active_note: tools1.active_note.clone(),
                 resets: 0,
             };
             let mut comp3 = Compaction::default();
-            let err = fold_history(
+            let stop = fold_history(
                 &mut h3,
                 10_000,
                 20_000,
@@ -7242,12 +7290,14 @@ mod loop_tests {
                 &mut tools3,
                 &mut comp3,
                 &mut |_| None,
-            )
-            .expect_err("empty/refusal summaries must be rejected");
-            assert!(err.contains("empty"), "got: {err}");
-            assert_eq!(h3, h3_before, "rejected summary must not corrupt history");
-            assert_eq!(comp3.fold_passes, 0);
-            assert_eq!(tools3.resets, 0);
+            );
+            assert_eq!(stop, None);
+            assert_eq!((model3.on_prefix_calls, model3.summarize_calls), (1, 1));
+            assert_eq!(&h3[..2], &h3_before[..2]);
+            assert!(matches!(&h3[2], Message::Nudge(n) if n.contains("id=job-42")));
+            assert_eq!(&h3[3..], &h3_before[4..]);
+            assert!(comp3.summary.is_empty());
+            assert_eq!(tools3.resets, 1);
         }
     }
 
@@ -7378,6 +7428,7 @@ mod loop_tests {
                 max_turns: 20,
                 deadline_ms: u64::MAX,
                 context_window: 10_000,
+                compaction_window: None,
                 fixed_overhead_tokens: 0,
             },
             plan_enabled: false,
@@ -7480,6 +7531,7 @@ mod loop_tests {
                     max_turns: 10,
                     deadline_ms: u64::MAX,
                     context_window: 100_000,
+                    compaction_window: None,
                     fixed_overhead_tokens: 0,
                 },
                 plan_enabled: false,
@@ -7569,6 +7621,7 @@ mod loop_tests {
                 max_turns: 10,
                 deadline_ms: u64::MAX,
                 context_window: 272_000,
+                compaction_window: Some(272_000),
                 fixed_overhead_tokens: 10_000,
             },
             plan_enabled: false,
@@ -7625,9 +7678,40 @@ mod loop_tests {
             "must not write offload files on skipped pass"
         );
 
+        // Bare stubs would just meet the floor. The real retrieval handle
+        // puts the savings below it, so even the offload directory stays absent.
+        let mut small = original_history.clone();
+        if let Message::Observation { output, .. } = &mut small[2] {
+            *output = "x".repeat(
+                crate::compaction::MIN_STUB_SHED_BYTES + crate::compaction::STUB_TEXT.len(),
+            );
+        }
+        let before = small.clone();
+        let mut state = Compaction {
+            last_usage: Some((198_118, before.clone())),
+            ..Compaction::default()
+        };
+        let stop = compact_if_needed(
+            &mut small,
+            config.bounds,
+            &mut model,
+            &mut tools,
+            &mut state,
+            Some(&offload),
+            &mut |_| None,
+        );
+        assert_eq!(stop, None);
+        assert_eq!(state.stub_passes, 0);
+        assert_eq!(small, before);
+        assert!(!offload.exists());
+
         // 2. Resuming with persisted cooldown when step 1 heuristic is far below
         //    STUB_TARGET must NOT clear cooldown before authoritative usage arrives.
-        let mut compact_state = Compaction::from_session("", 1, 0, 225_318);
+        let mut compact_state = Compaction::from_session(&SessionState {
+            stub_passes: 1,
+            stub_cooldown_until_tokens: 225_318,
+            ..SessionState::default()
+        });
         let mut bulky = original_history.clone();
         bulky.insert(
             1,
@@ -7653,7 +7737,7 @@ mod loop_tests {
         );
         let bulky_before = bulky.clone();
         // Step 1: last_usage is None -> heuristic < STUB_TARGET must keep cooldown.
-        compact_if_needed(
+        let stop = compact_if_needed(
             &mut bulky,
             config.bounds,
             &mut model,
@@ -7661,12 +7745,12 @@ mod loop_tests {
             &mut compact_state,
             Some(&offload),
             &mut |_| None,
-        )
-        .unwrap();
+        );
+        assert_eq!(stop, None);
         assert_eq!(compact_state.stub_cooldown_until_tokens, 225_318);
         // Step 2: authoritative usage arrives below cooldown -> still skips stubbing.
         compact_state.last_usage = Some((198_118, bulky.clone()));
-        compact_if_needed(
+        let stop = compact_if_needed(
             &mut bulky,
             config.bounds,
             &mut model,
@@ -7674,13 +7758,13 @@ mod loop_tests {
             &mut compact_state,
             Some(&offload),
             &mut |_| None,
-        )
-        .unwrap();
+        );
+        assert_eq!(stop, None);
         assert_eq!(bulky, bulky_before);
         assert_eq!(compact_state.stub_passes, 1);
         // Authoritative usage below STUB_TARGET clears cooldown cleanly.
         compact_state.last_usage = Some((120_000, bulky.clone()));
-        compact_if_needed(
+        let stop = compact_if_needed(
             &mut bulky,
             config.bounds,
             &mut model,
@@ -7688,8 +7772,8 @@ mod loop_tests {
             &mut compact_state,
             Some(&offload),
             &mut |_| None,
-        )
-        .unwrap();
+        );
+        assert_eq!(stop, None);
         assert_eq!(compact_state.stub_cooldown_until_tokens, 0);
     }
 
@@ -8076,7 +8160,7 @@ mod loop_tests {
             "ship durable objective",
             &RunConfig {
                 bounds: Bounds {
-                    context_window: 20_000,
+                    context_window: 11_000,
                     ..bounds(20)
                 },
                 plan_enabled: true,
@@ -8119,11 +8203,13 @@ mod loop_tests {
                 if n.starts_with(STUCK_NUDGE) && n.contains("Objective: ship durable objective")
         )));
 
-        // 2. Forced-overflow recovery (recovery_attempt == 2) restores assignment state + plan + schema.
+        // 2. Forced-overflow recovery (recovery_attempt == 2) restores assignment state + plan + schema
+        //    both when summarization succeeds and when it falls back to emergency truncation.
         struct ForcedOverflowModel {
             calls: usize,
             seen_after_fold: Option<Vec<Message>>,
             plan: String,
+            fail_summary: bool,
         }
         impl ModelClient for ForcedOverflowModel {
             fn respond(
@@ -8150,7 +8236,11 @@ mod loop_tests {
                 }
             }
             fn summarize(&mut self, _history: &[Message]) -> Result<String, String> {
-                Ok("overflow summary".to_string())
+                if self.fail_summary {
+                    Err("summarizer unavailable".to_string())
+                } else {
+                    Ok("overflow summary".to_string())
+                }
             }
         }
         struct FourKbTool;
@@ -8165,55 +8255,62 @@ mod loop_tests {
                 Ok("z".repeat(4_000))
             }
         }
-        let mut overflow_model = ForcedOverflowModel {
-            calls: 0,
-            seen_after_fold: None,
-            plan: plan.to_string(),
-        };
-        let overflow_out = run(
-            "recover from forced overflow",
-            &RunConfig {
-                bounds: Bounds {
-                    context_window: 60_000,
-                    ..bounds(10)
+        for fail_summary in [false, true] {
+            let mut overflow_model = ForcedOverflowModel {
+                calls: 0,
+                seen_after_fold: None,
+                plan: plan.to_string(),
+                fail_summary,
+            };
+            let overflow_out = run(
+                "recover from forced overflow",
+                &RunConfig {
+                    bounds: Bounds {
+                        context_window: 60_000,
+                        ..bounds(10)
+                    },
+                    plan_enabled: true,
+                    answer_schema: Some(&schema),
+                    answer_repair_attempts: None,
+                    max_identical_failures: None,
                 },
-                plan_enabled: true,
-                answer_schema: Some(&schema),
-                answer_repair_attempts: None,
-                max_identical_failures: None,
-            },
-            &mut overflow_model,
-            &mut FourKbTool,
-            &mut Policy { deny: None },
-            &mut Recorder::default(),
-            &mut || 0,
-        );
-        assert_eq!(overflow_out.status, Status::Completed);
-        assert!(overflow_out.session.fold_passes >= 1);
-        let retry_history = overflow_model.seen_after_fold.unwrap();
-        assert!(retry_history.iter().any(|m| matches!(
-            m,
-            Message::Nudge(n) if n.starts_with(crate::compaction::SCHEMA_NUDGE_PREFIX)
-        )));
-        assert!(retry_history.iter().any(|m| matches!(
-            m,
-            Message::Nudge(n)
-                if n.starts_with(ASSIGNMENT_STATE_PREFIX)
-                    && n.contains("Objective: recover from forced overflow")
-                    && n.contains("- verified baseline")
-                    && n.contains("- finish patch")
-                    && n.contains("Blocker: awaiting overflow retry")
-        )));
-        assert!(retry_history.iter().any(|m| matches!(
-            m,
-            Message::Nudge(n) if n == &format!("Current plan:\n{plan}")
-        )));
-        assert!(retry_history.iter().any(|m| matches!(
-            m,
-            Message::Nudge(n)
-                if n.starts_with(STUCK_NUDGE)
-                    && n.contains("Objective: recover from forced overflow")
-        )));
+                &mut overflow_model,
+                &mut FourKbTool,
+                &mut Policy { deny: None },
+                &mut Recorder::default(),
+                &mut || 0,
+            );
+            assert_eq!(overflow_out.status, Status::Completed);
+            assert!(overflow_out.session.fold_passes >= 1);
+            assert_eq!(
+                overflow_out.session.emergency_truncations,
+                u64::from(fail_summary)
+            );
+            let retry_history = overflow_model.seen_after_fold.unwrap();
+            assert!(retry_history.iter().any(|m| matches!(
+                m,
+                Message::Nudge(n) if n.starts_with(crate::compaction::SCHEMA_NUDGE_PREFIX)
+            )));
+            assert!(retry_history.iter().any(|m| matches!(
+                m,
+                Message::Nudge(n)
+                    if n.starts_with(ASSIGNMENT_STATE_PREFIX)
+                        && n.contains("Objective: recover from forced overflow")
+                        && n.contains("- verified baseline")
+                        && n.contains("- finish patch")
+                        && n.contains("Blocker: awaiting overflow retry")
+            )));
+            assert!(retry_history.iter().any(|m| matches!(
+                m,
+                Message::Nudge(n) if n == &format!("Current plan:\n{plan}")
+            )));
+            assert!(retry_history.iter().any(|m| matches!(
+                m,
+                Message::Nudge(n)
+                    if n.starts_with(STUCK_NUDGE)
+                        && n.contains("Objective: recover from forced overflow")
+            )));
+        }
     }
 
     #[test]

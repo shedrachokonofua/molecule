@@ -270,14 +270,13 @@ fn write_bulk(dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 #[tokio::test]
-async fn test_compaction_stubs_the_middle_at_sixty_percent() -> anyhow::Result<()> {
+async fn test_compaction_stubs_the_middle_at_seventy_percent() -> anyhow::Result<()> {
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
-    // A 12,000-token window is 48,000 bytes: 60% is crossed by the sixth read, and
-    // 85% is not reached within these turns, so only the stub stage runs.
+    // Ten reads cross 70% with enough old observations to save 24,000 bytes.
     let model = ScriptedModel::new(
-        (0..8)
+        (0..10)
             .map(|i| read_bulk_turn(&format!("c{i}")))
             .chain([text_turn("done")])
             .collect(),
@@ -290,7 +289,7 @@ async fn test_compaction_stubs_the_middle_at_sixty_percent() -> anyhow::Result<(
         .run_agent(
             &bytes,
             workspace_in(dir.path()),
-            request("read repeatedly", 12_000, None),
+            request("read repeatedly", 15_000, None),
         )
         .join()
         .await?;
@@ -306,7 +305,7 @@ async fn test_compaction_stubs_the_middle_at_sixty_percent() -> anyhow::Result<(
     assert!(
         last.iter()
             .any(|m| m.content.starts_with("[output elided to save context")),
-        "past sixty percent, the middle reads reach the model as stubs"
+        "past seventy percent, the middle reads reach the model as stubs"
     );
     assert!(
         last.iter().any(|m| m.content.starts_with("xxxx")),
@@ -736,15 +735,10 @@ async fn test_large_system_prompt_triggers_compaction_with_compactable_history()
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
-    // Window: 12,000 tokens = 48,000 bytes.
-    // 60% threshold is 7,200 tokens.
-    // A 20,000-byte system prompt is ~5,000 tokens of fixed overhead.
-    // 5 reads add ~5,000 tokens of history.
-    // History alone (~5,000 tokens / 12,000 = ~41%) is well below 60%.
-    // But history + fixed overhead (~10,000 tokens / 12,000 = ~83%) crosses 60%,
-    // triggering stubbing of the middle tool outputs without folding.
+    // Ten reads alone stay below 70%. The system prompt pushes them
+    // into the stub band with enough old observations to clear the floor.
     let model = ScriptedModel::new(
-        (0..5)
+        (0..10)
             .map(|i| read_bulk_turn(&format!("c{i}")))
             .chain([text_turn("done")])
             .collect(),
@@ -753,7 +747,7 @@ async fn test_large_system_prompt_triggers_compaction_with_compactable_history()
     let dir = tempfile::tempdir()?;
     write_bulk(dir.path())?;
 
-    let mut req = request("read repeatedly", 12_000, None);
+    let mut req = request("read repeatedly", 21_000, None);
     req.config.system_prompt = "x".repeat(20_000);
 
     let outcome = host
@@ -944,5 +938,105 @@ async fn role_provider_receives_only_compaction_calls() -> anyhow::Result<()> {
             .iter()
             .any(|m| m.content.contains("earlier: wrote out.txt"))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compaction_output_limit_validates_partial_text_and_recovers_in_complete_batches()
+-> anyhow::Result<()> {
+    use molecule_host::hooks::{
+        ChatRequest, ErrorKind, ModelCompletionStream, ModelFailure, ModelProvider,
+    };
+    use std::sync::Mutex;
+
+    let Some(bytes) = agent_bytes() else {
+        return Ok(());
+    };
+    struct Truncated(Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl ModelProvider for Truncated {
+        async fn complete(
+            &self,
+            req: ChatRequest,
+        ) -> anyhow::Result<Box<dyn ModelCompletionStream>> {
+            let mut replies = self.0.lock().unwrap();
+            let partial_text = replies.pop().expect("unexpected extra summary request");
+            assert_eq!(req.max_tokens, Some(16_384));
+            assert_eq!(req.reasoning_effort.as_deref(), Some("low"));
+            assert_eq!(req.tools.is_empty(), req.cache_key.is_none());
+            assert_protocol_valid_requests(&[req]);
+            Err(ModelFailure {
+                kind: ErrorKind::Truncated,
+                message: "output_limit".into(),
+                partial_text: Some(partial_text),
+            }
+            .into())
+        }
+    }
+
+    for (prefix, retry) in [
+        ("x".repeat(20_000), None),
+        ("ok".into(), Some("useful retry summary")),
+        ("".into(), Some("N/A")),
+    ] {
+        // Twelve middle messages. The third is inside a three-call batch.
+        let mut first = read_bulk_turn("a");
+        first.tool_calls.extend(read_bulk_turn("b").tool_calls);
+        first.tool_calls.extend(read_bulk_turn("c").tool_calls);
+        let mut recent = read_bulk_turn("recent");
+        recent.text = "r".repeat(200_000);
+        let mut last = read_bulk_turn("last");
+        last.usage.input_tokens = 136_000;
+        let model = ScriptedModel::new(
+            std::iter::once(first)
+                .chain((0..4).map(|i| read_bulk_turn(&format!("keep{i}"))))
+                .chain([recent, last, text_turn("done")])
+                .collect(),
+        );
+        let summaries = Arc::new(Truncated(Mutex::new(
+            retry
+                .into_iter()
+                .map(str::to_owned)
+                .chain([prefix])
+                .collect(),
+        )));
+        let host = Host::new(
+            host_with(model.clone())?
+                .config()
+                .clone()
+                .compaction_provider(summaries.clone()),
+        );
+        let dir = tempfile::tempdir()?;
+        write_bulk(dir.path())?;
+        let mut req = request("keep the goal", 1_000_000, None);
+        req.config.cache_key = Some("session".into());
+        let outcome = host
+            .run_agent(&bytes, workspace_in(dir.path()), req)
+            .join()
+            .await?;
+        assert_eq!(outcome.status, Status::Completed);
+        assert_eq!(outcome.answer, "done");
+        assert!(summaries.0.lock().unwrap().is_empty());
+        let requests = model.requests();
+        assert_protocol_valid_requests(&requests);
+        let messages = &requests.last().unwrap().messages;
+        assert_eq!(messages[0].content, requests[0].messages[0].content);
+        assert!(messages.iter().any(|m| m.content == "keep the goal"));
+        let session: serde_json::Value = serde_json::from_slice(&outcome.session)?;
+        let summary = session["state"]["summary"].as_str().unwrap();
+        match retry {
+            None => assert_eq!(summary, "x".repeat(16_384)),
+            Some("N/A") => {
+                assert!(summary.is_empty());
+                assert_eq!(session["state"]["emergency_truncations"], 1);
+                let ids: Vec<_> = messages
+                    .iter()
+                    .filter_map(|m| m.tool_call_id.as_deref())
+                    .collect();
+                assert_eq!(ids, ["keep0", "keep1", "keep2", "keep3", "recent", "last"]);
+            }
+            Some(valid) => assert_eq!(summary, valid),
+        }
+    }
     Ok(())
 }

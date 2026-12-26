@@ -188,7 +188,13 @@ The full design is in [`docs/specs/2026-10-13-molecule-design.md`](docs/specs/20
 ## What's in the box
 
 - **Commands (`commands/`):** `bash` (brush), `coreutils` (uutils), `rg` (ripgrep), `jq`, `git` (libgit2 with allowlisted smart HTTP), `python3` (CPython, standard library), `sqlite3`, and `js`/`bun`/`node`/`tool` (StarlingMonkey with TypeScript stripping). Each recipe has its own README.
-- **Context management:** at 60% of the context window, bulky tool outputs in the middle of the conversation are replaced with stubs, and the full output is written to `/work/.molecule/tool-outputs/` so the agent can `rg` it back. At 85%, older turns fold into a bounded summary while recent turns stay verbatim.
+- **Context management** uses the smaller of the physical context window and a
+  160,000-token soft window (overridable via SDK `Bounds.compaction_window`).
+  At 70%, old tool outputs are stubbed if this saves at least 24,000 bytes.
+  Results over 10,000 characters are offloaded to `/work/.molecule/outputs/`
+  when writable. At 85%, older turns fold into a bounded summary. If the
+  summary and its retry fail, the oldest fifth of the middle is removed in
+  complete tool-call groups, preserving the task and recent turns.
 - **Subagents (`task` tool):** isolated child runs with `max_depth` and `max_concurrency` limits and a `shared`, `read-only`, or empty `scratch` workspace. Child token usage rolls up to the parent, and canceling a parent cancels its children.
 - **Model roles** — `HostConfig::model_provider` sets the default. Use
   `compaction_provider` for summaries and `subagent_provider` for child

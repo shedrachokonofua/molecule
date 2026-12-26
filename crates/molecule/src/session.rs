@@ -234,6 +234,9 @@ pub struct SessionState {
     /// How many compaction passes have run over this conversation.
     pub stub_passes: u32,
     pub fold_passes: u32,
+    /// Folds that dropped older messages after summary generation failed.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub emergency_truncations: u64,
     /// Token threshold below which `Pressure::Stub` skips mutating the
     /// prompt prefix, persisted across resumed turns so hysteresis survives
     /// turn boundaries.
@@ -370,7 +373,8 @@ mod tests {
             summary: "earlier: read the readme".to_string(),
             plan: Some("1. read".to_string()),
             stub_passes: 1,
-            fold_passes: 0,
+            fold_passes: 1,
+            emergency_truncations: 1,
             stub_cooldown_until_tokens: 0,
             pending_call_ids: vec!["c1".to_string()],
             read_ledger: BTreeMap::new(),
