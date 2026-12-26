@@ -824,9 +824,7 @@ fn missing_snapshot(native_id: &str) -> bindings::molecule::agent::types::JobSna
 
 impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
     async fn enabled(&mut self) -> bool {
-        // Background jobs run wasm commands on the local workspace, which a
-        // remote-workspace run does not use.
-        self.shell_enabled && self.jobs.is_some() && self.remote.is_none()
+        self.shell_enabled && self.jobs.is_some()
     }
 
     async fn start_command(
@@ -839,15 +837,62 @@ impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
         if !self.shell_enabled {
             return Err("shell execution is disabled for this run".to_string());
         }
-        if self.remote.is_some() {
-            return Err("background jobs are not supported with a remote workspace".to_string());
-        }
         let jobs = self
             .jobs
             .clone()
             .ok_or_else(|| "session jobs are not enabled".to_string())?;
         if self.cancel_called.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("parent run canceled".to_string());
+        }
+        let label = if launch.label.is_empty() {
+            script.chars().take(80).collect()
+        } else {
+            launch.label.clone()
+        };
+        if let Some(scope) = self.remote.clone() {
+            let env = self.remote_env(env);
+            let (ctx, span) = self.remote_call(&launch.tool_call_id, "start_job").await;
+            let native_id = jobs.allocate();
+            let background = matches!(
+                launch.disposition,
+                bindings::molecule::agent::types::JobDisposition::Background
+            );
+            let started = scope
+                .start_job(
+                    &ctx,
+                    native_id.clone(),
+                    script.clone(),
+                    &cwd,
+                    env,
+                    Vec::new(),
+                    None,
+                    background,
+                    label.clone(),
+                    if background {
+                        self.job_deadline.unwrap_or(self.deadline_at)
+                    } else {
+                        self.deadline_at
+                    },
+                )
+                .instrument(span.clone())
+                .await?;
+            record_remote_outcome(&span, true);
+            let native_id = jobs
+                .insert_remote_command_id(
+                    native_id,
+                    crate::jobs::CommandJob {
+                        launch,
+                        label,
+                        command: script,
+                        cwd,
+                        parent_native_id: self.parent_native_id.clone(),
+                    },
+                    scope.workspace(),
+                    started.id,
+                    ctx,
+                )
+                .await?;
+            return self.track_job(native_id).await;
         }
         let resolved = resolve_job_cwd(&self.workspace, &cwd)?;
         // Merge the shell's exported env snapshot with host `agent_env`,
@@ -871,11 +916,6 @@ impl bindings::molecule::agent::jobs::Host for Arc<RunState> {
             self.workspace.skills_dir(),
             self.command_host_context(),
         );
-        let label = if launch.label.is_empty() {
-            script.chars().take(80).collect()
-        } else {
-            launch.label.clone()
-        };
         let native_id = jobs.allocate();
         let native_id = jobs
             .insert_command_id(
@@ -1863,6 +1903,14 @@ impl RunState {
             molecule.agent.path = %self.event_path,
             molecule.remote.op = op,
             molecule.outcome = tracing::field::Empty,
+            molecule.remote.outcome = tracing::field::Empty,
+            molecule.remote.exit_code = tracing::field::Empty,
+            molecule.remote.signal = tracing::field::Empty,
+            molecule.remote.queue_ms = tracing::field::Empty,
+            molecule.remote.restore_ms = tracing::field::Empty,
+            molecule.remote.exec_ms = tracing::field::Empty,
+            molecule.remote.dropped_bytes = tracing::field::Empty,
+            molecule.remote.timeout_clamped = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
         );
         let ctx = crate::hooks::RemoteCallContext {
@@ -1872,12 +1920,102 @@ impl RunState {
         };
         (ctx, span)
     }
+
+    /// Merges `agent_env` onto a remote Linux container exec without leaking
+    /// runner-local `TMPDIR=/work/tmp`; defaults `TMPDIR=/tmp`.
+    fn remote_env(&self, mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+        let caller_tmpdir = env.iter().any(|(k, _)| k == "TMPDIR");
+        for (k, v) in self.agent_env.iter() {
+            if k == "TMPDIR" {
+                continue;
+            }
+            env.retain(|(ek, _)| ek != k);
+            env.push((k.clone(), v.clone()));
+        }
+        if !caller_tmpdir {
+            env.push(("TMPDIR".to_string(), "/tmp".to_string()));
+        }
+        env
+    }
 }
 
 fn record_remote_outcome(span: &tracing::Span, ok: bool) {
     span.record("molecule.outcome", if ok { "success" } else { "error" });
     if !ok {
         span.record("otel.status_code", "ERROR");
+    }
+}
+
+fn record_remote_exec_outcome(
+    span: &tracing::Span,
+    result: &Result<crate::hooks::RemoteExecOutput, String>,
+) {
+    use crate::hooks::RemoteExecOutcome;
+    match result {
+        Ok(out) => {
+            span.record("molecule.remote.outcome", out.outcome.as_str());
+            span.record("molecule.remote.queue_ms", out.queue_ms);
+            span.record("molecule.remote.restore_ms", out.restore_ms);
+            span.record("molecule.remote.exec_ms", out.exec_ms);
+            span.record("molecule.remote.dropped_bytes", out.dropped_bytes());
+            span.record("molecule.remote.timeout_clamped", out.timeout_clamped);
+            match &out.outcome {
+                RemoteExecOutcome::Exited(0) => {
+                    span.record("molecule.remote.exit_code", 0i64);
+                    span.record("molecule.outcome", "success");
+                }
+                RemoteExecOutcome::Exited(code) => {
+                    span.record("molecule.remote.exit_code", i64::from(*code));
+                    span.record("molecule.outcome", "exit_nonzero");
+                }
+                RemoteExecOutcome::Signaled(sig) => {
+                    span.record("molecule.remote.signal", i64::from(*sig));
+                    span.record("molecule.outcome", "signaled");
+                    span.record("otel.status_code", "ERROR");
+                }
+                RemoteExecOutcome::TimedOut => {
+                    span.record("molecule.outcome", "timed_out");
+                    span.record("otel.status_code", "ERROR");
+                }
+                RemoteExecOutcome::NotStarted(_) => {
+                    span.record("molecule.outcome", "not_started");
+                    span.record("otel.status_code", "ERROR");
+                }
+                RemoteExecOutcome::Lost(_) => {
+                    span.record("molecule.outcome", "lost");
+                    span.record("otel.status_code", "ERROR");
+                }
+            }
+        }
+        Err(_) => {
+            span.record("molecule.remote.outcome", "rpc_error");
+            span.record("molecule.outcome", "error");
+            span.record("otel.status_code", "ERROR");
+        }
+    }
+}
+
+fn wit_exec_outcome(
+    outcome: crate::hooks::RemoteExecOutcome,
+) -> bindings::molecule::workspace::remote::ExecOutcome {
+    use bindings::molecule::workspace::remote::ExecOutcome;
+    match outcome {
+        crate::hooks::RemoteExecOutcome::Exited(code) => ExecOutcome::Exited(code),
+        crate::hooks::RemoteExecOutcome::Signaled(sig) => ExecOutcome::Signaled(sig),
+        crate::hooks::RemoteExecOutcome::TimedOut => ExecOutcome::TimedOut,
+        crate::hooks::RemoteExecOutcome::NotStarted(reason) => ExecOutcome::NotStarted(reason),
+        crate::hooks::RemoteExecOutcome::Lost(reason) => ExecOutcome::Lost(reason),
+    }
+}
+
+fn wit_remote_job_state(
+    state: crate::hooks::RemoteJobState,
+) -> bindings::molecule::workspace::remote::RemoteJobState {
+    use bindings::molecule::workspace::remote::RemoteJobState as WitState;
+    match state {
+        crate::hooks::RemoteJobState::Running => WitState::Running,
+        crate::hooks::RemoteJobState::Stopping => WitState::Stopping,
+        crate::hooks::RemoteJobState::Finished => WitState::Finished,
     }
 }
 
@@ -1922,13 +2060,7 @@ impl bindings::molecule::workspace::remote::Host for Arc<RunState> {
         }
         let scope = self.remote_scope()?;
         let (ctx, span) = self.remote_call(&call_id, "exec").await;
-        // `agent_env` stays authoritative over guest-supplied variables, as
-        // for local commands.
-        let mut env = req.env;
-        for (k, v) in self.agent_env.iter() {
-            env.retain(|(ek, _)| ek != k);
-            env.push((k.clone(), v.clone()));
-        }
+        let env = self.remote_env(req.env);
         let result = scope
             .exec(
                 &ctx,
@@ -1941,17 +2073,115 @@ impl bindings::molecule::workspace::remote::Host for Arc<RunState> {
             )
             .instrument(span.clone())
             .await;
-        record_remote_outcome(
-            &span,
-            matches!(&result, Ok(out) if out.exit_code == Some(0) && !out.timed_out),
-        );
+        record_remote_exec_outcome(&span, &result);
         result.map(|out| bindings::molecule::workspace::remote::ExecOutput {
-            exit_code: out.exit_code,
+            outcome: wit_exec_outcome(out.outcome),
             stdout: out.stdout,
             stderr: out.stderr,
-            truncated: out.truncated,
-            timed_out: out.timed_out,
+            stdout_dropped_bytes: out.stdout_dropped_bytes,
+            stderr_dropped_bytes: out.stderr_dropped_bytes,
+            queue_ms: out.queue_ms,
+            restore_ms: out.restore_ms,
+            exec_ms: out.exec_ms,
+            timeout_clamped: out.timeout_clamped,
+            effective_timeout_ms: out.effective_timeout_ms,
         })
+    }
+
+    async fn start_job(
+        &mut self,
+        call_id: String,
+        req: bindings::molecule::workspace::remote::JobStartRequest,
+    ) -> Result<bindings::molecule::workspace::remote::JobStartReply, String> {
+        if !self.shell_enabled {
+            return Err("shell execution is disabled for this run".to_string());
+        }
+        let scope = self.remote_scope()?;
+        let (ctx, span) = self.remote_call(&call_id, "start_job").await;
+        let env = self.remote_env(req.env);
+        let deadline = if req.background {
+            self.job_deadline.unwrap_or(self.deadline_at)
+        } else {
+            self.deadline_at
+        };
+        let result = scope
+            .start_job(
+                &ctx,
+                req.id,
+                req.command,
+                &req.cwd,
+                env,
+                req.stdin,
+                req.timeout_ms,
+                req.background,
+                req.label,
+                deadline,
+            )
+            .instrument(span.clone())
+            .await;
+        record_remote_outcome(&span, result.is_ok());
+        result.map(
+            |reply| bindings::molecule::workspace::remote::JobStartReply {
+                id: reply.id,
+                state: wit_remote_job_state(reply.state),
+                queue_ms: reply.queue_ms,
+                restore_ms: reply.restore_ms,
+                timeout_clamped: reply.timeout_clamped,
+                effective_timeout_ms: reply.effective_timeout_ms,
+            },
+        )
+    }
+
+    async fn read_job(
+        &mut self,
+        call_id: String,
+        id: String,
+        cursor: u64,
+        wait_ms: u64,
+        max_bytes: u64,
+    ) -> Result<bindings::molecule::workspace::remote::JobReadReply, String> {
+        let scope = self.remote_scope()?;
+        let (ctx, span) = self.remote_call(&call_id, "read_job").await;
+        let wait = std::time::Duration::from_millis(wait_ms.min(30_000));
+        let max_bytes = usize::try_from(max_bytes).unwrap_or(crate::jobs::OUTPUT_READ_LIMIT);
+        let result = scope
+            .read_job(&ctx, &id, cursor, wait, max_bytes)
+            .instrument(span.clone())
+            .await;
+        record_remote_outcome(&span, result.is_ok());
+        result.map(
+            |reply| bindings::molecule::workspace::remote::JobReadReply {
+                id: reply.id,
+                bytes: reply.bytes,
+                next_cursor: reply.next_cursor,
+                state: wit_remote_job_state(reply.state),
+                outcome: reply.outcome.map(wit_exec_outcome),
+                exec_ms: reply.exec_ms,
+                dropped_bytes: reply.dropped_bytes,
+            },
+        )
+    }
+
+    async fn stop_job(
+        &mut self,
+        call_id: String,
+        id: String,
+    ) -> Result<bindings::molecule::workspace::remote::JobReadReply, String> {
+        let scope = self.remote_scope()?;
+        let (ctx, span) = self.remote_call(&call_id, "stop_job").await;
+        let result = scope.stop_job(&ctx, &id).instrument(span.clone()).await;
+        record_remote_outcome(&span, result.is_ok());
+        result.map(
+            |reply| bindings::molecule::workspace::remote::JobReadReply {
+                id: reply.id,
+                bytes: reply.bytes,
+                next_cursor: reply.next_cursor,
+                state: wit_remote_job_state(reply.state),
+                outcome: reply.outcome.map(wit_exec_outcome),
+                exec_ms: reply.exec_ms,
+                dropped_bytes: reply.dropped_bytes,
+            },
+        )
     }
 
     async fn read_file(
@@ -2494,6 +2724,32 @@ mod tests {
             "root/child-1",
         );
         assert!(!child.shell_enabled);
+    }
+
+    #[test]
+    fn remote_env_never_leaks_runner_tmpdir_and_defaults_to_tmp() {
+        let work = tempfile::tempdir().unwrap();
+        let registry = Registry::new(Registry::default_engine().unwrap()).unwrap();
+        let config = HostConfig::new(registry).agent_env(vec![
+            ("TMPDIR".into(), "/work/tmp".into()),
+            ("GIT_AUTHOR_NAME".into(), "bot".into()),
+        ]);
+        let state = RunState::from_config(
+            &config,
+            Workspace::new(work.path().to_path_buf(), WorkspaceMode::ReadWrite),
+            "root",
+        );
+        let env = state.remote_env(vec![("FOO".into(), "bar".into())]);
+        assert!(env.contains(&("TMPDIR".into(), "/tmp".into())), "{env:?}");
+        assert!(
+            !env.iter().any(|(k, v)| k == "TMPDIR" && v == "/work/tmp"),
+            "{env:?}"
+        );
+        assert!(env.contains(&("GIT_AUTHOR_NAME".into(), "bot".into())));
+        assert!(env.contains(&("FOO".into(), "bar".into())));
+
+        let custom = state.remote_env(vec![("TMPDIR".into(), "/var/tmp".into())]);
+        assert!(custom.contains(&("TMPDIR".into(), "/var/tmp".into())));
     }
 
     #[tokio::test]

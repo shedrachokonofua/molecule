@@ -9,16 +9,53 @@ use std::time::{Duration, Instant};
 
 use crate::bindings::molecule::agent::types::WorkspaceMode as WitWorkspaceMode;
 use crate::hooks::{
-    RemoteCallContext, RemoteExecOutput, RemoteExecRequest, RemoteFsError, RemoteGrepMatch,
+    RemoteCallContext, RemoteExecOutcome, RemoteExecOutput, RemoteExecRequest, RemoteFsError,
+    RemoteGrepMatch, RemoteJobReadReply, RemoteJobStartReply, RemoteJobStartRequest,
     RemoteWorkspace, RemoteWorkspaceInfo,
 };
 
 /// Default upper bound of one remote `bash` call.
 pub const DEFAULT_REMOTE_EXEC_TIMEOUT: Duration = Duration::from_secs(600);
-/// Most bytes of each of stdout and stderr one remote exec returns.
+/// Most bytes of each of stdout and stderr one remote exec returns (tail kept).
 pub const REMOTE_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
-/// How long past its timeout the host waits for an exec before abandoning it.
-pub const REMOTE_EXEC_GRACE: Duration = Duration::from_secs(5);
+/// Upper bound on waiting for a remote file operation (including queue time).
+pub const REMOTE_FS_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Keeps only the tail of `buf` up to `cap` bytes, returning how many leading
+/// bytes were dropped.
+pub fn cap_tail(buf: &mut Vec<u8>, cap: usize) -> u64 {
+    if buf.len() <= cap {
+        return 0;
+    }
+    let drop_n = buf.len() - cap;
+    buf.drain(..drop_n);
+    drop_n as u64
+}
+
+/// Appends `chunk` while keeping the last `cap` bytes and counting dropped
+/// leading bytes.
+pub fn push_tail_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, dropped: &mut u64) {
+    if cap == 0 {
+        *dropped = dropped.saturating_add(buf.len() as u64 + chunk.len() as u64);
+        buf.clear();
+        return;
+    }
+    if chunk.len() >= cap {
+        let keep = &chunk[chunk.len() - cap..];
+        let drop_n = buf.len() + (chunk.len() - cap);
+        *dropped = dropped.saturating_add(drop_n as u64);
+        buf.clear();
+        buf.extend_from_slice(keep);
+        return;
+    }
+    let total = buf.len() + chunk.len();
+    if total > cap {
+        let drop_n = total - cap;
+        buf.drain(..drop_n);
+        *dropped = dropped.saturating_add(drop_n as u64);
+    }
+    buf.extend_from_slice(chunk);
+}
 
 /// Normalizes a guest path into the root-relative form the embedder receives:
 /// `/`-separated, no empty, `.` or `..` components, empty for the root.
@@ -75,7 +112,7 @@ pub struct RemoteScope {
     base: String,
     writable: bool,
     exec_timeout: Duration,
-    exec_grace: Duration,
+    fs_timeout: Duration,
 }
 
 impl RemoteScope {
@@ -85,14 +122,13 @@ impl RemoteScope {
             base: String::new(),
             writable: true,
             exec_timeout,
-            exec_grace: REMOTE_EXEC_GRACE,
+            fs_timeout: REMOTE_FS_WAIT_TIMEOUT,
         }
     }
 
-    /// How long past an exec's timeout the host waits before abandoning it
-    /// (default [`REMOTE_EXEC_GRACE`]).
-    pub fn with_exec_grace(mut self, grace: Duration) -> Self {
-        self.exec_grace = grace;
+    /// Upper bound on waiting for a remote file operation (including queue time).
+    pub fn with_fs_timeout(mut self, timeout: Duration) -> Self {
+        self.fs_timeout = timeout;
         self
     }
 
@@ -103,6 +139,10 @@ impl RemoteScope {
 
     pub fn writable(&self) -> bool {
         self.writable
+    }
+
+    pub fn workspace(&self) -> Arc<dyn RemoteWorkspace> {
+        Arc::clone(&self.workspace)
     }
 
     /// The scope a subagent gets. `shared` keeps it, `read-only` keeps it
@@ -155,11 +195,11 @@ impl RemoteScope {
         self.workspace.describe().await
     }
 
-    /// Runs one script. The timeout is the smallest of the request's, this
-    /// scope's maximum, and what is left before `deadline`. A call the
-    /// embedder does not end within the grace period past it is
-    /// abandoned and reported as timed out. Each stream is cut to
-    /// [`REMOTE_MAX_OUTPUT_BYTES`].
+    /// Runs one script. Queue/restore time is never charged against the exec
+    /// timeout: the host races only against the run's overall `deadline`, and
+    /// surfaces when the requested timeout was clamped to `exec_timeout`.
+    /// Each stream keeps its tail up to [`REMOTE_MAX_OUTPUT_BYTES`], recording
+    /// exact dropped byte counts.
     #[allow(clippy::too_many_arguments)]
     pub async fn exec(
         &self,
@@ -173,13 +213,19 @@ impl RemoteScope {
     ) -> Result<RemoteExecOutput, String> {
         let cwd = self.resolve(cwd)?;
         let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(RemoteExecOutput {
+                outcome: RemoteExecOutcome::NotStarted("the run's deadline has passed".to_string()),
+                ..RemoteExecOutput::default()
+            });
+        }
+        let requested = timeout_ms.map(Duration::from_millis);
         let mut timeout = self.exec_timeout.min(left);
-        if let Some(ms) = timeout_ms {
-            timeout = timeout.min(Duration::from_millis(ms));
+        if let Some(req_timeout) = requested {
+            timeout = timeout.min(req_timeout);
         }
-        if timeout.is_zero() {
-            return Err("the run's deadline has passed".to_string());
-        }
+        let timeout_clamped = requested.is_some_and(|req_timeout| req_timeout > timeout);
+        let effective_timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         let req = RemoteExecRequest {
             command,
             cwd,
@@ -190,21 +236,106 @@ impl RemoteScope {
             read_only: !self.writable,
         };
         let call = self.workspace.exec(ctx, req);
-        let mut out = match tokio::time::timeout(timeout + self.exec_grace, call).await {
+        let mut out = match tokio::time::timeout(left, call).await {
             Ok(result) => result.map_err(|e| format!("{e:#}"))?,
-            Err(_) => RemoteExecOutput {
-                exit_code: None,
-                timed_out: true,
-                ..RemoteExecOutput::default()
-            },
-        };
-        for stream in [&mut out.stdout, &mut out.stderr] {
-            if stream.len() > REMOTE_MAX_OUTPUT_BYTES {
-                stream.truncate(REMOTE_MAX_OUTPUT_BYTES);
-                out.truncated = true;
+            Err(_) => {
+                return Ok(RemoteExecOutput {
+                    outcome: RemoteExecOutcome::NotStarted(
+                        "the run's deadline passed before remote execution completed".to_string(),
+                    ),
+                    timeout_clamped,
+                    effective_timeout_ms: Some(effective_timeout_ms),
+                    ..RemoteExecOutput::default()
+                });
             }
-        }
+        };
+        out.stdout_dropped_bytes = out
+            .stdout_dropped_bytes
+            .saturating_add(cap_tail(&mut out.stdout, REMOTE_MAX_OUTPUT_BYTES));
+        out.stderr_dropped_bytes = out
+            .stderr_dropped_bytes
+            .saturating_add(cap_tail(&mut out.stderr, REMOTE_MAX_OUTPUT_BYTES));
+        out.timeout_clamped = out.timeout_clamped || timeout_clamped;
+        out.effective_timeout_ms = out.effective_timeout_ms.or(Some(effective_timeout_ms));
         Ok(out)
+    }
+
+    /// Starts a supervised remote command job, idempotent by `id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_job(
+        &self,
+        ctx: &RemoteCallContext,
+        id: String,
+        command: String,
+        cwd: &str,
+        env: Vec<(String, String)>,
+        stdin: Vec<u8>,
+        timeout_ms: Option<u64>,
+        background: bool,
+        label: String,
+        deadline: Instant,
+    ) -> Result<RemoteJobStartReply, String> {
+        let cwd = self.resolve(cwd)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("not started: the run's deadline has passed".to_string());
+        }
+        let requested = timeout_ms.map(Duration::from_millis);
+        let mut timeout = self.exec_timeout.min(left);
+        if let Some(req_timeout) = requested {
+            timeout = timeout.min(req_timeout);
+        }
+        let timeout_clamped = requested.is_some_and(|req_timeout| req_timeout > timeout);
+        let effective_timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let req = RemoteJobStartRequest {
+            id,
+            command,
+            cwd,
+            env,
+            stdin,
+            timeout,
+            read_only: !self.writable,
+            background,
+            tool_call_id: ctx.tool_call_id.clone(),
+            label,
+        };
+        let call = self.workspace.start_job(ctx, req);
+        let mut reply = match tokio::time::timeout(left, call).await {
+            Ok(result) => result.map_err(|e| format!("{e:#}"))?,
+            Err(_) => {
+                return Err("not started: the run's deadline passed while queued".to_string());
+            }
+        };
+        reply.timeout_clamped = reply.timeout_clamped || timeout_clamped;
+        reply.effective_timeout_ms = reply.effective_timeout_ms.or(Some(effective_timeout_ms));
+        Ok(reply)
+    }
+
+    /// Reads bytes from a remote job's ordered log starting at `cursor`.
+    pub async fn read_job(
+        &self,
+        ctx: &RemoteCallContext,
+        id: &str,
+        cursor: u64,
+        wait: Duration,
+        max_bytes: usize,
+    ) -> Result<RemoteJobReadReply, String> {
+        self.workspace
+            .read_job(ctx, id, cursor, wait, max_bytes)
+            .await
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    /// Stops a remote job (SIGTERM, then SIGKILL).
+    pub async fn stop_job(
+        &self,
+        ctx: &RemoteCallContext,
+        id: &str,
+    ) -> Result<RemoteJobReadReply, String> {
+        self.workspace
+            .stop_job(ctx, id)
+            .await
+            .map_err(|e| format!("{e:#}"))
     }
 
     pub async fn read_file(
@@ -214,7 +345,18 @@ impl RemoteScope {
         max_bytes: u64,
     ) -> Result<Vec<u8>, RemoteFsError> {
         let path = self.resolve(path).map_err(RemoteFsError::Failed)?;
-        self.workspace.read_file(ctx, &path, max_bytes).await
+        match tokio::time::timeout(
+            self.fs_timeout,
+            self.workspace.read_file(ctx, &path, max_bytes),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(RemoteFsError::Failed(format!(
+                "timed out waiting for remote workspace read_file after {}s",
+                self.fs_timeout.as_secs()
+            ))),
+        }
     }
 
     pub async fn write_file(
@@ -235,7 +377,18 @@ impl RemoteScope {
                 "cannot write the workspace root".to_string(),
             ));
         }
-        self.workspace.write_file(ctx, &path, content, expect).await
+        match tokio::time::timeout(
+            self.fs_timeout,
+            self.workspace.write_file(ctx, &path, content, expect),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(RemoteFsError::Failed(format!(
+                "timed out waiting for remote workspace write_file after {}s",
+                self.fs_timeout.as_secs()
+            ))),
+        }
     }
 
     /// Candidates for `pattern`, relative to this scope. The guest applies

@@ -14,10 +14,13 @@ pub enum WorkspaceMode {
 /// (for example `/memory/main` or `/mnt/annas`).
 #[derive(Debug, Clone)]
 pub struct ExtraMount {
-    remote_root: Option<Arc<tempfile::TempDir>>,
+    owned_dir: Option<Arc<tempfile::TempDir>>,
     guest_path: String,
     host_path: PathBuf,
     mode: WorkspaceMode,
+    /// When true, the mount stays writable even when the workspace is `ReadOnly`
+    /// (used for isolated per-run `/tmp` scratch).
+    preserve_rw: bool,
     dir: Arc<std::io::Result<fs::File>>,
 }
 
@@ -42,12 +45,24 @@ impl ExtraMount {
             .canonicalize()
             .unwrap_or_else(|_| host_path.clone());
         Ok(Self {
-            remote_root: None,
+            owned_dir: None,
             guest_path,
             host_path: canonical,
             mode,
+            preserve_rw: false,
             dir: Arc::new(dir_res),
         })
+    }
+
+    /// Create an isolated per-run scratch directory mounted read-write at `/tmp`.
+    /// Exempt from `WorkspaceMode::ReadOnly` downgrade so read-only tools and
+    /// shells still have a private writable `/tmp` that is deleted on drop.
+    pub fn scratch_tmp() -> anyhow::Result<Self> {
+        let temp = Arc::new(tempfile::Builder::new().prefix("molecule-tmp-").tempdir()?);
+        let mut mount = Self::new("/tmp", temp.path().to_owned(), WorkspaceMode::ReadWrite)?;
+        mount.owned_dir = Some(temp);
+        mount.preserve_rw = true;
+        Ok(mount)
     }
 
     pub fn guest_path(&self) -> &str {
@@ -62,12 +77,30 @@ impl ExtraMount {
         self.mode
     }
 
+    pub fn is_read_only_exempt(&self) -> bool {
+        self.preserve_rw
+    }
+
+    fn effective_mode(&self, workspace_mode: WorkspaceMode) -> WorkspaceMode {
+        if workspace_mode == WorkspaceMode::ReadOnly && !self.preserve_rw {
+            WorkspaceMode::ReadOnly
+        } else {
+            self.mode
+        }
+    }
+
     fn downgraded_to_read_only(&self) -> Self {
+        let mode = if self.preserve_rw {
+            self.mode
+        } else {
+            WorkspaceMode::ReadOnly
+        };
         Self {
-            remote_root: self.remote_root.clone(),
+            owned_dir: self.owned_dir.clone(),
             guest_path: self.guest_path.clone(),
             host_path: self.host_path.clone(),
-            mode: WorkspaceMode::ReadOnly,
+            mode,
+            preserve_rw: self.preserve_rw,
             dir: self.dir.clone(),
         }
     }
@@ -130,14 +163,24 @@ impl Workspace {
             root.path().to_owned(),
             WorkspaceMode::ReadOnly,
         )?;
-        mount.remote_root = Some(root);
+        mount.owned_dir = Some(root);
         Ok(self.with_mount(mount))
+    }
+
+    /// Attach an isolated per-run scratch directory at `/tmp` (exempt from
+    /// `WorkspaceMode::ReadOnly` downgrade) unless `/tmp` is already mounted.
+    pub fn with_scratch_tmp(self) -> anyhow::Result<Self> {
+        if self.extra_mounts.iter().any(|m| m.guest_path() == "/tmp") {
+            return Ok(self);
+        }
+        Ok(self.with_mount(ExtraMount::scratch_tmp()?))
     }
 
     pub fn remote_skills_root(&self) -> Option<&Path> {
         self.extra_mounts
             .iter()
-            .find_map(|m| m.remote_root.as_ref().map(|dir| dir.path()))
+            .find(|m| m.guest_path() == "/remote-skills")
+            .and_then(|m| m.owned_dir.as_ref().map(|dir| dir.path()))
     }
 
     pub fn new(root: PathBuf, mode: WorkspaceMode) -> Self {
@@ -392,11 +435,7 @@ impl Workspace {
                     Ok(file) => file,
                     Err(e) => anyhow::bail!("extra mount `{}` open failed: {e}", mount.guest_path),
                 };
-                let effective_mode = if self.mode == WorkspaceMode::ReadOnly {
-                    WorkspaceMode::ReadOnly
-                } else {
-                    mount.mode
-                };
+                let effective_mode = mount.effective_mode(self.mode);
                 let perms = match effective_mode {
                     WorkspaceMode::ReadWrite => FsPerms::ReadWrite,
                     WorkspaceMode::ReadOnly => FsPerms::ReadOnly,
@@ -735,5 +774,27 @@ mod skill_mount_tests {
         assert!(root.exists());
         drop(held);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn scratch_tmp_stays_read_write_on_read_only_workspace_and_cleans_up() {
+        let work = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(work.path().to_owned(), WorkspaceMode::ReadOnly)
+            .with_scratch_tmp()
+            .unwrap();
+        let mount = ws
+            .extra_mounts()
+            .iter()
+            .find(|m| m.guest_path() == "/tmp")
+            .expect("/tmp scratch mount");
+        let tmp_path = mount.host_path().to_owned();
+        assert_eq!(mount.mode(), WorkspaceMode::ReadWrite);
+        assert_eq!(mount.effective_mode(ws.mode()), WorkspaceMode::ReadWrite);
+        let ro_again = ws.with_mode(WorkspaceMode::ReadOnly);
+        assert_eq!(ro_again.extra_mounts()[0].mode(), WorkspaceMode::ReadWrite);
+        assert!(tmp_path.exists());
+        drop(ro_again);
+        drop(ws);
+        assert!(!tmp_path.exists());
     }
 }

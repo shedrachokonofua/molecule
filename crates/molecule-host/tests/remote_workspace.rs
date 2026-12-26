@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use molecule_host::bindings::molecule::agent::types::WorkspaceMode as WitWorkspaceMode;
 use molecule_host::hooks::{
-    ActionSpace, AgentConfig, AgentLimits, HostConfig, RemoteCallContext, RemoteExecOutput,
-    RemoteExecRequest, RemoteFsError, RemoteGrepMatch, RemoteWorkspace, RemoteWorkspaceInfo,
-    RunRequest, Status, ToolCall,
+    ActionSpace, AgentConfig, AgentLimits, HostConfig, RemoteCallContext, RemoteExecOutcome,
+    RemoteExecOutput, RemoteExecRequest, RemoteFsError, RemoteGrepMatch, RemoteJobReadReply,
+    RemoteJobStartReply, RemoteJobStartRequest, RemoteJobState, RemoteWorkspace,
+    RemoteWorkspaceInfo, RunRequest, Status, ToolCall,
 };
 use molecule_host::limits::Limits;
 use molecule_host::registry::Registry;
@@ -91,9 +92,64 @@ async fn exec_is_killed_at_its_timeout() {
         )
         .await
         .unwrap();
-    assert!(out.timed_out);
-    assert_eq!(out.exit_code, None);
+    assert_eq!(out.outcome, RemoteExecOutcome::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// An embedder that queues before running `true`, proving queue time is never
+/// charged to the exec timeout.
+struct QueuedTrue {
+    queue_delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl RemoteWorkspace for QueuedTrue {
+    async fn describe(&self) -> anyhow::Result<RemoteWorkspaceInfo> {
+        Ok(RemoteWorkspaceInfo::default())
+    }
+    async fn exec(
+        &self,
+        _: &RemoteCallContext,
+        _: RemoteExecRequest,
+    ) -> anyhow::Result<RemoteExecOutput> {
+        tokio::time::sleep(self.queue_delay).await;
+        Ok(RemoteExecOutput {
+            outcome: RemoteExecOutcome::Exited(0),
+            queue_ms: self.queue_delay.as_millis() as u64,
+            exec_ms: 1,
+            ..Default::default()
+        })
+    }
+    async fn read_file(
+        &self,
+        _: &RemoteCallContext,
+        _: &str,
+        _: u64,
+    ) -> Result<Vec<u8>, RemoteFsError> {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Err(RemoteFsError::NotFound)
+    }
+    async fn write_file(
+        &self,
+        _: &RemoteCallContext,
+        _: &str,
+        _: Vec<u8>,
+        _: Option<Vec<u8>>,
+    ) -> Result<(), RemoteFsError> {
+        Ok(())
+    }
+    async fn glob(&self, _: &RemoteCallContext, _: &str) -> anyhow::Result<Vec<String>> {
+        Ok(vec![])
+    }
+    async fn grep(
+        &self,
+        _: &RemoteCallContext,
+        _: &str,
+        _: &str,
+        _: usize,
+    ) -> anyhow::Result<Vec<RemoteGrepMatch>> {
+        Ok(vec![])
+    }
 }
 
 /// An embedder that ignores the timeout it is given.
@@ -144,44 +200,63 @@ impl RemoteWorkspace for Stalls {
 }
 
 #[tokio::test]
-async fn host_abandons_an_exec_that_overruns_its_timeout() {
-    let scope = RemoteScope::new(Arc::new(Stalls), Duration::from_millis(100))
-        .with_exec_grace(Duration::from_millis(100));
-    let started = Instant::now();
+async fn queued_true_succeeds_even_when_queue_exceeds_exec_timeout() {
+    let scope = RemoteScope::new(
+        Arc::new(QueuedTrue {
+            queue_delay: Duration::from_millis(250),
+        }),
+        Duration::from_millis(50),
+    );
     let out = scope
-        .exec(&ctx(), "anything".into(), "", vec![], vec![], None, far())
+        .exec(&ctx(), "true".into(), "", vec![], vec![], Some(50), far())
         .await
         .unwrap();
-    assert!(out.timed_out);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(out.outcome, RemoteExecOutcome::Exited(0));
+    assert!(out.queue_ms >= 200, "queue_ms={}", out.queue_ms);
 }
 
 #[tokio::test]
-async fn exec_timeout_never_outlives_the_run_deadline() {
-    let scope = RemoteScope::new(Arc::new(Stalls), Duration::from_secs(600))
-        .with_exec_grace(Duration::from_millis(50));
+async fn run_deadline_returns_not_started_never_killed_and_read_file_queue_is_capped() {
+    let scope = RemoteScope::new(Arc::new(Stalls), Duration::from_secs(600));
     let started = Instant::now();
-    let deadline = Instant::now() + Duration::from_millis(150);
+    let deadline = Instant::now() + Duration::from_millis(120);
     let out = scope
         .exec(&ctx(), "x".into(), "", vec![], vec![], None, deadline)
         .await
         .unwrap();
-    assert!(out.timed_out);
+    assert!(
+        matches!(out.outcome, RemoteExecOutcome::NotStarted(_)),
+        "got {:?}",
+        out.outcome
+    );
     assert!(started.elapsed() < Duration::from_secs(5));
     let late = scope
         .exec(&ctx(), "x".into(), "", vec![], vec![], None, Instant::now())
-        .await;
-    assert!(late.is_err());
+        .await
+        .unwrap();
+    assert!(matches!(late.outcome, RemoteExecOutcome::NotStarted(_)));
+
+    let fs_scope = RemoteScope::new(
+        Arc::new(QueuedTrue {
+            queue_delay: Duration::ZERO,
+        }),
+        Duration::from_secs(10),
+    )
+    .with_fs_timeout(Duration::from_millis(100));
+    let fs_started = Instant::now();
+    let err = fs_scope.read_file(&ctx(), "a.txt", 1024).await.unwrap_err();
+    assert!(err.to_string().contains("timed out waiting"), "{err}");
+    assert!(fs_started.elapsed() < Duration::from_secs(2));
 }
 
 #[tokio::test]
-async fn large_output_is_bounded_and_marked() {
+async fn large_output_keeps_tail_and_counts_dropped_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let (_, scope) = scope_over(dir.path());
     let out = scope
         .exec(
             &ctx(),
-            "head -c 3000000 /dev/zero | tr '\\0' a".into(),
+            "head -c 2000000 /dev/zero | tr '\\0' a; printf TAILMARK".into(),
             "",
             vec![],
             vec![],
@@ -190,9 +265,14 @@ async fn large_output_is_bounded_and_marked() {
         )
         .await
         .unwrap();
-    assert_eq!(out.exit_code, Some(0));
+    assert_eq!(out.outcome, RemoteExecOutcome::Exited(0));
     assert_eq!(out.stdout.len(), REMOTE_MAX_OUTPUT_BYTES);
-    assert!(out.truncated);
+    assert!(out.stdout.ends_with(b"TAILMARK"));
+    assert_eq!(
+        out.stdout_dropped_bytes,
+        (2_000_000 + 8 - REMOTE_MAX_OUTPUT_BYTES) as u64
+    );
+    assert!(out.truncated());
 }
 
 /// An embedder that returns more output than it was asked for.
@@ -208,10 +288,14 @@ impl RemoteWorkspace for Floods {
         _: &RemoteCallContext,
         _: RemoteExecRequest,
     ) -> anyhow::Result<RemoteExecOutput> {
+        let mut stdout = vec![b'o'; 3 * REMOTE_MAX_OUTPUT_BYTES];
+        stdout.extend_from_slice(b"OUT_END");
+        let mut stderr = vec![b'e'; 2 * REMOTE_MAX_OUTPUT_BYTES];
+        stderr.extend_from_slice(b"ERR_END");
         Ok(RemoteExecOutput {
-            exit_code: Some(0),
-            stdout: vec![b'o'; 3 * REMOTE_MAX_OUTPUT_BYTES],
-            stderr: vec![b'e'; 2 * REMOTE_MAX_OUTPUT_BYTES],
+            outcome: RemoteExecOutcome::Exited(0),
+            stdout,
+            stderr,
             ..Default::default()
         })
     }
@@ -247,15 +331,182 @@ impl RemoteWorkspace for Floods {
 }
 
 #[tokio::test]
-async fn host_bounds_output_an_embedder_did_not() {
-    let scope = RemoteScope::new(Arc::new(Floods), Duration::from_secs(10));
+async fn host_bounds_output_keeping_tail_and_reports_clamped_timeout() {
+    let scope = RemoteScope::new(Arc::new(Floods), Duration::from_secs(600));
     let out = scope
-        .exec(&ctx(), "x".into(), "", vec![], vec![], None, far())
+        .exec(
+            &ctx(),
+            "x".into(),
+            "",
+            vec![],
+            vec![],
+            Some(900_000),
+            Instant::now() + Duration::from_secs(3600),
+        )
         .await
         .unwrap();
     assert_eq!(out.stdout.len(), REMOTE_MAX_OUTPUT_BYTES);
     assert_eq!(out.stderr.len(), REMOTE_MAX_OUTPUT_BYTES);
-    assert!(out.truncated);
+    assert!(out.stdout.ends_with(b"OUT_END"));
+    assert!(out.stderr.ends_with(b"ERR_END"));
+    assert_eq!(
+        out.stdout_dropped_bytes,
+        (2 * REMOTE_MAX_OUTPUT_BYTES + 7) as u64
+    );
+    assert_eq!(
+        out.stderr_dropped_bytes,
+        (REMOTE_MAX_OUTPUT_BYTES + 7) as u64
+    );
+    assert!(out.truncated());
+    assert!(out.timeout_clamped);
+    assert_eq!(out.effective_timeout_ms, Some(600_000));
+}
+
+/// In-memory durable remote job backend verifying start/read/stop and cursor resume.
+struct FakeJobs {
+    log: std::sync::Mutex<Vec<u8>>,
+    state: std::sync::Mutex<RemoteJobState>,
+    outcome: std::sync::Mutex<Option<RemoteExecOutcome>>,
+}
+
+#[async_trait::async_trait]
+impl RemoteWorkspace for FakeJobs {
+    async fn describe(&self) -> anyhow::Result<RemoteWorkspaceInfo> {
+        Ok(RemoteWorkspaceInfo::default())
+    }
+    async fn exec(
+        &self,
+        _: &RemoteCallContext,
+        _: RemoteExecRequest,
+    ) -> anyhow::Result<RemoteExecOutput> {
+        anyhow::bail!("use jobs")
+    }
+    async fn start_job(
+        &self,
+        _: &RemoteCallContext,
+        req: RemoteJobStartRequest,
+    ) -> anyhow::Result<RemoteJobStartReply> {
+        let mut log = self.log.lock().unwrap();
+        if log.is_empty() {
+            log.extend_from_slice(b"line1\nline2\n");
+        }
+        Ok(RemoteJobStartReply {
+            id: req.id,
+            state: *self.state.lock().unwrap(),
+            queue_ms: 12,
+            restore_ms: 5,
+            timeout_clamped: false,
+            effective_timeout_ms: Some(req.timeout.as_millis() as u64),
+        })
+    }
+    async fn read_job(
+        &self,
+        _: &RemoteCallContext,
+        id: &str,
+        cursor: u64,
+        _: Duration,
+        max_bytes: usize,
+    ) -> anyhow::Result<RemoteJobReadReply> {
+        let log = self.log.lock().unwrap();
+        let start = (cursor as usize).min(log.len());
+        let end = start.saturating_add(max_bytes).min(log.len());
+        Ok(RemoteJobReadReply {
+            id: id.to_string(),
+            bytes: log[start..end].to_vec(),
+            next_cursor: end as u64,
+            state: *self.state.lock().unwrap(),
+            outcome: self.outcome.lock().unwrap().clone(),
+            exec_ms: 42,
+            dropped_bytes: 0,
+        })
+    }
+    async fn stop_job(
+        &self,
+        _: &RemoteCallContext,
+        id: &str,
+    ) -> anyhow::Result<RemoteJobReadReply> {
+        *self.state.lock().unwrap() = RemoteJobState::Finished;
+        *self.outcome.lock().unwrap() = Some(RemoteExecOutcome::Signaled(9));
+        Ok(RemoteJobReadReply {
+            id: id.to_string(),
+            bytes: vec![],
+            next_cursor: self.log.lock().unwrap().len() as u64,
+            state: RemoteJobState::Finished,
+            outcome: Some(RemoteExecOutcome::Signaled(9)),
+            exec_ms: 50,
+            dropped_bytes: 0,
+        })
+    }
+    async fn read_file(
+        &self,
+        _: &RemoteCallContext,
+        _: &str,
+        _: u64,
+    ) -> Result<Vec<u8>, RemoteFsError> {
+        Err(RemoteFsError::NotFound)
+    }
+    async fn write_file(
+        &self,
+        _: &RemoteCallContext,
+        _: &str,
+        _: Vec<u8>,
+        _: Option<Vec<u8>>,
+    ) -> Result<(), RemoteFsError> {
+        Ok(())
+    }
+    async fn glob(&self, _: &RemoteCallContext, _: &str) -> anyhow::Result<Vec<String>> {
+        Ok(vec![])
+    }
+    async fn grep(
+        &self,
+        _: &RemoteCallContext,
+        _: &str,
+        _: &str,
+        _: usize,
+    ) -> anyhow::Result<Vec<RemoteGrepMatch>> {
+        Ok(vec![])
+    }
+}
+
+#[tokio::test]
+async fn remote_jobs_support_cursor_resume_and_signal_preservation() {
+    let fake = Arc::new(FakeJobs {
+        log: std::sync::Mutex::new(Vec::new()),
+        state: std::sync::Mutex::new(RemoteJobState::Running),
+        outcome: std::sync::Mutex::new(None),
+    });
+    let scope = RemoteScope::new(fake.clone(), Duration::from_secs(600));
+    let started = scope
+        .start_job(
+            &ctx(),
+            "job-1".into(),
+            "echo hi".into(),
+            "",
+            vec![],
+            vec![],
+            None,
+            true,
+            "build".into(),
+            far(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started.id, "job-1");
+    assert_eq!(started.queue_ms, 12);
+    let r1 = scope
+        .read_job(&ctx(), "job-1", 0, Duration::ZERO, 6)
+        .await
+        .unwrap();
+    assert_eq!(r1.bytes, b"line1\n");
+    assert_eq!(r1.next_cursor, 6);
+    let r2 = scope
+        .read_job(&ctx(), "job-1", r1.next_cursor, Duration::ZERO, 64)
+        .await
+        .unwrap();
+    assert_eq!(r2.bytes, b"line2\n");
+    let stopped = scope.stop_job(&ctx(), "job-1").await.unwrap();
+    assert_eq!(stopped.state, RemoteJobState::Finished);
+    assert_eq!(stopped.outcome, Some(RemoteExecOutcome::Signaled(9)));
 }
 
 #[tokio::test]
@@ -513,14 +764,14 @@ async fn every_tool_acts_on_the_remote_workspace_when_configured() -> anyhow::Re
             .any(|(c, o)| c == "c-bash" && o.starts_with("exec echo"))
     );
 
-    // The model saw remote-mode descriptions and no background jobs.
+    // The model saw remote-mode descriptions with background jobs and visible timeout cap.
     let tools = &model.requests()[0].tools;
     let bash_spec = tools.iter().find(|t| t.name == "bash").unwrap();
     assert!(bash_spec.description.contains("native Linux environment"));
     assert!(bash_spec.description.contains("rust 1.99 via flake"));
     assert!(bash_spec.description.contains("cargo"));
-    assert!(!bash_spec.parameters_json.contains("run_in_background"));
-    assert!(tools.iter().all(|t| t.name != "jobs"));
+    assert!(bash_spec.parameters_json.contains("run_in_background"));
+    assert!(bash_spec.parameters_json.contains("600000"));
 
     Ok(())
 }

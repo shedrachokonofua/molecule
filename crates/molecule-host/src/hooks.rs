@@ -165,15 +165,118 @@ pub struct RemoteExecRequest {
     pub read_only: bool,
 }
 
+/// Exact terminal outcome of a remote command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteExecOutcome {
+    Exited(i32),
+    Signaled(i32),
+    TimedOut,
+    NotStarted(String),
+    Lost(String),
+}
+
+impl Default for RemoteExecOutcome {
+    fn default() -> Self {
+        Self::Exited(0)
+    }
+}
+
+impl RemoteExecOutcome {
+    pub fn exit_code(&self) -> Option<i32> {
+        match self {
+            Self::Exited(code) => Some(*code),
+            _ => None,
+        }
+    }
+
+    pub fn signal(&self) -> Option<i32> {
+        match self {
+            Self::Signaled(sig) => Some(*sig),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Exited(_) => "exited",
+            Self::Signaled(_) => "signaled",
+            Self::TimedOut => "timed_out",
+            Self::NotStarted(_) => "not_started",
+            Self::Lost(_) => "lost",
+        }
+    }
+}
+
+/// Lifecycle state of a supervised remote command job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteJobState {
+    Running,
+    Stopping,
+    Finished,
+}
+
+/// Request to start a durable supervised remote command job (idempotent by `id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteJobStartRequest {
+    pub id: String,
+    pub command: String,
+    pub cwd: String,
+    pub env: Vec<(String, String)>,
+    pub stdin: Vec<u8>,
+    pub timeout: std::time::Duration,
+    pub read_only: bool,
+    pub background: bool,
+    pub tool_call_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteJobStartReply {
+    pub id: String,
+    pub state: RemoteJobState,
+    pub queue_ms: u64,
+    pub restore_ms: u64,
+    pub timeout_clamped: bool,
+    pub effective_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteJobReadReply {
+    pub id: String,
+    pub bytes: Vec<u8>,
+    pub next_cursor: u64,
+    pub state: RemoteJobState,
+    pub outcome: Option<RemoteExecOutcome>,
+    pub exec_ms: u64,
+    pub dropped_bytes: u64,
+}
+
 /// What a remote script produced.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteExecOutput {
-    /// `None` when the script was killed (timeout or signal).
-    pub exit_code: Option<i32>,
+    pub outcome: RemoteExecOutcome,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    pub truncated: bool,
-    pub timed_out: bool,
+    /// Bytes dropped from the front of stdout (tail kept).
+    pub stdout_dropped_bytes: u64,
+    /// Bytes dropped from the front of stderr (tail kept).
+    pub stderr_dropped_bytes: u64,
+    pub queue_ms: u64,
+    pub restore_ms: u64,
+    pub exec_ms: u64,
+    pub timeout_clamped: bool,
+    pub effective_timeout_ms: Option<u64>,
+}
+
+impl RemoteExecOutput {
+    pub fn dropped_bytes(&self) -> u64 {
+        self.stdout_dropped_bytes
+            .saturating_add(self.stderr_dropped_bytes)
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.dropped_bytes() > 0
+    }
 }
 
 /// A remote file operation that failed in a way the tools distinguish.
@@ -224,6 +327,37 @@ pub trait RemoteWorkspace: Send + Sync {
         ctx: &RemoteCallContext,
         req: RemoteExecRequest,
     ) -> anyhow::Result<RemoteExecOutput>;
+
+    /// Start a supervised remote command job, idempotent by `req.id`.
+    async fn start_job(
+        &self,
+        _ctx: &RemoteCallContext,
+        _req: RemoteJobStartRequest,
+    ) -> anyhow::Result<RemoteJobStartReply> {
+        anyhow::bail!("remote jobs are not supported by this workspace")
+    }
+
+    /// Read bytes from a started job's ordered log starting at `cursor`,
+    /// optionally long-polling up to `wait`.
+    async fn read_job(
+        &self,
+        _ctx: &RemoteCallContext,
+        _id: &str,
+        _cursor: u64,
+        _wait: std::time::Duration,
+        _max_bytes: usize,
+    ) -> anyhow::Result<RemoteJobReadReply> {
+        anyhow::bail!("remote jobs are not supported by this workspace")
+    }
+
+    /// Stop a started job (SIGTERM, then SIGKILL).
+    async fn stop_job(
+        &self,
+        _ctx: &RemoteCallContext,
+        _id: &str,
+    ) -> anyhow::Result<RemoteJobReadReply> {
+        anyhow::bail!("remote jobs are not supported by this workspace")
+    }
 
     /// Read a whole regular file. A file over `max_bytes` is
     /// [`RemoteFsError::TooLarge`] with its size; a missing one (or a
