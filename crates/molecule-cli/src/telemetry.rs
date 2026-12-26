@@ -46,6 +46,8 @@ impl SpanData {
                 | "molecule.skill.confidence"
                 | "molecule.skill.index"
                 | "molecule.skill.id"
+                | "molecule.skill.error_kind"
+                | "molecule.skill.http_status"
                 | "otel.status_code"
                 | "decision"
                 | "action"
