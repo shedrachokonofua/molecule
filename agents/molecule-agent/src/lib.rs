@@ -241,6 +241,26 @@ mod remote_specs {
     }
 }
 
+/// Local-mode `bash` tool descriptions and parameters (mirrors `remote_specs`).
+#[cfg(any(test, target_arch = "wasm32"))]
+mod local_specs {
+    pub fn bash_description(has_jobs: bool) -> &'static str {
+        if has_jobs {
+            "Run a bash command in the workspace. Foreground commands are bounded by `timeout` (milliseconds, default and max 600000 ms / 600s; larger values are clamped and noted). Set run_in_background to keep the whole script running after this reply and return its job id. Give a background command a `name` plus `ready.log` (a stdout regex) to start a named service: the call returns when the service is ready, and the service keeps running under its job id."
+        } else {
+            "Run a bash command in the workspace. Foreground commands are bounded by `timeout` (milliseconds, default and max 600000 ms / 600s; larger values are clamped and noted). The command must finish before this reply ends; this runtime has no session background jobs."
+        }
+    }
+
+    pub fn bash_parameters(has_jobs: bool) -> &'static str {
+        if has_jobs {
+            r#"{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":600000,"description":"Milliseconds before a foreground command is killed (default and max 600000 ms / 600s; larger values are clamped and noted)"},"run_in_background":{"type":"boolean"},"name":{"type":"string"},"ready":{"type":"object","properties":{"log":{"type":"string"}}}},"required":["command"]}"#
+        } else {
+            r#"{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":600000,"description":"Milliseconds before a foreground command is killed (default and max 600000 ms / 600s; larger values are clamped and noted)"}},"required":["command"]}"#
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -261,6 +281,18 @@ mod tests {
             serde_json::from_str(super::remote_specs::BASH_PARAMETERS).unwrap();
         assert!(params["properties"].get("run_in_background").is_some());
         assert_eq!(params["properties"]["timeout"]["maximum"], 600_000);
+    }
+
+    #[test]
+    fn local_bash_schema_advertises_timeout() {
+        for has_jobs in [false, true] {
+            let desc = super::local_specs::bash_description(has_jobs);
+            assert!(desc.contains("600000 ms / 600s"), "{desc}");
+            let params: serde_json::Value =
+                serde_json::from_str(super::local_specs::bash_parameters(has_jobs)).unwrap();
+            assert_eq!(params["properties"]["timeout"]["minimum"], 1);
+            assert_eq!(params["properties"]["timeout"]["maximum"], 600_000);
+        }
     }
 
     #[test]
@@ -1479,12 +1511,7 @@ mod component {
 
     fn builtin_description(name: &str, has_jobs: bool) -> &'static str {
         match name {
-            "bash" if has_jobs => {
-                "Run a bash command in the workspace. Set run_in_background to keep the whole script running after this reply and return its job id. Give a background command a `name` plus `ready.log` (a stdout regex) to start a named service: the call returns when the service is ready, and the service keeps running under its job id."
-            }
-            "bash" => {
-                "Run a bash command in the workspace. The command must finish before this reply ends; this runtime has no session background jobs."
-            }
+            "bash" => super::local_specs::bash_description(has_jobs),
             "jobs" => {
                 "Inspect or control session background jobs started by bash or task with run_in_background. Actions: list, status, output, wait, stop. Job ids survive across replies in this session."
             }
@@ -1504,12 +1531,7 @@ mod component {
 
     fn builtin_parameters(name: &str, has_jobs: bool) -> &'static str {
         match name {
-            "bash" if has_jobs => {
-                r#"{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"run_in_background":{"type":"boolean"},"name":{"type":"string"},"ready":{"type":"object","properties":{"log":{"type":"string"}}}},"required":["command"]}"#
-            }
-            "bash" => {
-                r#"{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"}},"required":["command"]}"#
-            }
+            "bash" => super::local_specs::bash_parameters(has_jobs),
             "jobs" => {
                 r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","status","output","wait","stop"]},"job_id":{"type":"string"},"cursor":{"type":"integer"},"limit":{"type":"integer"}},"required":["action"]}"#
             }
