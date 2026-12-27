@@ -13,6 +13,14 @@ pub const RESULT_CAP_CHARS: usize = 10_000;
 /// Read-only calls run in parallel up to this many per turn.
 pub const MAX_PARALLEL_READ_ONLY: usize = 8;
 
+/// Default foreground timeout for local `bash` calls, matching the remote
+/// workspace default (`600000 ms / 600s`).
+pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 600_000;
+
+/// Maximum foreground timeout permitted for local `bash` calls; larger values
+/// are clamped and noted in the observation.
+pub const MAX_BASH_TIMEOUT_MS: u64 = 600_000;
+
 /// Built-in tool names. `bash` is the shell; the rest are file tools.
 pub const BASH: &str = "bash";
 pub const READ_FILE: &str = "read_file";
@@ -1635,6 +1643,36 @@ pub trait BlobStore: Send + Sync {
     fn store_image(&self, mime_type: &str, data: &[u8]) -> Result<StoredImageBlob, String>;
 }
 
+fn parse_bash_timeout(args: &serde_json::Value) -> Result<(std::time::Duration, bool), String> {
+    match args.get("timeout") {
+        None | Some(serde_json::Value::Null) => Ok((
+            std::time::Duration::from_millis(DEFAULT_BASH_TIMEOUT_MS),
+            false,
+        )),
+        Some(value) => {
+            let ms = value.as_u64().filter(|n| *n > 0).ok_or_else(|| {
+                "bash: `timeout` must be a positive integer (milliseconds)".to_string()
+            })?;
+            if ms > MAX_BASH_TIMEOUT_MS {
+                Ok((std::time::Duration::from_millis(MAX_BASH_TIMEOUT_MS), true))
+            } else {
+                Ok((std::time::Duration::from_millis(ms), false))
+            }
+        }
+    }
+}
+
+fn append_timeout_clamp_note(text: &mut String, clamped: bool, timeout_ms: u64) {
+    if clamped {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "[note: requested timeout was clamped to {timeout_ms}ms]"
+        ));
+    }
+}
+
 fn page_arguments(args: &serde_json::Value) -> Result<(usize, usize, usize), String> {
     let number = |name: &str, default: usize| -> Result<usize, String> {
         match args.get(name) {
@@ -2049,7 +2087,12 @@ impl Builtins {
         }
     }
 
-    fn run_bash(&mut self, command: &str) -> Result<String, String> {
+    fn run_bash(
+        &mut self,
+        command: &str,
+        timeout: std::time::Duration,
+        clamped: bool,
+    ) -> Result<String, String> {
         if !self.shell_enabled {
             return Err("bash: shell execution is disabled for this run".to_string());
         }
@@ -2061,9 +2104,20 @@ impl Builtins {
                 .block_on(crate::bash::BashSession::new(host, &root))?;
             self.shell = Some(session);
         }
+        let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
         let shell = self.shell.as_mut().expect("shell initialized above");
-        let out = self.runtime.block_on(shell.run(command))?;
-        let text = format!("{}{}", out.stdout, out.stderr);
+        let out = match self
+            .runtime
+            .block_on(shell.run_with_timeout(command, timeout))
+        {
+            Ok(out) => out,
+            Err(mut err) => {
+                append_timeout_clamp_note(&mut err, clamped, timeout_ms);
+                return Err(err);
+            }
+        };
+        let mut text = format!("{}{}", out.stdout, out.stderr);
+        append_timeout_clamp_note(&mut text, clamped, timeout_ms);
         if out.exit_code == 0 {
             Ok(text)
         } else {
@@ -2161,7 +2215,8 @@ impl Builtins {
             return self.run_remote_bash(command, timeout_ms);
         }
         if !background {
-            return self.run_bash(command);
+            let (timeout, clamped) = parse_bash_timeout(args)?;
+            return self.run_bash(command, timeout, clamped);
         }
         let Some(jobs) = self.jobs.clone() else {
             return Err("bash: run_in_background is not supported by this runtime".to_string());
@@ -2299,6 +2354,94 @@ mod builtin_dispatch_tests {
         let mut b = builtins_in(dir.path());
         let err = b.invoke(BASH, r#"{"command":"exit 4"}"#).unwrap_err();
         assert!(err.contains("exit code 4"), "got: {err}");
+    }
+
+    #[test]
+    fn test_bash_fast_command_works_with_explicit_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "hi\n").unwrap();
+        let mut b = builtins_in(dir.path());
+        let out = b
+            .invoke(BASH, r#"{"command":"cat note.txt","timeout":5000}"#)
+            .unwrap();
+        assert_eq!(out, "hi\n");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_bash_honors_explicit_timeout_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = builtins_in(dir.path());
+        let started = std::time::Instant::now();
+        let err = b
+            .invoke(BASH, r#"{"command":"sleep 10","timeout":150}"#)
+            .unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "bash timeout hung: {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("exit code 124"), "got: {err}");
+        assert!(err.contains("timed out after 150ms"), "got: {err}");
+
+        let out = b.invoke(BASH, r#"{"command":"echo recovered"}"#).unwrap();
+        assert_eq!(out, "recovered\n");
+    }
+
+    #[test]
+    fn test_bash_applies_default_timeout_clamps_excess_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = FakeHost::listing(&["timeout", "tool"], "done\n", 0);
+        let mut b = Builtins::new(Workspace::new(dir.path()), host.clone());
+
+        // Omitted timeout applies DEFAULT_BASH_TIMEOUT_MS (600_000ms) with no clamp note.
+        let out = b.invoke(BASH, r#"{"command":"tool"}"#).unwrap();
+        assert_eq!(out, "done\n");
+        let spawned = host.spawned();
+        let args = host.spawned_args();
+        assert_eq!(spawned, ["timeout"]);
+        let default_ms: u64 = args[0][0]
+            .strip_suffix("ms")
+            .expect("ms suffix")
+            .parse()
+            .expect("numeric ms");
+        assert!(
+            (DEFAULT_BASH_TIMEOUT_MS - 1_000..=DEFAULT_BASH_TIMEOUT_MS).contains(&default_ms),
+            "expected default ~{DEFAULT_BASH_TIMEOUT_MS}ms, got {default_ms}ms"
+        );
+        assert_eq!(args[0][1], "tool");
+
+        // Oversized timeout clamps to MAX_BASH_TIMEOUT_MS and appends a note.
+        let clamped = b
+            .invoke(BASH, r#"{"command":"tool","timeout":999999999}"#)
+            .unwrap();
+        assert!(
+            clamped.contains("[note: requested timeout was clamped to 600000ms]"),
+            "got: {clamped}"
+        );
+        let args = host.spawned_args();
+        let clamped_ms: u64 = args[1][0]
+            .strip_suffix("ms")
+            .expect("ms suffix")
+            .parse()
+            .expect("numeric ms");
+        assert!(
+            (MAX_BASH_TIMEOUT_MS - 1_000..=MAX_BASH_TIMEOUT_MS).contains(&clamped_ms),
+            "expected clamped ~{MAX_BASH_TIMEOUT_MS}ms, got {clamped_ms}ms"
+        );
+
+        // Non-positive or non-integer timeouts fail fast.
+        for bad in [
+            r#"{"command":"tool","timeout":0}"#,
+            r#"{"command":"tool","timeout":-5}"#,
+            r#"{"command":"tool","timeout":"500"}"#,
+        ] {
+            let err = b.invoke(BASH, bad).unwrap_err();
+            assert!(
+                err.contains("positive integer"),
+                "expected validation error for {bad}, got: {err}"
+            );
+        }
     }
 
     #[test]

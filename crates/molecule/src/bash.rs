@@ -12,6 +12,8 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use brush_core::builtins::Registration;
 use brush_core::error::{Error, ErrorKind};
@@ -342,25 +344,66 @@ pub struct ScriptOutput {
     pub stderr: String,
 }
 
+/// Host-built-in zero-FS timeout wrapper advertised by `molecule-host`.
+const HOST_TIMEOUT_COMMAND: &str = "timeout";
+
+#[derive(Clone)]
+struct ActiveDeadline {
+    deadline_at: Instant,
+    timeout_ms: u64,
+    use_host_timeout: bool,
+    timed_out: Arc<AtomicBool>,
+}
+
 thread_local! {
     /// The host for the `run_string` call in progress on this thread. Brush
     /// builtins are plain fn pointers and cannot capture state, so forwarding
     /// builtins read the host from here. Set and cleared by `BashSession::run`.
     static ACTIVE_HOST: RefCell<Option<Arc<dyn CommandHost>>> = const { RefCell::new(None) };
+    /// Optional execution deadline for the active `run_with_timeout` call on
+    /// this thread. Forwarding builtins check it before spawning and wrap host
+    /// commands with the host `timeout` command when available so single-threaded
+    /// Wasm guests are still preempted by the host's epoch interruption.
+    static ACTIVE_DEADLINE: RefCell<Option<ActiveDeadline>> = const { RefCell::new(None) };
 }
 
-struct ActiveHostGuard;
+struct ActiveHostGuard(Option<Arc<dyn CommandHost>>);
 
 impl Drop for ActiveHostGuard {
     fn drop(&mut self) {
-        ACTIVE_HOST.with(|h| h.borrow_mut().take());
+        let prev = self.0.take();
+        ACTIVE_HOST.with(|h| *h.borrow_mut() = prev);
     }
+}
+
+struct ActiveDeadlineGuard(Option<ActiveDeadline>);
+
+impl Drop for ActiveDeadlineGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_DEADLINE.with(|d| *d.borrow_mut() = prev);
+    }
+}
+
+fn format_timeout_error(timeout_ms: u64, stdout: &str, stderr: &str) -> String {
+    let text = format!("{stdout}{stderr}");
+    let mut msg = format!("exit code 124\ntimed out after {timeout_ms}ms; the command was killed");
+    if !text.is_empty() {
+        msg.push('\n');
+        msg.push_str(&text);
+    }
+    msg
+}
+
+fn duration_ms_u64(duration: Duration) -> u64 {
+    duration.as_millis().min(u64::MAX as u128) as u64
 }
 
 /// A brush shell whose working dir and exported env persist across `run` calls.
 pub struct BashSession {
     shell: Shell<ShellExt>,
     host: Arc<dyn CommandHost>,
+    has_host_timeout: bool,
 }
 
 impl BashSession {
@@ -380,7 +423,11 @@ impl BashSession {
     ) -> Result<Self, String> {
         let mut builtins =
             brush_builtins::default_builtins::<ShellExt>(brush_builtins::BuiltinSet::BashMode);
+        let mut has_host_timeout = false;
         for name in host.commands() {
+            if name == HOST_TIMEOUT_COMMAND {
+                has_host_timeout = true;
+            }
             if is_reserved(&name) || builtins.contains_key(&name) {
                 continue;
             }
@@ -394,12 +441,38 @@ impl BashSession {
             .build()
             .await
             .map_err(|e| format!("failed to build shell: {e}"))?;
-        Ok(Self { shell, host })
+        Ok(Self {
+            shell,
+            host,
+            has_host_timeout,
+        })
     }
 
     /// Run `script` (bash semantics) and capture its stdout and stderr.
     pub async fn run(&mut self, script: &str) -> Result<ScriptOutput, String> {
-        self.execute(script, None).await
+        self.execute(script, None, None).await
+    }
+
+    /// Run `script` bounded by `timeout`, capturing its stdout and stderr.
+    ///
+    /// When the host advertises `timeout`, every forwarded host command is
+    /// wrapped in `timeout <remaining_ms>ms <cmd> ...` so single-threaded Wasm
+    /// guests are still preempted by the host's epoch interruption (for example
+    /// on catastrophic regex backtracking in `python3.wasm`). Native async
+    /// execution is additionally bounded by `tokio::time::timeout`.
+    ///
+    /// Limitation: pure in-process brush loops that never yield or invoke a
+    /// host command cannot be preempted by guest-side timers on single-threaded
+    /// `wasm32-wasip2`; only the host agent's epoch deadline stops them.
+    pub async fn run_with_timeout(
+        &mut self,
+        script: &str,
+        timeout: Duration,
+    ) -> Result<ScriptOutput, String> {
+        if timeout.is_zero() {
+            return Err(format_timeout_error(0, "", ""));
+        }
+        self.execute(script, None, Some(timeout)).await
     }
 
     /// Run `script`, forwarding every byte it writes to stdout and stderr to
@@ -409,7 +482,7 @@ impl BashSession {
     /// [`STREAM_CAPTURE_LIMIT`] bytes: the host owns the durable job output,
     /// and a long-lived service must not grow the guest's memory without end.
     pub async fn run_streamed(&mut self, script: &str) -> Result<ScriptOutput, String> {
-        self.execute(script, Some(STREAM_CAPTURE_LIMIT)).await
+        self.execute(script, Some(STREAM_CAPTURE_LIMIT), None).await
     }
 
     /// `forward` is the per-stream capture bound: `None` captures everything
@@ -419,6 +492,7 @@ impl BashSession {
         &mut self,
         script: &str,
         forward: Option<usize>,
+        timeout: Option<Duration>,
     ) -> Result<ScriptOutput, String> {
         #[cfg(not(target_family = "wasm"))]
         let dir = self.shell.working_dir().to_path_buf();
@@ -463,14 +537,53 @@ impl BashSession {
             );
         }
 
-        ACTIVE_HOST.with(|h| *h.borrow_mut() = Some(self.host.clone()));
-        let _guard = ActiveHostGuard;
+        let prev_host = ACTIVE_HOST.with(|h| h.borrow_mut().replace(self.host.clone()));
+        let _host_guard = ActiveHostGuard(prev_host);
+        let deadline = timeout.map(|duration| ActiveDeadline {
+            deadline_at: Instant::now() + duration,
+            timeout_ms: duration_ms_u64(duration),
+            use_host_timeout: self.has_host_timeout,
+            timed_out: Arc::new(AtomicBool::new(false)),
+        });
+        let prev_deadline = ACTIVE_DEADLINE.with(|d| {
+            let prev = d.borrow().clone();
+            *d.borrow_mut() = deadline.clone();
+            prev
+        });
+        let _deadline_guard = ActiveDeadlineGuard(prev_deadline);
         let source = SourceInfo::default();
-        let result = self
-            .shell
-            .run_string(script.to_string(), &source, &params)
-            .await;
-        drop(_guard);
+        let run_future = self.shell.run_string(script.to_string(), &source, &params);
+        let result = match timeout {
+            Some(duration) => match tokio::time::timeout(duration, run_future).await {
+                Ok(res) => res,
+                Err(_elapsed) => {
+                    drop(_deadline_guard);
+                    drop(_host_guard);
+                    let timeout_ms = deadline
+                        .as_ref()
+                        .map(|d| d.timeout_ms)
+                        .unwrap_or_else(|| duration_ms_u64(duration));
+                    return Err(format_timeout_error(
+                        timeout_ms,
+                        &stdout.text(),
+                        &stderr.text(),
+                    ));
+                }
+            },
+            None => run_future.await,
+        };
+        drop(_deadline_guard);
+        drop(_host_guard);
+
+        if let Some(d) = deadline
+            && d.timed_out.load(Ordering::Relaxed)
+        {
+            return Err(format_timeout_error(
+                d.timeout_ms,
+                &stdout.text(),
+                &stderr.text(),
+            ));
+        }
 
         let (exit_code, stderr_extra) = match result {
             Ok(r) => (u8::from(r.exit_code), String::new()),
@@ -753,6 +866,38 @@ impl brush_core::builtins::Builtin<ShellExt> for ForwardedCommand {
         let host = ACTIVE_HOST.with(|h| h.borrow().clone()).ok_or_else(|| {
             brush_core::error::Error::from(brush_core::ErrorKind::CommandNotFound(name.clone()))
         })?;
+        let deadline = ACTIVE_DEADLINE.with(|d| d.borrow().clone());
+        let (spawn_name, spawn_args, remaining) = if let Some(ref d) = deadline {
+            if d.timed_out.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out after {}ms", d.timeout_ms),
+                )
+                .into());
+            }
+            let remaining = d.deadline_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                d.timed_out.store(true, Ordering::Relaxed);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out after {}ms", d.timeout_ms),
+                )
+                .into());
+            }
+            if d.use_host_timeout {
+                // Clamp to at least 1ms because host `timeout 0ms` disables the deadline.
+                let remaining_ms = duration_ms_u64(remaining).max(1);
+                let mut wrapped = Vec::with_capacity(self.args.len() + 2);
+                wrapped.push(format!("{remaining_ms}ms"));
+                wrapped.push(name.clone());
+                wrapped.extend(self.args);
+                (HOST_TIMEOUT_COMMAND.to_string(), wrapped, Some(remaining))
+            } else {
+                (name.clone(), self.args, Some(remaining))
+            }
+        } else {
+            (name.clone(), self.args, None)
+        };
         let mut out = context.stdout();
         let mut err = context.stderr();
         let mut write_err: Option<std::io::Error> = None;
@@ -770,14 +915,47 @@ impl brush_core::builtins::Builtin<ShellExt> for ForwardedCommand {
                 write_err = Some(io_err);
             }
         };
-        let exit_code = host
-            .spawn_streamed(&name, self.args, env, cwd, stdin, &mut on_chunk)
+        let spawn_result = match remaining {
+            Some(rem) => match tokio::time::timeout(
+                rem,
+                host.spawn_streamed(&spawn_name, spawn_args, env, cwd, stdin, &mut on_chunk),
+            )
             .await
-            .map_err(|e| {
-                brush_core::error::Error::from(brush_core::ErrorKind::CommandNotFound(format!(
-                    "{name}: {e}"
-                )))
-            })?;
+            {
+                Ok(res) => res,
+                Err(_elapsed) => {
+                    if let Some(ref d) = deadline {
+                        d.timed_out.store(true, Ordering::Relaxed);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("timed out after {}ms", d.timeout_ms),
+                        )
+                        .into());
+                    }
+                    unreachable!("remaining is Some only when deadline is Some");
+                }
+            },
+            None => {
+                host.spawn_streamed(&spawn_name, spawn_args, env, cwd, stdin, &mut on_chunk)
+                    .await
+            }
+        };
+        let exit_code = spawn_result.map_err(|e| {
+            brush_core::error::Error::from(brush_core::ErrorKind::CommandNotFound(format!(
+                "{name}: {e}"
+            )))
+        })?;
+        if let (Some(d), Some(rem)) = (&deadline, remaining)
+            && d.use_host_timeout
+            && exit_code == 124
+        {
+            // Distinguish our wrapper firing near the deadline (with 25ms epoch slack
+            // matching molecule-host's `timeout` wrapper) from an immediate `exit 124`.
+            let grace = Duration::from_millis(25).min(rem / 2);
+            if d.deadline_at.saturating_duration_since(Instant::now()) <= grace {
+                d.timed_out.store(true, Ordering::Relaxed);
+            }
+        }
         if let Some(io_err) = write_err {
             return Err(io_err.into());
         }
@@ -1254,6 +1432,200 @@ mod tests {
             let out = session.run("false\necho should_not_print").await.unwrap();
             assert_ne!(out.exit_code, 0);
             assert!(!out.stdout.contains("should_not_print"));
+        });
+    }
+
+    #[test]
+    fn test_run_with_timeout_wraps_host_commands_when_host_advertises_timeout() {
+        rt().block_on(async {
+            let host = Arc::new(FakeHost {
+                commands: vec!["timeout".into(), "python3".into()],
+                replies: HashMap::from([(
+                    "timeout".to_string(),
+                    SpawnOutput {
+                        stdout: b"ok\n".to_vec(),
+                        stderr: Vec::new(),
+                        exit_code: 0,
+                    },
+                )]),
+                ..Default::default()
+            });
+            let mut session = BashSession::new(host.clone(), Path::new("/tmp"))
+                .await
+                .unwrap();
+            let out = session
+                .run_with_timeout("python3 -c 'print(1)'", Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(out.exit_code, 0);
+            assert_eq!(out.stdout, "ok\n");
+            let calls = host.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "timeout");
+            let ms: u64 = calls[0].1[0]
+                .strip_suffix("ms")
+                .expect("ms suffix")
+                .parse()
+                .expect("numeric ms");
+            assert!((1..=2000).contains(&ms), "unexpected timeout arg: {ms}ms");
+            assert_eq!(calls[0].1[1..], ["python3", "-c", "print(1)"]);
+        });
+    }
+
+    #[test]
+    fn test_run_with_timeout_detects_host_timeout_and_skips_subsequent_commands() {
+        struct TimedOutHost {
+            calls: Mutex<Vec<(String, Vec<String>)>>,
+        }
+        impl CommandHost for TimedOutHost {
+            fn commands(&self) -> Vec<String> {
+                vec!["timeout".into(), "python3".into(), "second".into()]
+            }
+            fn spawn<'a>(
+                &'a self,
+                _name: &'a str,
+                _args: Vec<String>,
+                _env: Vec<(String, String)>,
+                _cwd: String,
+                _stdin: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = Result<SpawnOutput, String>> + Send + 'a>>
+            {
+                panic!("should use spawn_streamed");
+            }
+            fn spawn_streamed<'a>(
+                &'a self,
+                name: &'a str,
+                args: Vec<String>,
+                _env: Vec<(String, String)>,
+                _cwd: String,
+                _stdin: Vec<u8>,
+                on_chunk: &'a mut (dyn FnMut(StreamChunk<'_>) + Send),
+            ) -> Pin<Box<dyn Future<Output = Result<i32, String>> + Send + 'a>> {
+                self.calls.lock().unwrap().push((name.to_string(), args));
+                Box::pin(async move {
+                    on_chunk(StreamChunk::Stdout(b"partial\n"));
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Ok(124)
+                })
+            }
+        }
+
+        rt().block_on(async {
+            let host = Arc::new(TimedOutHost {
+                calls: Mutex::new(Vec::new()),
+            });
+            let mut session = BashSession::new(host.clone(), Path::new("/tmp"))
+                .await
+                .unwrap();
+            let err = session
+                .run_with_timeout("python3 -c hang; second", Duration::from_millis(100))
+                .await
+                .unwrap_err();
+            assert!(err.contains("exit code 124"), "got: {err}");
+            assert!(err.contains("timed out after 100ms"), "got: {err}");
+            assert!(err.contains("partial"), "got: {err}");
+            let calls = host.calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "subsequent command must not spawn: {calls:?}"
+            );
+            assert_eq!(calls[0].0, "timeout");
+            assert_eq!(calls[0].1[1], "python3");
+        });
+    }
+
+    #[test]
+    fn test_run_with_timeout_preserves_immediate_exit_124_as_normal_exit() {
+        rt().block_on(async {
+            let host = Arc::new(FakeHost {
+                commands: vec!["timeout".into(), "python3".into()],
+                replies: HashMap::from([(
+                    "timeout".to_string(),
+                    SpawnOutput {
+                        stdout: Vec::new(),
+                        stderr: b"user exit 124\n".to_vec(),
+                        exit_code: 124,
+                    },
+                )]),
+                ..Default::default()
+            });
+            let mut session = BashSession::new(host, Path::new("/tmp")).await.unwrap();
+            let out = session
+                .run_with_timeout("python3 -c 'raise SystemExit(124)'", Duration::from_secs(5))
+                .await
+                .expect("early exit 124 should not be rewritten as timeout");
+            assert_eq!(out.exit_code, 124);
+            assert_eq!(out.stderr, "user exit 124\n");
+        });
+    }
+
+    #[test]
+    fn test_run_with_timeout_cancels_slow_async_host_without_host_timeout() {
+        struct SlowHost;
+        impl CommandHost for SlowHost {
+            fn commands(&self) -> Vec<String> {
+                vec!["slow".into()]
+            }
+            fn spawn<'a>(
+                &'a self,
+                _name: &'a str,
+                _args: Vec<String>,
+                _env: Vec<(String, String)>,
+                _cwd: String,
+                _stdin: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = Result<SpawnOutput, String>> + Send + 'a>>
+            {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(SpawnOutput::default())
+                })
+            }
+        }
+
+        rt().block_on(async {
+            let mut session = BashSession::new(Arc::new(SlowHost), Path::new("/tmp"))
+                .await
+                .unwrap();
+            let started = Instant::now();
+            let err = session
+                .run_with_timeout("slow", Duration::from_millis(120))
+                .await
+                .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "timeout did not abort promptly: {:?}",
+                started.elapsed()
+            );
+            assert!(err.contains("exit code 124"), "got: {err}");
+            assert!(err.contains("timed out after 120ms"), "got: {err}");
+
+            let recovered = session
+                .run_with_timeout("echo ok", Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(recovered.exit_code, 0);
+            assert_eq!(recovered.stdout, "ok\n");
+        });
+    }
+
+    #[test]
+    fn test_run_with_timeout_zero_returns_timeout_error_without_spawning() {
+        rt().block_on(async {
+            let host = Arc::new(FakeHost {
+                commands: vec!["tool".into()],
+                ..Default::default()
+            });
+            let mut session = BashSession::new(host.clone(), Path::new("/tmp"))
+                .await
+                .unwrap();
+            let err = session
+                .run_with_timeout("tool", Duration::ZERO)
+                .await
+                .unwrap_err();
+            assert!(err.contains("exit code 124"), "got: {err}");
+            assert!(err.contains("timed out after 0ms"), "got: {err}");
+            assert!(host.calls.lock().unwrap().is_empty());
         });
     }
 }

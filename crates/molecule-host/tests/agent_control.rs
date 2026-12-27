@@ -320,12 +320,13 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
     let Some(bytes) = agent_bytes() else {
         return Ok(());
     };
-    // 85% of 12,000 tokens is 40,800 bytes. Each write adds about 4,068 bytes of
-    // arguments and observation, so the tenth write crosses the mark. The
-    // on-prefix compaction fast path summarizes each fold in a single request
-    // preserving the cached system prompt + tool schemas with `ToolChoice::None`.
-    // Six more writes cross the mark again for a second fold, followed by the
-    // final answer.
+    // 85% of 12,500 tokens is 42,500 bytes (10,625 tokens). With the tool
+    // schemas, elapsed/turn status line, and the repeat-call nudge after c4,
+    // nine writes sit around 10,200 tokens and the tenth crosses the mark cleanly
+    // (leaving headroom against minor tool-description edits). The on-prefix
+    // compaction fast path summarizes each fold in a single request preserving
+    // the cached system prompt + tool schemas with `ToolChoice::None`. Six more
+    // writes cross the mark again for a second fold, followed by the final answer.
     let model = ScriptedModel::new(
         (0..10)
             .map(|i| write_bulk_args_turn(&format!("c{i}"), "out.txt"))
@@ -343,7 +344,7 @@ async fn test_compaction_folds_the_middle_into_a_summary_at_eighty_five_percent(
         .run_agent(
             &bytes,
             workspace_in(dir.path()),
-            request("read repeatedly", 12_000, None),
+            request("read repeatedly", 12_500, None),
         )
         .join()
         .await?;
