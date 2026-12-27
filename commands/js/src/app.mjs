@@ -10,6 +10,8 @@ import * as acorn from 'acorn';
 import { transform as sucraseTransform } from 'sucrase';
 
 const PRETTY_JSON_THRESHOLD = 1024;
+const READ_CHUNK_SIZE = 65536;
+const MAX_READ_FILE_BYTES = 16 * 1024 * 1024;
 
 function formatJsonOutput(value) {
   if (typeof value === 'string') return value;
@@ -48,29 +50,87 @@ function writeStream(stream, data) {
   }
 }
 
-function readAllStdin() {
+function formatBytes(bytes) {
+  const value = typeof bytes === 'bigint' ? bytes : BigInt(Math.floor(bytes));
+  if (value >= 1024n * 1024n) {
+    const mib = Number(value) / (1024 * 1024);
+    return `${value} bytes (${Number.isInteger(mib) ? mib : mib.toFixed(1)} MiB)`;
+  }
+  if (value >= 1024n) {
+    const kib = Number(value) / 1024;
+    return `${value} bytes (${Number.isInteger(kib) ? kib : kib.toFixed(1)} KiB)`;
+  }
+  return `${value} bytes`;
+}
+
+function createFileTooLargeError(target, size, maxBytes, { exact = true } = {}) {
+  const sizeBig = typeof size === 'bigint' ? size : BigInt(Math.floor(size));
+  const sizeDesc = exact
+    ? formatBytes(sizeBig)
+    : `more than ${formatBytes(maxBytes)} (at least ${formatBytes(sizeBig)})`;
+  const err = new RangeError(
+    `ERR_FS_FILE_TOO_LARGE: cannot read entire '${target}' into memory (${sizeDesc} exceeds the ${formatBytes(maxBytes)} whole-file cap). Use a bounded range read (fs.openSync + fs.readSync + fs.closeSync) or inspect/stream the file outside fs.readFile.`,
+  );
+  err.code = 'ERR_FS_FILE_TOO_LARGE';
+  err.path = target;
+  err.size = sizeBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(sizeBig) : sizeBig;
+  err.maxBytes = maxBytes;
+  return err;
+}
+
+function concatChunks(chunks, total) {
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], pos);
+    pos += chunks[i].length;
+    chunks[i] = null;
+  }
+  return out;
+}
+
+function getStatSize(fileDesc) {
+  if (typeof fileDesc?.stat !== 'function') return undefined;
+  try {
+    const st = fileDesc.stat();
+    if (!st || (st.type !== undefined && st.type !== 'regular-file')) return undefined;
+    if (typeof st.size === 'bigint') {
+      return st.size >= 0n ? st.size : undefined;
+    }
+    if (typeof st.size === 'number' && Number.isFinite(st.size) && st.size >= 0) {
+      return BigInt(Math.floor(st.size));
+    }
+  } catch {
+    // Fall back to the streaming byte cap when stat is unavailable.
+  }
+  return undefined;
+}
+
+function readAllStdin(maxBytes = MAX_READ_FILE_BYTES) {
   const stdin = getStdin();
   const chunks = [];
   let total = 0;
   for (;;) {
     try {
-      const chunk = stdin.blockingRead(65536n);
+      const requestLen = total < maxBytes ? Math.min(READ_CHUNK_SIZE, maxBytes - total + 1) : 1;
+      const chunk = stdin.blockingRead(BigInt(requestLen));
       if (chunk.length === 0) break;
+      const nextTotal = total + chunk.length;
+      if (nextTotal > maxBytes) {
+        throw createFileTooLargeError('<stdin>', nextTotal, maxBytes, { exact: false });
+      }
       chunks.push(chunk);
-      total += chunk.length;
+      total = nextTotal;
     } catch (err) {
+      if (err?.code === 'ERR_FS_FILE_TOO_LARGE') throw err;
       const payload = err?.payload;
       if (payload === 'closed' || payload?.tag === 'closed') break;
       throw err;
     }
   }
-  const out = new Uint8Array(total);
-  let pos = 0;
-  for (const c of chunks) {
-    out.set(c, pos);
-    pos += c.length;
-  }
-  return out;
+  return concatChunks(chunks, total);
 }
 
 function sleepSyncMs(ms) {
@@ -292,26 +352,44 @@ function createFsModules(getCwd, pathMod) {
     };
   }
 
-  function readDescriptorAll(fileDesc) {
+  function readDescriptorAll(fileDesc, target, maxBytes = MAX_READ_FILE_BYTES) {
+    const statSize = getStatSize(fileDesc);
+    if (statSize !== undefined && statSize > BigInt(maxBytes)) {
+      throw createFileTooLargeError(target, statSize, maxBytes, { exact: true });
+    }
+    const expected = statSize !== undefined ? Number(statSize) : 0;
+    let direct = expected > 0 ? new Uint8Array(expected) : null;
     const chunks = [];
     let total = 0;
     let offset = 0n;
     for (;;) {
-      const [chunk, eof] = fileDesc.read(65536n, offset);
+      const requestLen = total < maxBytes ? Math.min(READ_CHUNK_SIZE, maxBytes - total + 1) : 1;
+      const [chunk, eof] = fileDesc.read(BigInt(requestLen), offset);
       if (chunk.length > 0) {
-        chunks.push(chunk);
-        total += chunk.length;
+        const nextTotal = total + chunk.length;
+        if (nextTotal > maxBytes) {
+          throw createFileTooLargeError(target, nextTotal, maxBytes, { exact: false });
+        }
+        if (direct !== null) {
+          if (nextTotal <= direct.length) {
+            direct.set(chunk, total);
+          } else {
+            if (total > 0) chunks.push(direct.slice(0, total));
+            direct = null;
+            chunks.push(chunk);
+          }
+        } else {
+          chunks.push(chunk);
+        }
+        total = nextTotal;
         offset += BigInt(chunk.length);
       }
       if (eof || chunk.length === 0) break;
     }
-    const out = new Uint8Array(total);
-    let pos = 0;
-    for (const c of chunks) {
-      out.set(c, pos);
-      pos += c.length;
+    if (direct !== null) {
+      return total === direct.length ? direct : direct.slice(0, total);
     }
-    return out;
+    return concatChunks(chunks, total);
   }
 
   function writeDescriptorAll(fileDesc, bytes) {
@@ -364,17 +442,23 @@ function createFsModules(getCwd, pathMod) {
       return decodeBytes(readAllStdin(), options);
     }
     if (typeof p === 'number') {
-      const desc = openFds.get(p);
-      if (!desc) throw mapWasiFsError({ payload: 'bad-descriptor' }, 'read', String(p));
-      return decodeBytes(readDescriptorAll(desc), options);
+      const entry = openFds.get(p);
+      if (!entry) throw mapWasiFsError({ payload: 'bad-descriptor' }, 'read', String(p));
+      try {
+        return decodeBytes(readDescriptorAll(entry.desc, entry.path), options);
+      } catch (err) {
+        if (err?.code === 'ERR_FS_FILE_TOO_LARGE') throw err;
+        throw mapWasiFsError(err, 'read', entry.path);
+      }
     }
     const { dir, rel } = resolvePreopen(p);
     let file;
     try {
       file = dir.openAt({ symlinkFollow: true }, rel, {}, { read: true });
-      const bytes = readDescriptorAll(file);
+      const bytes = readDescriptorAll(file, p);
       return decodeBytes(bytes, options);
     } catch (err) {
+      if (err?.code === 'ERR_FS_FILE_TOO_LARGE') throw err;
       throw mapWasiFsError(err, 'open', p);
     } finally {
       file?.[Symbol.dispose]?.();
@@ -564,18 +648,88 @@ function createFsModules(getCwd, pathMod) {
     try {
       const desc = dir.openAt({ symlinkFollow: true }, rel, openFlags, descFlags);
       const fd = nextFd++;
-      openFds.set(fd, desc);
+      openFds.set(fd, { desc, path: p, pos: 0n });
       return fd;
     } catch (err) {
       throw mapWasiFsError(err, 'open', p);
     }
   }
 
+  function readSync(fd, buffer, offset = 0, length = undefined, position = null) {
+    if (fd === 0) {
+      throw mapWasiFsError({ payload: 'invalid' }, 'read', '0');
+    }
+    const entry = openFds.get(fd);
+    if (!entry) throw mapWasiFsError({ payload: 'bad-descriptor' }, 'read', String(fd));
+    if (!(buffer instanceof Uint8Array)) {
+      throw Object.assign(new TypeError('buffer must be a Uint8Array'), {
+        code: 'ERR_INVALID_ARG_TYPE',
+      });
+    }
+    let readOffset = offset;
+    let readLength = length;
+    let readPos = position;
+    if (typeof offset === 'object' && offset !== null) {
+      readOffset = offset.offset ?? 0;
+      readLength = offset.length ?? buffer.byteLength - readOffset;
+      readPos = offset.position ?? null;
+    } else if (readLength === undefined) {
+      readLength = buffer.byteLength - readOffset;
+    }
+    if (!Number.isInteger(readOffset) || readOffset < 0 || readOffset > buffer.byteLength) {
+      throw new RangeError('offset is out of bounds');
+    }
+    if (
+      !Number.isInteger(readLength) ||
+      readLength < 0 ||
+      readOffset + readLength > buffer.byteLength
+    ) {
+      throw new RangeError('length is out of bounds');
+    }
+    if (readLength === 0) return 0;
+
+    const useExplicitPos = readPos !== null && readPos !== undefined && readPos !== -1;
+    let cursor;
+    if (useExplicitPos) {
+      if (typeof readPos === 'bigint') {
+        if (readPos < 0n) throw new RangeError('position must be non-negative');
+        cursor = readPos;
+      } else if (Number.isInteger(readPos) && readPos >= 0) {
+        cursor = BigInt(readPos);
+      } else {
+        throw new RangeError('position must be a non-negative integer');
+      }
+    } else {
+      cursor = entry.pos;
+    }
+
+    let total = 0;
+    try {
+      while (total < readLength) {
+        const want = BigInt(Math.min(READ_CHUNK_SIZE, readLength - total));
+        const [chunk, eof] = entry.desc.read(want, cursor);
+        if (chunk.length > 0) {
+          const take = Math.min(chunk.length, readLength - total);
+          buffer.set(take === chunk.length ? chunk : chunk.subarray(0, take), readOffset + total);
+          total += take;
+          cursor += BigInt(take);
+        }
+        if (eof || chunk.length === 0) break;
+      }
+    } catch (err) {
+      throw mapWasiFsError(err, 'read', entry.path);
+    }
+    if (!useExplicitPos) {
+      entry.pos = cursor;
+    }
+    return total;
+  }
+
   function closeSync(fd) {
-    const desc = openFds.get(fd);
-    if (desc) {
+    const entry = openFds.get(fd);
+    if (entry) {
       openFds.delete(fd);
-      desc?.[Symbol.dispose]?.();
+      entry.desc?.[Symbol.dispose]?.();
     }
   }
 
@@ -608,6 +762,7 @@ function createFsModules(getCwd, pathMod) {
     rmSync,
     renameSync,
     openSync,
+    readSync,
     closeSync,
     promises,
   };
