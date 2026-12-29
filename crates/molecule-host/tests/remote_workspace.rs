@@ -469,6 +469,46 @@ impl RemoteWorkspace for FakeJobs {
 }
 
 #[tokio::test]
+async fn remote_background_jobs_use_the_job_deadline_and_honor_shorter_timeouts() {
+    let fake = Arc::new(FakeJobs {
+        log: std::sync::Mutex::new(Vec::new()),
+        state: std::sync::Mutex::new(RemoteJobState::Running),
+        outcome: std::sync::Mutex::new(None),
+    });
+    let scope = RemoteScope::new(fake, Duration::from_secs(600));
+    let start = async |id: &str, background, timeout, seconds| {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        scope
+            .start_job(
+                &ctx(),
+                id.into(),
+                "echo hi".into(),
+                "",
+                vec![],
+                vec![],
+                timeout,
+                background,
+                "build".into(),
+                deadline,
+            )
+            .await
+            .unwrap()
+    };
+    let build = start("build", true, None, 1200).await;
+    assert!((600_001..=1_200_000).contains(&build.effective_timeout_ms.unwrap()));
+    assert!(!build.timeout_clamped);
+    let short = start("short", true, Some(5000), 1200).await;
+    assert_eq!(short.effective_timeout_ms, Some(5000));
+    assert!(!short.timeout_clamped);
+    let ending = start("ending", true, Some(900_000), 60).await;
+    assert!(ending.effective_timeout_ms.unwrap() <= 60_000);
+    assert!(ending.timeout_clamped);
+    let foreground = start("foreground", false, Some(900_000), 1200).await;
+    assert_eq!(foreground.effective_timeout_ms, Some(600_000));
+    assert!(foreground.timeout_clamped);
+}
+
+#[tokio::test]
 async fn remote_jobs_support_cursor_resume_and_signal_preservation() {
     let fake = Arc::new(FakeJobs {
         log: std::sync::Mutex::new(Vec::new()),

@@ -199,8 +199,8 @@ fn sort_by_name<T>(items: &mut [T], name_of: impl Fn(&T) -> &str) {
 #[cfg(any(test, target_arch = "wasm32"))]
 mod remote_specs {
     /// `bash` parameters in remote mode: supports `run_in_background` and an
-    /// optional timeout (visibly capped at 600000 ms / 600s by the host).
-    pub const BASH_PARAMETERS: &str = r#"{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":600000,"description":"Milliseconds before the command is killed once started (default and max 600000 ms / 600s; larger values are clamped and noted)"},"run_in_background":{"type":"boolean","description":"Start the command as a durable session job and return its id immediately; inspect or stop it with the `jobs` tool"}},"required":["command"]}"#;
+    /// optional foreground timeout (visibly capped at 600000 ms / 600s by the host).
+    pub const BASH_PARAMETERS: &str = r#"{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":600000,"description":"Milliseconds before a foreground command is killed once started (default and max 600000 ms / 600s; larger values are clamped and noted)"},"run_in_background":{"type":"boolean","description":"Start the command as a durable session job and return its id immediately; inspect or stop it with the `jobs` tool"}},"required":["command"]}"#;
 
     /// The remote-mode description of built-in `name`, or `None` to keep the
     /// local one.
