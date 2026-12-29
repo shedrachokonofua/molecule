@@ -14,7 +14,7 @@ use crate::hooks::{
     RemoteWorkspace, RemoteWorkspaceInfo,
 };
 
-/// Default upper bound of one remote `bash` call.
+/// Default upper bound of one foreground remote `bash` call.
 pub const DEFAULT_REMOTE_EXEC_TIMEOUT: Duration = Duration::from_secs(600);
 /// Most bytes of each of stdout and stderr one remote exec returns (tail kept).
 pub const REMOTE_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -281,10 +281,14 @@ impl RemoteScope {
             return Err("not started: the run's deadline has passed".to_string());
         }
         let requested = timeout_ms.map(Duration::from_millis);
-        let mut timeout = self.exec_timeout.min(left);
-        if let Some(req_timeout) = requested {
-            timeout = timeout.min(req_timeout);
-        }
+        // The caller already supplied the session deadline for a background
+        // job. Only foreground commands share the single-call limit.
+        let limit = if background {
+            left
+        } else {
+            self.exec_timeout.min(left)
+        };
+        let timeout = requested.unwrap_or(limit).min(limit);
         let timeout_clamped = requested.is_some_and(|req_timeout| req_timeout > timeout);
         let effective_timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         let req = RemoteJobStartRequest {

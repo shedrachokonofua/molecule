@@ -686,7 +686,7 @@ pub struct HostConfig {
     /// Remote workspace the shell and file tools act on instead of `/work`.
     /// `None` (the default) keeps the local workspace.
     pub remote_workspace: Option<Arc<dyn RemoteWorkspace>>,
-    /// Upper bound of one remote `bash` call. The run's deadline also bounds it.
+    /// Upper bound of one foreground remote `bash` call. The run's deadline also bounds it.
     pub remote_exec_timeout: std::time::Duration,
     pub policy_hook: Arc<dyn PolicyHook>,
     pub control_source: Arc<dyn ControlSource>,
@@ -810,7 +810,7 @@ impl HostConfig {
         self
     }
 
-    /// Upper bound of one remote `bash` call (default 10 minutes).
+    /// Upper bound of one foreground remote `bash` call (default 10 minutes).
     pub fn remote_exec_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.remote_exec_timeout = timeout;
         self
