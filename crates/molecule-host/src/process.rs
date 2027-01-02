@@ -559,13 +559,18 @@ impl crate::bindings::molecule::tools::call::Host for CommandStoreState {
                 decision?;
             }
         }
-        crate::workspace::TOOL_WORKSPACE
-            .scope(
-                self.workspace.clone(),
-                provider.invoke_rich_for_job(name, args_json, self.context.job_identity.clone()),
-            )
-            .await
-            .map_err(|e| format!("{e:#}"))
+        let remaining = self.deadline_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("command deadline exceeded".to_string());
+        }
+        let invoke_fut = crate::workspace::TOOL_WORKSPACE.scope(
+            self.workspace.clone(),
+            provider.invoke_rich_for_job(name, args_json, self.context.job_identity.clone()),
+        );
+        match tokio::time::timeout(remaining, invoke_fut).await {
+            Ok(res) => res.map_err(|e| format!("{e:#}")),
+            Err(_) => Err("command deadline exceeded".to_string()),
+        }
     }
 
     async fn invoke_batch(
@@ -2476,6 +2481,71 @@ fn main() {
         assert!(matches!(&remaining[0], Control::Steer(s) if s == "do not lose me"));
         assert!(
             matches!(&remaining[1], Control::Approval(a) if a.id == "sibling-approval" && a.approved)
+        );
+    }
+
+    #[tokio::test]
+    async fn invoke_respects_command_deadline() {
+        use crate::bindings::molecule::tools::call::Host as ToolsHost;
+
+        struct HangingProvider;
+        #[async_trait::async_trait]
+        impl ToolProvider for HangingProvider {
+            async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+                Ok(vec![])
+            }
+            async fn invoke(&self, _name: String, _args: String) -> anyhow::Result<String> {
+                std::future::pending().await
+            }
+            async fn invoke_rich_for_job(
+                &self,
+                _name: String,
+                _args: String,
+                _job: Option<JobIdentity>,
+            ) -> anyhow::Result<ToolOutput> {
+                std::future::pending().await
+            }
+        }
+
+        let engine = Registry::default_engine().expect("engine");
+        let registry = Registry::new(engine).expect("registry");
+        let work = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(
+            work.path().to_path_buf(),
+            crate::workspace::WorkspaceMode::ReadWrite,
+        );
+        let context = CommandHostContext {
+            tool_provider: Some(Arc::new(HangingProvider)),
+            ..CommandHostContext::default()
+        };
+        let mut state = CommandStoreState {
+            ctx: WasiCtxBuilder::new().build(),
+            http_ctx: WasiHttpCtx::new(),
+            http_bridge: WasiHttpBridge::new(Arc::new(DefaultHttpHandler)),
+            table: ResourceTable::new(),
+            limiter: MemoryLimiter::new(64 * 1024 * 1024),
+            context,
+            registry,
+            workspace: ws,
+            skills_dir: None,
+            deadline_at: Instant::now() + Duration::from_millis(50),
+            depth: 0,
+            children: 0,
+            pending_controls: VecDeque::new(),
+        };
+
+        let started = Instant::now();
+        let err = ToolsHost::invoke(&mut state, "mcp__s__hang".into(), "{}".into())
+            .await
+            .expect_err("hung tool call must abort at command deadline");
+        assert!(
+            err.contains("command deadline exceeded"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "invoke took {:?}, past deadline",
+            started.elapsed()
         );
     }
 }

@@ -101,6 +101,11 @@ const DEFAULT_MRTR_MAX_ROUNDS: usize = 8;
 /// Maximum stdout/stderr bytes captured from a Code Mode JS run.
 const CODE_MODE_OUTPUT_CAP: usize = 256 * 1024;
 
+/// Upper bound on wall-clock execution for a single `code_mode` JS invocation
+/// so a wedged child MCP/HTTP call cannot inherit a multi-hour task deadline
+/// and stall an entire thread silently.
+pub const CODE_MODE_MAX_DEADLINE: Duration = Duration::from_secs(10 * 60);
+
 // ---------------------------------------------------------------------------
 // Configuration, ServerSource & Pluggable Embedder Hooks
 // ---------------------------------------------------------------------------
@@ -2426,11 +2431,15 @@ impl McpToolProvider {
             memory_budget,
             ..CommandHostContext::default()
         };
+        let mut effective_limits = cm.limits.clone();
+        effective_limits.epoch_deadline = effective_limits
+            .epoch_deadline
+            .min(CODE_MODE_MAX_DEADLINE);
         let out = run_command_with_context(
             &cm.registry,
             &ws,
             &spec,
-            &cm.limits,
+            &effective_limits,
             None,
             CODE_MODE_OUTPUT_CAP,
             ctx,
